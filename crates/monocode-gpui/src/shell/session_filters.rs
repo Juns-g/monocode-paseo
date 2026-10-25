@@ -91,6 +91,21 @@ impl Shell {
                 }
             }
         }
+        if crate::paseo_host::active() {
+            let key = "paseo_visible_projects";
+            if let Some(projects) = self
+                .workspace
+                .preferences
+                .extra
+                .get(key)
+                .and_then(|v| v.as_array())
+            {
+                self.workspace.projects = projects
+                    .iter()
+                    .filter_map(|p| p.as_str().map(str::to_owned))
+                    .collect();
+            }
+        }
         self.close_preview(cx);
         let visible = self.sidebar_session_ids(cx);
         self.selected_sessions.retain(|id| visible.contains(id));

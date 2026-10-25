@@ -54,7 +54,7 @@ pub(crate) enum Rail {
 
 /// `.zen-phase-step.orchestration-tree-step`: a step branching off the
 /// transcript's tool rail, its row 2px lower inside the step's padding.
-pub(super) fn step(last: bool, child: impl IntoElement) -> gpui::Div {
+pub(crate) fn step(last: bool, child: impl IntoElement) -> gpui::Div {
     div()
         .relative()
         .pl(px(20.))

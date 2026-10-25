@@ -17,84 +17,6 @@ use gpui::{
 };
 use std::collections::HashMap;
 
-const CARD_RADIUS: f32 = 10.;
-
-// GPUI overflow clips rectangles. Capture outside the bordered frame so the
-// final mask includes its background, border and children at the outer radius.
-// A mask inside the frame only covers its inset content rectangle.
-fn card_corner_mask(begin: bool) -> impl IntoElement {
-    gpui::canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let r = px(CARD_RADIUS)
-                .min(bounds.size.width / 2.)
-                .min(bounds.size.height / 2.);
-            #[cfg(target_os = "macos")]
-            let corners = [
-                bounds.origin,
-                gpui::point(bounds.right() - r, bounds.top()),
-                gpui::point(bounds.right() - r, bounds.bottom() - r),
-                gpui::point(bounds.left(), bounds.bottom() - r),
-            ];
-            #[cfg(target_os = "macos")]
-            for (corner, origin) in corners.into_iter().enumerate() {
-                window.paint_quad(
-                    gpui::fill(gpui::Bounds::new(origin, gpui::size(r, r)), gpui::black())
-                        .border_color(gpui_apple::metal_renderer::corner_clip_marker(
-                            begin,
-                            corner as u8,
-                        )),
-                );
-            }
-            if !begin {
-                // The areas outside the curve belong to the surrounding
-                // chrome, just like the gutters and footer. Restoring the
-                // window's unwashed glass here leaves dark square corners.
-                #[cfg(target_os = "macos")]
-                let outside = inset_chrome_wash();
-                #[cfg(not(target_os = "macos"))]
-                let outside = shell_fill().blend(inset_chrome_wash());
-                let vertices = [
-                    (
-                        bounds.origin,
-                        gpui::point(bounds.left() + r, bounds.top()),
-                        gpui::point(bounds.left(), bounds.top() + r),
-                    ),
-                    (
-                        gpui::point(bounds.right(), bounds.top()),
-                        gpui::point(bounds.right(), bounds.top() + r),
-                        gpui::point(bounds.right() - r, bounds.top()),
-                    ),
-                    (
-                        gpui::point(bounds.right(), bounds.bottom()),
-                        gpui::point(bounds.right() - r, bounds.bottom()),
-                        gpui::point(bounds.right(), bounds.bottom() - r),
-                    ),
-                    (
-                        gpui::point(bounds.left(), bounds.bottom()),
-                        gpui::point(bounds.left(), bounds.bottom() - r),
-                        gpui::point(bounds.left() + r, bounds.bottom()),
-                    ),
-                ];
-                for (corner, start, end) in vertices {
-                    let mut path = gpui::PathBuilder::fill();
-                    path.move_to(corner);
-                    path.line_to(start);
-                    path.arc_to(gpui::point(r, r), px(0.), false, false, end);
-                    path.close();
-                    if let Ok(path) = path.build() {
-                        window.paint_path(path, outside);
-                    }
-                }
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
-}
-
 /// The right panel toggle: chrome_button's 24px square.
 fn panel_button(enabled: bool, dot: bool) -> gpui::Stateful<gpui::Div> {
     let id = "toggle-right-panel";
@@ -183,110 +105,20 @@ impl Shell {
             )];
         }
         let card = self.workspace_content(right_shown, right_width, full, window, cx);
-        let card = div()
-            .id("rounded-main-pane")
-            .debug_selector(|| "rounded-main-pane".into())
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .overflow_hidden()
-            .child(card_corner_mask(true))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .overflow_hidden()
-                    .bg(inset_pane_fill())
-                    .rounded(px(CARD_RADIUS))
-                    .border_1()
-                    .border_color(content(0.08))
-                    .child(card),
-            )
-            .child(card_corner_mask(false));
-        let footer = self.footer_row(cx);
-        vec![
-            div()
-                .h(px(TITLE_BAR_HEIGHT))
-                .flex_shrink_0()
-                .bg(inset_chrome_wash())
-                .child(self.titlebar(window, cx))
-                .into_any_element(),
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .relative()
-                .when(sidebar_width > 0., |d| {
-                    d.child(
-                        // Keep the sidebar still beneath the moving card. Clip
-                        // its covered part so text cannot bleed through the
-                        // translucent workspace or receive covered clicks.
-                        div()
-                            .id("sidebar-frame")
-                            .debug_selector(|| "sidebar-frame".into())
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .w(px(sidebar_width))
-                            .h_full()
-                            .overflow_hidden()
-                            .bg(inset_chrome_wash())
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .w(px(self.workspace.sidebar_width))
-                                    .h_full()
-                                    .opacity(self.sidebar_fraction)
-                                    .child(self.sidebar_contents()),
-                            ),
-                    )
-                })
-                .child(div().w(px(sidebar_width)).h_full().flex_shrink_0())
-                .child(
-                    div()
-                        .id("main-pane-frame")
-                        .debug_selector(|| "main-pane-frame".into())
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .pr_1p5()
-                        .pl(px(6. * (1. - self.sidebar_fraction)))
-                        .child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(6.))
-                                .bg(inset_chrome_wash()),
-                        )
-                        .when(self.sidebar_fraction < 1., |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(6. * (1. - self.sidebar_fraction)))
-                                    .bg(inset_chrome_wash()),
-                            )
-                        })
-                        .child(card)
-                        .child(footer),
-                )
-                .children(self.sidebar_resize(cx))
-                .into_any_element(),
-        ]
+        let titlebar = self.titlebar(window, cx);
+        let sidebar = self.sidebar_contents().into_any_element();
+        let footer = self.footer_row(cx).into_any_element();
+        crate::native_shell::inset_layout(
+            titlebar,
+            sidebar,
+            card.into_any_element(),
+            footer,
+            self.workspace.sidebar_width,
+            self.sidebar_fraction,
+            self.sidebar_resize(cx).into_iter().collect(),
+        )
     }
+
     fn classic_body(
         &mut self,
         sidebar_width: f32,

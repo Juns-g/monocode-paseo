@@ -21,6 +21,11 @@ impl State {
     }
 }
 impl Conversation {
+    pub(super) fn paseo_controls(&self) -> bool {
+        self.is_remote()
+            && (crate::paseo_host::active()
+                || self.remote_state.capabilities.contains("paseo.configure"))
+    }
     pub(super) fn is_remote(&self) -> bool {
         self.summary.cwd.starts_with("remote://")
     }
@@ -53,7 +58,12 @@ impl Conversation {
                 }
             }));
         }
-        if !self.loaded || self.history_unloaded {
+        // Failed Paseo loads retry via the clock/button, not SessionChanged/paint.
+        let failed = self.remote_state.error.is_some()
+            && cx
+                .try_global::<crate::settings::Preferences>()
+                .is_some_and(crate::paseo_host::project_ui);
+        if (!self.loaded || self.history_unloaded) && !failed {
             self.refresh_remote_snapshot(cx);
         }
     }
@@ -93,7 +103,10 @@ impl Conversation {
                 .as_deref()
                 .map(|session| client.load_session(&machine.id, session, known.as_ref()))
                 .transpose()?;
-            if let Some(snapshot) = snapshot.as_ref() {
+            let changed = initial
+                || known.as_ref().map(|s| &s["revision"])
+                    != snapshot.as_ref().map(|s| &s["revision"]);
+            if let Some(snapshot) = snapshot.as_ref().filter(|_| changed) {
                 let store = locked(&store)?;
                 let summary = store.register_remote_summary(&remote.project, snapshot)?;
                 remote = store
@@ -101,9 +114,6 @@ impl Conversation {
                     .ok_or("Remote session identity is missing")?;
                 settings = store.agent_settings(summary.id)?.unwrap_or_default();
             }
-            let changed = initial
-                || known.as_ref().map(|s| &s["revision"])
-                    != snapshot.as_ref().map(|s| &s["revision"]);
             let history = if changed {
                 let qualified = snapshot.as_ref().map(|snapshot| {
                     let mut snapshot = snapshot.clone();
@@ -128,6 +138,9 @@ impl Conversation {
             } else {
                 None
             };
+            if initial && crate::paseo_host::active() && let Some(id) = remote.session_id.as_deref() {
+                client.request(&machine.id, "commands.dispatch", json!({"type":"view", "sessionId":id, "commandId":monocode_core::mono::new_id()}))?;
+            }
             Ok::<_, String>((remote, settings, snapshot, history, descriptor))
         });
         cx.spawn(async move |this, cx| {
@@ -161,8 +174,15 @@ impl Conversation {
                             this.model = this.settings.model.clone();
                         }
                         if let Some((history, turns)) = history {
+                            let preserve = this
+                                .remote_state
+                                .capabilities
+                                .contains("paseo.preserve-prose");
                             this.settings.turns = turns.clone();
                             this.transcript.update(cx, |view, cx| {
+                                if preserve {
+                                    view.paseo_mode();
+                                }
                                 view.turns = turns;
                                 view.install_prepared_history(history, cx);
                             });

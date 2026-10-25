@@ -26,6 +26,8 @@ pub(super) struct Shared {
     ids: RefCell<HashMap<i64, String>>,
     extras: RefCell<BTreeMap<String, String>>,
     extras_path: Option<PathBuf>,
+    writes: std::cell::Cell<u64>,
+    written_bytes: std::cell::Cell<u64>,
     snapshots: RefCell<HashMap<i64, HistoryRevision>>,
     queues: RefCell<HashMap<i64, String>>,
     account_source: RefCell<Option<crate::accounts::Book>>,
@@ -133,7 +135,7 @@ pub(super) fn has_table(conn: &Connection, table: &str) -> Result<bool, String> 
         |r| r.get(0),
     ))
 }
-fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<usize, String> {
     let temporary = path.with_extension(format!("{}.tmp", crate::mono::new_id()));
     let result = (|| {
         use std::io::Write;
@@ -145,10 +147,12 @@ fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String>
             options.mode(0o600);
         }
         let mut file = options.open(&temporary).map_err(|e| e.to_string())?;
-        file.write_all(encode(value)?.as_bytes())
+        let encoded = encode(value)?;
+        file.write_all(encoded.as_bytes())
             .map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
-        std::fs::rename(&temporary, path).map_err(|e| e.to_string())
+        std::fs::rename(&temporary, path).map_err(|e| e.to_string())?;
+        Ok(encoded.len())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(temporary);
@@ -285,6 +289,7 @@ impl Store {
             _ => BTreeMap::new(),
         };
         let store = Self {
+            remote_status: Default::default(),
             conn,
             path: path.into(),
             shared: Some(Shared {
@@ -292,6 +297,8 @@ impl Store {
                 ids: RefCell::new(HashMap::new()),
                 extras: RefCell::new(extras),
                 extras_path,
+                writes: Default::default(),
+                written_bytes: Default::default(),
                 snapshots: RefCell::new(HashMap::new()),
                 queues: RefCell::new(HashMap::new()),
                 account_source: RefCell::new(None),
@@ -475,13 +482,47 @@ impl Store {
             .get(key)
             .cloned())
     }
+    /// Completed atomic extras replacements and their payload bytes, not OS I/O accounting.
+    pub fn sidecar_write_metrics(&self) -> (u64, u64) {
+        self.shared.as_ref().map_or((0, 0), |shared| {
+            (shared.writes.get(), shared.written_bytes.get())
+        })
+    }
     pub(super) fn shared_save_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        self.shared_save_settings(&[(key.to_owned(), value.to_owned())])
+    }
+    pub(super) fn shared_save_settings(&self, values: &[(String, String)]) -> Result<(), String> {
+        self.shared_patch_settings(values, &[])
+    }
+    pub(super) fn shared_patch_settings(
+        &self,
+        values: &[(String, String)],
+        remove: &[String],
+    ) -> Result<(), String> {
         self.shared_writable()?;
         let shared = self.shared.as_ref().unwrap();
+        if values
+            .iter()
+            .all(|(key, value)| shared.extras.borrow().get(key) == Some(value))
+            && remove
+                .iter()
+                .all(|key| !shared.extras.borrow().contains_key(key))
+        {
+            return Ok(());
+        }
         let mut next = shared.extras.borrow().clone();
-        next.insert(key.into(), value.into());
+        for (key, value) in values {
+            next.insert(key.clone(), value.clone());
+        }
+        for key in remove {
+            next.remove(key);
+        }
         if let Some(path) = &shared.extras_path {
-            atomic_json(path, &next)?;
+            let bytes = atomic_json(path, &next)?;
+            shared.writes.set(shared.writes.get() + 1);
+            shared
+                .written_bytes
+                .set(shared.written_bytes.get() + bytes as u64);
         }
         *shared.extras.borrow_mut() = next;
         Ok(())
@@ -727,9 +768,9 @@ impl Store {
     /// their source transcript inside a surrounding transaction (rewind and
     /// worktree cleanup). These must not re-save or re-index turn receipts.
     fn shared_save_agent_preferences(&self, id: i64, settings: &Settings) -> Result<(), String> {
-        let current = self.shared_agent(id)?.unwrap_or_default();
-        let mut controls = current.model_settings;
-        controls.extend(settings.model_settings.clone());
+        // The caller owns a complete snapshot. Merging the previous model's
+        // controls resurrects cleared effort/speed values after a preset switch.
+        let mut controls = settings.model_settings.clone();
         let effort_key = [
             "effort",
             "reasoning",

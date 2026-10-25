@@ -502,6 +502,11 @@ impl Shell {
                 .danger()
                 .into(),
         ]);
+        if crate::paseo_host::active() {
+            items.retain(
+                |item| !matches!(item, MenuItem::Action(action) if action.id.as_ref() == "delete"),
+            );
+        }
         items
     }
     pub(super) fn run_session_menu(
@@ -741,6 +746,11 @@ impl Shell {
     }
 
     pub(super) fn delete_session(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::paseo_host::active() {
+            self.error = Some("不能删除 Paseo 会话".into());
+            cx.notify();
+            return;
+        }
         if self.workspace.review_owners.iter().any(|(pane, owner)| {
             *owner == id
                 && (self.workspace.tab_of(*pane).is_some()

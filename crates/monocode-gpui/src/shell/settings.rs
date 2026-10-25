@@ -316,6 +316,9 @@ impl Shell {
             .unwrap_or(Kind::Codex)
     }
     pub(super) fn apply_preferences(&mut self, cx: &mut Context<Self>) {
+        if crate::paseo_host::active() {
+            crate::paseo_host::restrict_workspace(&mut self.workspace);
+        }
         self.refresh_notification_permission();
         self.configure_quick_composer(cx);
         crate::file_editor::menus(&self.workspace.preferences, cx);

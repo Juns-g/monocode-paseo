@@ -446,7 +446,7 @@ impl Shell {
 
 impl Shell {
     pub(super) fn sidebar_options_menu_items(&self) -> Vec<MenuItem> {
-        vec![
+        let mut items = vec![
             MenuAction::new("sidebar-notes", "Notes")
                 .icon("note")
                 .toggle(self.workspace.sidebar_notes_visible)
@@ -474,7 +474,11 @@ impl Shell {
                 .icon("list-bullet")
                 .toggle(self.workspace.compact_session_cards)
                 .into(),
-        ]
+        ];
+        if crate::paseo_host::active() {
+            items.retain(|item| !matches!(item, MenuItem::Action(action) if ["sidebar-notes","sidebar-automations","sidebar-inbox","sidebar-monos","sidebar-activity"].contains(&action.id.as_ref())));
+        }
+        items
     }
 
     pub(super) fn change_sidebar_option(&mut self, action: &str, cx: &mut Context<Self>) {

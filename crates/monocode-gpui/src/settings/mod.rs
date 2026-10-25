@@ -11,6 +11,7 @@ mod notification_preferences;
 mod pages;
 mod palettes;
 mod preferences;
+pub(crate) mod presets;
 mod skill_document;
 pub(crate) use palettes::palette;
 pub(crate) mod widgets;
@@ -19,6 +20,7 @@ pub(crate) use keymap::apply as apply_keybindings;
 pub(crate) use model::Section;
 pub(crate) use pages::command_shortcut;
 pub(crate) use preferences::{ModelChoice, Preferences};
+pub(crate) use presets::{AgentPreset, ConfiguredAgent};
 
 use crate::{
     input::{self, Input},

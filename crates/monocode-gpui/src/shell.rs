@@ -17,6 +17,7 @@ mod project_settings;
 mod quick_composer;
 mod quick_open;
 mod rails;
+pub(crate) use rails::step as sidebar_step;
 mod remote_projects;
 mod remote_sessions;
 mod search;
@@ -514,6 +515,7 @@ pub(crate) struct Shell {
     remote: Arc<monocode_core::remote::Connections>,
     remote_project_picker: Option<remote_projects::Open>,
     remote_refreshing: bool,
+    remote_revisions: HashMap<String, String>,
     remote_marks: HashMap<i64, (bool, bool)>,
     _remote_clock: gpui::Task<()>,
     sessions: HashMap<i64, Entity<Conversation>>,
@@ -733,7 +735,10 @@ impl Shell {
             }
         });
         let metadata: Vec<_> = summaries.iter().map(|s| (s.id, s.cwd.clone())).collect();
-        let workspace = Workspace::restore(saved.as_deref(), &metadata, &cwd);
+        let mut workspace = Workspace::restore(saved.as_deref(), &metadata, &cwd);
+        if crate::paseo_host::active() {
+            crate::paseo_host::restrict_workspace(&mut workspace);
+        }
         monocode_core::cli::initialize(&workspace.preferences.binary_paths);
         let latest_state = Arc::new(Mutex::new(serde_json::to_string(&workspace).unwrap()));
         let quit_state = latest_state.clone();
@@ -831,6 +836,7 @@ impl Shell {
             remote,
             remote_project_picker: None,
             remote_refreshing: false,
+            remote_revisions: HashMap::new(),
             remote_marks: HashMap::new(),
             _remote_clock: remote_clock,
             sessions: HashMap::new(),
@@ -966,76 +972,81 @@ impl Shell {
         };
         this.observe_accounts(cx);
         this.observe_picker_preferences(cx);
-        let mono_owner = cx.weak_entity();
-        let mono_active =
-            this.workspace
+        if !crate::paseo_host::active() {
+            let mono_owner = cx.weak_entity();
+            let mono_active = this
+                .workspace
                 .scope_focus
                 .get(&this.tab_scope())
                 .and_then(|tab| match tab {
                     TitleTab::Mono { id, .. } => Some(id.clone()),
                     _ => None,
                 });
-        let monos = cx.new(|cx| {
-            crate::monos::Monos::new(
-                this.store.clone(),
-                mono_owner,
-                this.workspace.preferences.clone(),
-                mono_active,
-                this.notification_state.region.clone(),
-                cx,
-            )
-        });
-        this.observations.push(
-            cx.subscribe(&monos, |this, _, _: &crate::monos::Changed, cx| {
-                this.sync_mono_search(cx);
-                this.update_usage_provider(cx);
-                this.invalidate_chrome(cx);
-                cx.notify();
-            }),
-        );
-        this.observations.push(cx.subscribe(
-            &monos,
-            |this, _, opened: &crate::monos::TabOpened, cx| {
-                this.mono_opened(opened.0.clone(), cx);
-            },
-        ));
-        this.observations.push(cx.subscribe(
-            &monos,
-            |_, _, request: &crate::monos::ShowDetails, cx| {
-                let id = request.0.clone();
-                cx.spawn(async move |this, cx| {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        if this
-                            .monos
-                            .as_ref()
-                            .is_some_and(|m| m.read(cx).active.as_ref() == Some(&id))
-                        {
-                            this.set_right_panel_open(true, window, cx);
-                        }
-                    });
-                })
-                .detach();
-            },
-        ));
-        let mut mono_chrome = monos.read(cx).overview_chrome();
-        let mut mono_error = monos.read(cx).error.clone();
-        this.observations
-            .push(cx.observe(&monos, move |this, monos, cx| {
-                let chrome = monos.read(cx).overview_chrome();
-                if chrome != mono_chrome {
-                    mono_chrome = chrome;
+            let monos = cx.new(|cx| {
+                crate::monos::Monos::new(
+                    this.store.clone(),
+                    mono_owner,
+                    this.workspace.preferences.clone(),
+                    mono_active,
+                    this.notification_state.region.clone(),
+                    cx,
+                )
+            });
+            this.observations.push(cx.subscribe(
+                &monos,
+                |this, _, _: &crate::monos::Changed, cx| {
+                    this.sync_mono_search(cx);
+                    this.update_usage_provider(cx);
                     this.invalidate_chrome(cx);
                     cx.notify();
-                }
-                let error = &monos.read(cx).error;
-                if *error != mono_error {
-                    mono_error = error.clone();
-                    cx.notify();
-                }
-            }));
-        this.monos = Some(monos);
+                },
+            ));
+            this.observations.push(cx.subscribe(
+                &monos,
+                |this, _, opened: &crate::monos::TabOpened, cx| {
+                    this.mono_opened(opened.0.clone(), cx);
+                },
+            ));
+            this.observations.push(cx.subscribe(
+                &monos,
+                |_, _, request: &crate::monos::ShowDetails, cx| {
+                    let id = request.0.clone();
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if this
+                                .monos
+                                .as_ref()
+                                .is_some_and(|m| m.read(cx).active.as_ref() == Some(&id))
+                            {
+                                this.set_right_panel_open(true, window, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                },
+            ));
+            let mut mono_chrome = monos.read(cx).overview_chrome();
+            let mut mono_error = monos.read(cx).error.clone();
+            this.observations
+                .push(cx.observe(&monos, move |this, monos, cx| {
+                    let chrome = monos.read(cx).overview_chrome();
+                    if chrome != mono_chrome {
+                        mono_chrome = chrome;
+                        this.invalidate_chrome(cx);
+                        cx.notify();
+                    }
+                    let error = &monos.read(cx).error;
+                    if *error != mono_error {
+                        mono_error = error.clone();
+                        cx.notify();
+                    }
+                }));
+            this.monos = Some(monos);
+        }
         this.bind_notices(cx);
-        this.init_app_bridge(cx);
+        if !crate::paseo_host::active() {
+            this.init_app_bridge(cx);
+        }
         for summary in summaries {
             if this
                 .monos
@@ -3830,7 +3841,38 @@ impl Shell {
             self.create_session(self.default_kind(), true, cx);
         }
     }
+    fn add_paseo_project(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !crate::paseo_host::project_ui(&self.workspace.preferences)
+            || self.workspace.projects.iter().any(|p| p == path)
+        {
+            return;
+        }
+        let mut config = crate::paseo_host::ProjectSelection::read(
+            self.workspace
+                .preferences
+                .extra
+                .get(crate::paseo_host::PROJECT_SELECTION),
+        );
+        if !config.added.iter().any(|p| p == path) {
+            config.added.push(path.into());
+        }
+        self.workspace.preferences.extra.insert(
+            crate::paseo_host::PROJECT_SELECTION.into(),
+            serde_json::to_value(config).expect("project selection"),
+        );
+        self.workspace.projects.push(path.into());
+        self.workspace.preferences.extra.insert(
+            "paseo_visible_projects".into(),
+            serde_json::json!(self.workspace.projects),
+        );
+        self.persist(cx);
+    }
     fn open_project(&mut self, cx: &mut Context<Self>) {
+        if crate::paseo_host::active() {
+            self.error = Some("请从侧栏选择现有 Paseo 项目".into());
+            cx.notify();
+            return;
+        }
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -3857,6 +3899,9 @@ impl Shell {
         })
         .detach();
     }
+    fn new_chat(&mut self, cx: &mut Context<Self>) {
+        self.create(self.default_kind(), cx);
+    }
     fn create(&mut self, kind: Kind, cx: &mut Context<Self>) {
         self.create_session(kind, false, cx);
     }
@@ -3880,8 +3925,16 @@ impl Shell {
         let account = crate::accounts::get(cx)
             .map(|center| center.read(cx).selected(kind, &cwd))
             .unwrap_or_default();
-        let access = crate::conversation::default_access(cx);
+        let access = if crate::paseo_host::project_ui(&self.workspace.preferences) {
+            monocode_core::agent::AccessMode::FullAccess
+        } else {
+            crate::conversation::default_access(cx)
+        };
         let effort = crate::conversation::preferred_effort(kind.id(), cx);
+        let preset = self
+            .workspace
+            .preferences
+            .new_chat_preset(kind.id(), model.as_deref());
         let work = cx.background_executor().spawn({
             let cwd = cwd.clone();
             let worktree_cwd = focus.as_ref().map(|f| f.path.clone());
@@ -3906,6 +3959,9 @@ impl Shell {
                 }
                 settings.account = account;
                 settings.worktree_cwd = worktree_cwd;
+                if let Some(preset) = preset {
+                    preset.apply(&mut settings)?;
+                }
                 if settings.model.is_some()
                     || settings.effort.is_some()
                     || !settings.model_settings.is_empty()
@@ -4735,6 +4791,16 @@ impl Shell {
                 let picker = cx.new(|cx| {
                     ProjectPicker::new(&self.workspace.projects, &self.workspace.project, cx)
                         .appearance(self.workspace.project_appearance.clone())
+                        .available_projects(
+                            crate::paseo_host::project_ui(&self.workspace.preferences).then(|| {
+                                self.workspace
+                                    .preferences
+                                    .extra
+                                    .get("paseo_all_projects")
+                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                    .unwrap_or_default()
+                            }),
+                        )
                         .allow_remote()
                 });
                 events.push(cx.subscribe_in(
@@ -4744,6 +4810,7 @@ impl Shell {
                         this.close_menu(cx);
                         match picked {
                             ProjectPicked::Project(path) if *path != this.workspace.project => {
+                                this.add_paseo_project(path, cx);
                                 this.select_project(path.clone(), window, cx)
                             }
                             ProjectPicked::Project(_) => {}
@@ -5373,7 +5440,7 @@ impl Shell {
                 )
                 .into_any_element()
         };
-        div()
+        crate::native_shell::session_row_surface(compact, nested, active)
             .id(("sidebar-session", id as usize))
             .debug_selector(move || format!("sidebar-session-{id}"))
             .group("session-row")
@@ -5383,18 +5450,6 @@ impl Shell {
                 "{} conversation",
                 Kind::from_id(&session.summary.provider).label()
             ))
-            .cursor(CursorStyle::Arrow)
-            // A nested row's `h-5` line and `px-1.5`, inside the card border.
-            .h(px(if compact {
-                if nested { 28. } else { 32. }
-            } else if nested {
-                56.
-            } else {
-                60.
-            }))
-            // Sidebar.tsx's `px-2` inside its 1px card border.
-            .px(px(if nested { 7. } else { 9. }))
-            .rounded_md()
             // The border is dashed for a saved draft. It overlays the row, so
             // the hover anchor still spans the whole card.
             .when(draft, |d| {
@@ -5410,11 +5465,7 @@ impl Shell {
                         .border_color(content(if active { 0.3 } else { 0.25 })),
                 )
             })
-            .flex()
-            .items_center()
-            .when(active, |d| d.bg(content(0.1)))
             .when(started_in_view && !active, |d| d.bg(content(0.05)))
-            .hover(|s| s.bg(content(if active { 0.1 } else { 0.05 })))
             .when(
                 self.sidebar_drop == Some(session_groups::ListDrop::Session(id)),
                 |d| d.bg(content(0.14)),
@@ -5860,6 +5911,34 @@ impl Shell {
                                                 })),
                                         ),
                                     )
+                                    .when(
+                                        crate::paseo_host::project_ui(&self.workspace.preferences),
+                                        |d| {
+                                            d.child(
+                                                div()
+                                                    .id("sidebar-new-chat")
+                                                    .debug_selector(|| "sidebar-new-chat".into())
+                                                    .role(Role::Button)
+                                                    .aria_label("New chat")
+                                                    .cursor(CursorStyle::Arrow)
+                                                    .h(px(28.))
+                                                    .px_2()
+                                                    .gap_1()
+                                                    .rounded_md()
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(12.))
+                                                    .text_color(content(1.))
+                                                    .bg(content(0.1))
+                                                    .hover(|s| s.bg(content(0.18)))
+                                                    .child(icon("plus", 14.))
+                                                    .child("New chat")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.new_chat(cx)
+                                                    })),
+                                            )
+                                        },
+                                    )
                                     .child(
                                         icon_button(
                                             "sidebar-options",
@@ -6060,6 +6139,7 @@ impl Shell {
                         let hovered = self.hovered_space.as_ref() == Some(&path);
                         div()
                             .id(("project-space", ix))
+                            .debug_selector(move || format!("project-space-{ix}"))
                             .group("project-space")
                             .role(Role::Tab)
                             .aria_label(format!("Project {}", self.project_label(&path)))
@@ -6077,6 +6157,17 @@ impl Shell {
                             .when(active, |d| d.bg(content(0.1)))
                             .hover(|s| s.opacity(1.).bg(content(if active { 0.1 } else { 0.05 })))
                             .child(self.project_mark(&path, 12.))
+                            .when(
+                                crate::paseo_host::project_ui(&self.workspace.preferences),
+                                |d| {
+                                    d.gap_1().child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .truncate()
+                                            .child(self.project_label(&path)),
+                                    )
+                                },
+                            )
                             .when(hovered, |d| d.child(self.space_anchor.probe()))
                             .on_hover({
                                 let path = path.clone();
@@ -7163,9 +7254,7 @@ impl Shell {
                                 icon("plus", 14.)
                                     .group_hover("new-tab", |s| s.text_color(content(1.))),
                             )
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.create(this.default_kind(), cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx))),
                     )
                     .child(titlebar_drag_area().flex_1().min_w_0()),
             )
@@ -7511,7 +7600,7 @@ impl Render for Shell {
                 if this.dock_focused(window, cx).is_some() {
                     this.new_terminal(window, cx);
                 } else {
-                    this.create(this.default_kind(), cx);
+                    this.new_chat(cx);
                 }
             }))
             .on_action(
@@ -7797,6 +7886,171 @@ impl Render for Shell {
                     .as_ref()
                     .map(|(view, _)| crate::image_lightbox::overlay(view)),
             )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn paseo_shell_fixture(cx: &mut Context<Shell>) -> Shell {
+    let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store
+        .remember_remote_project(
+            "paseo-fixture",
+            &serde_json::json!({"id":"p", "cwd":"/fixture", "name":"日常"}),
+        )
+        .unwrap();
+    let snapshot = serde_json::json!({"projectId":"p", "revision":1, "status":"idle", "updatedAt":10000,
+    "session":{"id":"a", "harness":"hermes", "title":"原生 Shell · Paseo", "model":"hermes:exact-model", "cwd":"/fixture", "blocks":[
+        {"id":"u", "role":"user", "text":"请保留所有回复，并折叠工作步骤。", "startedAt":1000, "durationMs":9000},
+        {"id":"t", "role":"tool", "text":"", "tool":{"nativeName":"read", "status":"completed", "nativeInput":"{\"filePath\":\"fixture.rs\"}", "detail":"Synthetic hidden output"}},
+        {"id":"a1", "role":"assistant", "text":"第一段报告：这是原版 Monocode Shell。"},
+        {"id":"r", "role":"reasoning", "text":"Synthetic hidden reasoning"},
+        {"id":"a2", "role":"assistant", "text":"第二段回复也应保持可见。"}
+    ]}});
+    let summary = store.register_remote_summary(&project, &snapshot).unwrap();
+    let id = summary.id;
+    let mut state = Workspace::default();
+    state.add_project(&project.key);
+    state.open(id);
+    state.compact_session_cards = false;
+    crate::paseo_host::restrict_workspace(&mut state);
+    // Real project picker/image path; synthetic artwork in the test's temp area.
+    for (index, name) in ["日常", "Bots"].iter().enumerate() {
+        let key = if index == 0 {
+            project.key.clone()
+        } else {
+            "remote://paseo-fixture/second".into()
+        };
+        if !state.projects.contains(&key) {
+            store
+                .remember_remote_project(
+                    "paseo-fixture",
+                    &serde_json::json!({"id":"second","cwd":"/second","name":"Bots"}),
+                )
+                .unwrap();
+            state.projects.push(key.clone());
+        }
+        let path = std::env::temp_dir().join(format!(
+            "paseo-r9-fixture-icon-{}-{index}.png",
+            std::process::id()
+        ));
+        image::RgbaImage::from_pixel(
+            24,
+            24,
+            image::Rgba(if index == 0 {
+                [55, 190, 180, 255]
+            } else {
+                [235, 140, 60, 255]
+            }),
+        )
+        .save(&path)
+        .unwrap();
+        state.project_appearance.insert(
+            key,
+            monocode_core::project_appearance::ProjectAppearance {
+                name: name.to_string(),
+                logo: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+    }
+    state.preferences.extra.insert(
+        crate::paseo_host::PROJECT_SELECTION.into(),
+        serde_json::to_value(crate::paseo_host::ProjectSelection::default()).unwrap(),
+    );
+    state.preferences.extra.insert(
+        "paseo_all_projects".into(),
+        serde_json::json!([
+            project.key,
+            "remote://paseo-fixture/second",
+            "remote://paseo-fixture/hidden"
+        ]),
+    );
+    state.preferences.extra.insert(
+        "paseo_visible_projects".into(),
+        serde_json::json!(state.projects),
+    );
+    state.preferences.agent_presets = vec![crate::settings::AgentPreset {
+        id: "fixture-preset".into(),
+        name: "Saved Hermes preset".into(),
+        provider: "hermes".into(),
+        model: "exact-model".into(),
+        mode_id: "dont_ask".into(),
+        thinking_option_id: None,
+        notes: "Synthetic saved preset".into(),
+        feature_values: Default::default(),
+        extra: Default::default(),
+    }];
+    let saved = serde_json::to_string(&state).unwrap();
+    let shell = Shell::new(
+        Arc::new(Mutex::new(store)),
+        vec![summary],
+        project.key,
+        Some(saved),
+        cx,
+    );
+    shell.sessions[&id].update(cx, |view, cx| {
+        view.install_paseo_test_snapshot(&snapshot, cx)
+    });
+    shell
+}
+
+#[cfg(test)]
+impl Shell {
+    pub(crate) fn paseo_fixture_check_draft_and_add(&mut self, cx: &mut Context<Self>) {
+        let id = self.workspace.active.expect("draft selected");
+        let store = self.store.lock().unwrap();
+        let binding = store.remote_session(id).unwrap().unwrap();
+        assert_eq!(binding.project.key, self.workspace.project);
+        assert!(binding.session_id.is_none());
+        assert!(binding.outbox.is_empty());
+        assert_eq!(
+            store.agent_settings(id).unwrap().unwrap().access,
+            monocode_core::agent::AccessMode::FullAccess
+        );
+        drop(store);
+        self.add_paseo_project("remote://paseo-fixture/hidden", cx);
+        assert_eq!(self.workspace.projects.len(), 3);
+        let saved = crate::paseo_host::ProjectSelection::read(
+            self.workspace
+                .preferences
+                .extra
+                .get(crate::paseo_host::PROJECT_SELECTION),
+        );
+        assert!(
+            saved
+                .added
+                .iter()
+                .any(|p| p == "remote://paseo-fixture/hidden")
+        );
+    }
+    pub(crate) fn paseo_fixture_show_favorites(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_menu(cx);
+        if let Some(view) = self.workspace.active.and_then(|id| self.sessions.get(&id)) {
+            view.update(cx, |view, cx| {
+                view.test_model_favorites(window, cx);
+            });
+        }
+    }
+    pub(crate) fn paseo_fixture_show_switcher(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu(
+            MenuTarget::Header,
+            Anchor::Point(gpui::point(px(20.), px(50.))),
+            window,
+            cx,
+        );
+        if let Some(open) = &self.menu {
+            open.menu.update(cx, |menu, cx| {
+                menu.test_pick_action("switch-project", window, cx)
+            });
+        }
     }
 }
 
