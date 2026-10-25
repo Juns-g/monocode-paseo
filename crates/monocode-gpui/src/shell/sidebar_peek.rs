@@ -64,7 +64,7 @@ impl SidebarPeek {
 impl Shell {
     /// Only the inset layout's collapsed sidebar peeks.
     fn peek_available(&self) -> bool {
-        !self.workspace.classic_layout
+        !self.workspace.boxy_layout()
             && !self.workspace.sidebar_visible
             && self.sidebar_slide.is_none()
             && self.settings.is_none()
@@ -256,7 +256,7 @@ impl Shell {
     fn peek_panel(&self, progress: f32, window: &mut Window) -> gpui::Stateful<gpui::Div> {
         // Glass blurs the dimmed workspace under a faint wash; otherwise the
         // panel takes the window's own surface.
-        let glass = self.window_glass == Some(true);
+        let glass = self.window_glass == Some(true) && !is_light();
         let scale = window.scale_factor();
         let sidebar = if self.sidebar_uncached() {
             self.sidebar_frame.clone().into_any_element()

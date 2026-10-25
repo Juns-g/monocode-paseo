@@ -97,6 +97,8 @@ pub enum Event {
     Reasoning(String),
     Tool(ToolCall),
     Status(String),
+    /// What the turn still waits on after the provider yielded; empty clears it.
+    Background(Vec<BackgroundTask>),
     UsageLimited(crate::usage::Limit),
     Interjection {
         text: String,
@@ -108,6 +110,18 @@ pub enum Event {
         model_settings: HashMap<String, String>,
     },
     Done,
+}
+
+/// A command or subagent left running after the provider yielded its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundTask {
+    pub id: String,
+    pub description: String,
+    pub agent: bool,
+    /// The shell command behind a backgrounded Bash call, when known.
+    pub command: Option<String>,
+    /// Unix milliseconds.
+    pub started_at: u64,
 }
 
 fn codex_error(error: &Value, fallback: &str) -> String {
@@ -550,7 +564,9 @@ impl Protocol {
                         }
                         if self.request.settings.plan {
                             params["sandboxPolicy"] = json!({"type":"readOnly"});
-                            if self.request.settings.operator || self.request.settings.orchestrator
+                            if self.request.settings.operator
+                                || self.request.settings.operator_enabled
+                                || self.request.settings.orchestrator
                             {
                                 params["sandboxPolicy"]["networkAccess"] = true.into();
                             }
@@ -1194,7 +1210,11 @@ impl Protocol {
             tool.input = input.to_string();
         }
         if let Some(changes) = item["changes"].as_array().filter(|_| name == "fileChange") {
-            tool.input = serde_json::to_string(&json!({"path": changes.first().and_then(|c| c["path"].as_str()).unwrap_or("Files")})).unwrap_or_default();
+            tool.input = json!({
+                "path": changes.first().and_then(|c| c["path"].as_str()).unwrap_or("Files"),
+                "paths": changes.iter().filter_map(|c| c["path"].as_str()).collect::<Vec<_>>(),
+            })
+            .to_string();
             tool.output = changes
                 .iter()
                 .map(|c| {
@@ -1810,6 +1830,45 @@ mod tests {
         })
     }
     #[test]
+    fn codex_file_changes_retain_every_edited_path() {
+        let mut protocol = protocol(Kind::Codex);
+        let mut events = Vec::new();
+        protocol.codex_tool(&json!({
+            "type":"fileChange", "id":"edit", "status":"completed",
+            "changes":[{"path":"/repo/a.rs", "diff":"first"}, {"path":"/repo/b.rs", "diff":"second"}]
+        }), true, &mut events);
+        let Event::Tool(tool) = &events[0] else {
+            panic!("missing edit tool")
+        };
+        let input: Value = serde_json::from_str(&tool.input).unwrap();
+        assert_eq!(tool.state, ToolState::Completed);
+        assert_eq!(input["path"], "/repo/a.rs");
+        assert_eq!(input["paths"], json!(["/repo/a.rs", "/repo/b.rs"]));
+    }
+    #[test]
+    fn operator_thread_access_keeps_the_codex_app_bridge_reachable_on_later_turns() {
+        for plan in [false, true] {
+            let mut p = protocol(Kind::Codex);
+            p.request.settings.operator_enabled = true;
+            p.request.settings.plan = plan;
+            assert!(!p.request.settings.operator);
+            assert_eq!(p.codex_access().2["networkAccess"], true);
+            let mut out = Vec::new();
+            p.frame(json!({"id":1,"result":{}}), &mut out).unwrap();
+            p.frame(json!({"id":2,"result":{"thread":{"id":"saved"}}}), &mut out)
+                .unwrap();
+            let started: Value = String::from_utf8_lossy(&out)
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|message| message["method"] == "turn/start")
+                .unwrap();
+            assert_eq!(started["params"]["sandboxPolicy"]["networkAccess"], true);
+            if plan {
+                assert_eq!(started["params"]["sandboxPolicy"]["type"], "readOnly");
+            }
+        }
+    }
+    #[test]
     fn context_reports_use_the_latest_request_and_include_cached_tokens() {
         let mut codex = protocol(Kind::Codex);
         let events = codex.frame(json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"totalTokens":4200},"total":{"totalTokens":99000},"modelContextWindow":272000}}}),&mut Vec::new()).unwrap();
@@ -2118,20 +2177,30 @@ mod process_tests {
     #[test]
     fn cancellation_reaps_child_and_descendant_promptly() {
         for kind in Kind::ALL {
-            let (_tmp, mut request) = fixture("#!/bin/sh\nsleep 30 &\nwait\n");
+            let (_tmp, mut request) =
+                fixture("#!/bin/sh\nsleep 30 &\nprintf ready > ready\nwait\n");
             request.kind = kind;
             request.settings.access = AccessMode::ReadOnly;
+            let ready = request.cwd.join("ready");
             let cancel = Arc::new(AtomicBool::new(false));
             let stop = cancel.clone();
             let timer = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(60));
+                // Wait until the descendant exists, then measure cancellation
+                // independently of provider startup and test-runner load.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !ready.exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let started = ready.exists();
+                let stopped_at = Instant::now();
                 stop.store(true, Ordering::Relaxed);
+                (started, stopped_at)
             });
-            let start = Instant::now();
             assert_eq!(run(request, cancel, |_| Ok(())).unwrap_err(), "Stopped");
-            timer.join().unwrap();
+            let (started, stopped_at) = timer.join().unwrap();
+            assert!(started, "{} fixture did not start", kind.label());
             assert!(
-                start.elapsed() < Duration::from_secs(2),
+                stopped_at.elapsed() < Duration::from_secs(2),
                 "{} cancellation must not wait on provider output",
                 kind.label()
             );
@@ -2139,8 +2208,9 @@ mod process_tests {
     }
     #[test]
     fn crash_preserves_coalesced_partial_text() {
+        // Read initialization before exiting so startup cannot race a closed stdin.
         let (_tmp, request) = fixture(
-            "#!/bin/sh\nprintf '%s\\n' '{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"a\",\"delta\":\"partial\"}}'\n",
+            "#!/bin/sh\nIFS= read -r init\nprintf '%s\\n' '{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"a\",\"delta\":\"partial\"}}'\n",
         );
         let mut text = String::new();
         let result = run(request, Arc::new(AtomicBool::new(false)), |events| {
@@ -2209,7 +2279,8 @@ for line in sys.stdin:
 
     #[test]
     fn malformed_provider_json_fails() {
-        let (_tmp, request) = fixture("#!/bin/sh\nprintf '{invalid json\\n'\n");
+        // Exercise JSON parsing after startup, rather than a broken initialization pipe.
+        let (_tmp, request) = fixture("#!/bin/sh\nIFS= read -r init\nprintf '{invalid json\\n'\n");
         let error = run(request, Arc::new(AtomicBool::new(false)), |_| Ok(())).unwrap_err();
         assert!(error.starts_with("Invalid provider JSON:"), "{error}");
     }

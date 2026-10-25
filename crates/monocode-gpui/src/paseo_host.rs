@@ -533,7 +533,7 @@ mod tests {
                 window
                     .update(cx, |view, _, cx| {
                         view.paseo_mode();
-                        view.turns = turns;
+                        view.set_turns(turns);
                         view.restore_history(history.rows, cx);
                         let _ = view.test_work_rows(false, cx);
                     })

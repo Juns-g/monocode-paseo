@@ -1,12 +1,14 @@
 mod accounts;
 mod approvals;
 mod attachment_drop;
+mod background_tasks;
 mod btw;
 mod commands;
 pub(crate) mod composer_features;
 mod composer_shelf;
 mod edit_last_turn;
 mod follow_up;
+pub(crate) mod git_actions;
 mod history;
 mod mobile;
 mod mono;
@@ -109,6 +111,8 @@ enum ComposerMenu {
     Workspace,
     /// A Mono's model setting pill: 0 is effort, then each model control.
     Setting(usize),
+    /// The commit pill's chevron above the composer.
+    GitActions,
 }
 struct OpenMenu {
     kind: ComposerMenu,
@@ -123,6 +127,10 @@ pub(crate) struct OpenSessionChanges(pub(crate) crate::review::ReviewTab);
 pub(crate) struct Conversation {
     editing_last_turn: edit_last_turn::State,
     btw: Option<Entity<btw::Btw>>,
+    /// The composer box the /btw sheet morphs out of, and how visible the
+    /// composer is under the sheet.
+    btw_home: (AnchorSlot, f32),
+    _btw_observer: Option<Subscription>,
     pub(crate) summary: Session,
     remote_state: remote::State,
     remote_plans: remote_plans::State,
@@ -140,6 +148,7 @@ pub(crate) struct Conversation {
     draft_has_value: bool,
     folder_selected: bool,
     follow_ups: follow_up::FollowUps,
+    background: background_tasks::BackgroundTasks,
     attachments: Vec<std::path::PathBuf>,
     pending_attachments: Vec<std::path::PathBuf>,
     attachment_photos: std::collections::HashMap<
@@ -150,6 +159,8 @@ pub(crate) struct Conversation {
     file_drag: bool,
     attachment_error: Option<String>,
     app_environment: std::collections::HashMap<String, String>,
+    /// The running turn's policy, independent of the next composer's mode.
+    pub(crate) app_read_only: bool,
     planning_orchestration: bool,
     pub(crate) orchestration_plan: Option<monocode_core::orchestration::Plan>,
     orchestration_error: Option<String>,
@@ -185,6 +196,7 @@ pub(crate) struct Conversation {
     approval_ui: approvals::State,
     questions:
         std::collections::VecDeque<(Entity<crate::questions::QuestionCard>, Vec<Subscription>)>,
+    question_overlay: crate::questions::Overlay,
     controls: Option<std::sync::mpsc::Sender<Control>>,
     branch: Option<String>,
     git: Option<monocode_core::git::Snapshot>,
@@ -199,6 +211,14 @@ pub(crate) struct Conversation {
     access_anchor: AnchorSlot,
     account_anchor: AnchorSlot,
     workspace_anchor: AnchorSlot,
+    git_action_anchor: AnchorSlot,
+    /// Files this session's edit tools changed, across its whole history.
+    session_edits: Vec<String>,
+    /// Where `session_edits` stand in Git: uncommitted ones show the pill.
+    session_git: monocode_core::git::SessionChanges,
+    /// The session's latest action commit is on no remote yet: the pill offers Push.
+    session_unpushed: bool,
+    session_edits_generation: u64,
     branch_anchor: AnchorSlot,
     context_anchor: AnchorSlot,
     composer_anchor: AnchorSlot,
@@ -295,6 +315,13 @@ impl Conversation {
         } else {
             self.draft_hint
         }
+    }
+    pub(crate) fn archive_shortcut_blocked(&self, cx: &gpui::App) -> bool {
+        self.menu.is_some()
+            || self.response_menu.is_some()
+            || self.git_picker.is_some()
+            || self.needs_approval()
+            || self.input.read(cx).is_composing()
     }
     pub(crate) fn needs_approval(&self) -> bool {
         !self.approvals.is_empty() || !self.questions.is_empty()
@@ -506,6 +533,7 @@ impl Conversation {
             let shown = review.read(cx).shown();
             this.transcript
                 .update(cx, |view, cx| view.set_review_shown(shown, cx));
+            cx.notify();
         });
         let transcript = cx.new(|_| {
             let mut view = TranscriptView::new();
@@ -541,6 +569,8 @@ impl Conversation {
         Self {
             editing_last_turn: Default::default(),
             btw: None,
+            btw_home: (AnchorSlot::default(), 1.),
+            _btw_observer: None,
             store,
             mono_turn: 0,
             submission_generation: 0,
@@ -558,6 +588,7 @@ impl Conversation {
             draft_has_value: false,
             folder_selected: false,
             follow_ups: Default::default(),
+            background: Default::default(),
             attachments: Vec::new(),
             pending_attachments: Vec::new(),
             attachment_photos: Default::default(),
@@ -565,6 +596,7 @@ impl Conversation {
             file_drag: false,
             attachment_error: None,
             app_environment: Default::default(),
+            app_read_only: false,
             planning_orchestration: false,
             orchestration_plan: None,
             orchestration_error: None,
@@ -605,6 +637,7 @@ impl Conversation {
             approvals: Default::default(),
             approval_ui: Default::default(),
             questions: Default::default(),
+            question_overlay: Default::default(),
             controls: None,
             branch: git.as_ref().and_then(|s| s.current.clone()),
             git,
@@ -619,6 +652,11 @@ impl Conversation {
             access_anchor: AnchorSlot::default(),
             account_anchor: AnchorSlot::default(),
             workspace_anchor: AnchorSlot::default(),
+            git_action_anchor: AnchorSlot::default(),
+            session_edits: Vec::new(),
+            session_git: Default::default(),
+            session_unpushed: false,
+            session_edits_generation: 0,
             branch_anchor: AnchorSlot::default(),
             context_anchor: AnchorSlot::default(),
             composer_anchor: AnchorSlot::default(),
@@ -645,7 +683,13 @@ impl Conversation {
             return;
         }
         self.transcript
-            .update(cx, |view, cx| view.reveal_search(row, &query, cx));
+            .update(cx, |view, cx| view.reveal_saved_search(row, &query, cx));
+    }
+    /// Reads this conversation's older turns for the transcript as it scrolls.
+    pub(crate) fn history_pager(&self) -> crate::transcript::HistoryPager {
+        let store = self.store.clone();
+        let id = self.summary.id;
+        Arc::new(move |before, all| locked(&store)?.load_before(id, before, all))
     }
     pub(crate) fn load(&mut self, cx: &mut Context<Self>) {
         if self.is_remote() {
@@ -676,16 +720,30 @@ impl Conversation {
             let git = crate::git_cache::load(Path::new(execution_cwd)).ok();
             (
                 locked(&store)
-                    .and_then(|s| s.load(id))
-                    .map(|history| crate::transcript::PreparedHistory::new(history.rows, mono)),
+                    .and_then(|s| {
+                        let history = s.load(id)?;
+                        let edits = if mono {
+                            Vec::new()
+                        } else {
+                            git_actions::restored_session_edits(&s, id, &history.rows)?
+                        };
+                        Ok((history, edits))
+                    })
+                    .map(|(history, edits)| {
+                        (
+                            crate::transcript::PreparedHistory::new(history.rows, mono),
+                            edits,
+                        )
+                    }),
                 git,
                 settings,
                 locked(&store).and_then(|s| s.context_usage(id)),
                 locked(&store).and_then(|s| s.follow_ups(id)),
+                locked(&store).and_then(|s| s.history_before(id)),
             )
         });
         cx.spawn(async move |this, cx| {
-            let (result, git, settings, context, follow_ups) = work.await;
+            let (result, git, settings, context, follow_ups, before) = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 this.branch = git.as_ref().and_then(|s| s.current.clone());
@@ -711,7 +769,7 @@ impl Conversation {
                 // historical turn provenance still belongs to the loaded rows.
                 if let Ok(Some(settings)) = &settings {
                     this.transcript
-                        .update(cx, |view, _| view.turns = settings.turns.clone());
+                        .update(cx, |view, _| view.set_turns(settings.turns.clone()));
                     this.settings.turns = settings.turns.clone();
                 }
                 if let Ok(Some(mut settings)) = settings
@@ -739,9 +797,13 @@ impl Conversation {
                     this.settings.environment = environment;
                 }
                 match result {
-                    Ok(history) => {
-                        this.transcript
-                            .update(cx, |v, cx| v.install_prepared_history(history, cx));
+                    Ok((history, edits)) => {
+                        this.remember_session_edits(edits);
+                        let pager = this.history_pager();
+                        this.transcript.update(cx, |v, cx| {
+                            v.install_prepared_history(history, cx);
+                            v.set_history_pager(before.ok().flatten(), Some(pager));
+                        });
                         this.status = "Ready".into();
                         this.loaded = true;
                         if let Some((row, query)) = this.pending_search.take() {
@@ -759,6 +821,12 @@ impl Conversation {
             });
         })
         .detach();
+    }
+    /// The quick composer's files, sent with its prompt.
+    pub(crate) fn quick_attach(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if !paths.is_empty() {
+            self.add_attachments(paths, cx);
+        }
     }
     pub(crate) fn quick_submit(
         &mut self,
@@ -977,6 +1045,12 @@ impl Conversation {
         let summary = self.summary.clone();
         let store = self.store.clone();
         let cancel = self.cancel.clone();
+        // Composer modes reset after Send; the thread grant and running turn's
+        // access policy must outlive that reset and edits to the next draft.
+        self.settings.operator_enabled |= self.settings.operator;
+        self.app_read_only = self.settings.plan
+            || self.settings.orchestrator
+            || self.settings.access == AccessMode::ReadOnly;
         let mut settings = self.settings.clone();
         if let Some(model) = self.model_info() {
             for control in &model.controls {
@@ -1105,6 +1179,11 @@ impl Conversation {
                         let needed_approval = this.needs_approval();
                         let incoming_notification_input = !stopping
                             && (!update.approvals.is_empty() || !update.questions.is_empty());
+                        let mono_queue_changed = this.settings.mono.is_some()
+                            && (update.turn_ready
+                                || update.delivered.is_some()
+                                || !update.follow_up_delivered.is_empty()
+                                || !update.follow_up_errors.is_empty());
                         this.transcript.update(cx, |v, cx| {
                             v.patch(update.start, update.rows, cx);
                             if stopping {
@@ -1188,21 +1267,31 @@ impl Conversation {
                             this.follow_ups.ready = true;
                         }
                         for id in update.follow_up_delivered {
-                            this.follow_up_delivered(&id, cx);
+                            if this.settings.mono.is_some() {
+                                this.mono_message_delivered(id, cx);
+                            } else {
+                                this.follow_up_delivered(&id, cx);
+                            }
                         }
                         for (id, error) in update.follow_up_errors {
-                            this.fail_follow_up(&id, error, cx);
+                            if this.settings.mono.is_some() {
+                                this.mono_message_failed(id, error);
+                            } else {
+                                this.fail_follow_up(&id, error, cx);
+                            }
                         }
                         if let Some(id) = update.delivered {
                             if this.settings.mono.is_some() {
-                                this.mono_ui.delivered = Some(id);
-                                this.sync_mono_pending(cx);
+                                this.mono_message_delivered(id, cx);
                             } else {
                                 this.follow_up_delivered(&id, cx);
                             }
                         }
                         if !stopping || finished {
                             this.status = update.status;
+                        }
+                        if let Some(tasks) = update.background.filter(|_| !stopping) {
+                            this.set_background(tasks, cx);
                         }
                         if !stopping {
                             this.approvals.extend(update.approvals);
@@ -1245,7 +1334,9 @@ impl Conversation {
                                         cx.notify();
                                         return;
                                     }
-                                    this.questions.pop_front();
+                                    if let Some((card, _)) = this.questions.pop_front() {
+                                        this.question_overlay.release(card, cx);
+                                    }
                                     this.status = if !this.approvals.is_empty() {
                                         "Waiting for approval"
                                     } else if !this.questions.is_empty() {
@@ -1289,6 +1380,7 @@ impl Conversation {
                             this.summary.updated_at = monocode_core::time::now_ms();
                             this.busy = false;
                             this.stopping = false;
+                            this.clear_background();
                             if this.is_remote() {
                                 this.refresh_remote_snapshot(cx);
                             }
@@ -1342,13 +1434,14 @@ impl Conversation {
                             } else {
                                 this.finish_orchestration_plan(cx);
                             }
-                            this.settings.turns = this.transcript.read(cx).turns.clone();
+                            this.settings.turns = this.transcript.read(cx).window_turns();
                             this.save_settings(cx);
                             this.refresh_git(cx);
                             this.run_history_actions(cx);
                             this.mono_flush_external(cx);
                             cx.emit(SessionChanged);
                         } else if incoming_notification_input
+                            || mono_queue_changed
                             || needed_approval != this.needs_approval()
                         {
                             cx.emit(SessionChanged);
@@ -1597,6 +1690,7 @@ impl Conversation {
         if self.settings.mono.is_some() || self.is_remote() {
             return;
         }
+        self.collect_session_edits(cx);
         let cwd = self.execution_cwd().to_owned();
         self.review.update(cx, |review, cx| {
             if review.session().1 == cwd {
@@ -1861,6 +1955,9 @@ impl Conversation {
             if let Some(preset) = preset {
                 self.select_agent_preset(preset, cx);
             }
+            return;
+        }
+        if self.git_action_choice(id, cx) {
             return;
         }
         if let Some(choice) = id.strip_prefix("recent-model:") {
@@ -2164,6 +2261,7 @@ impl Conversation {
                     self.settings.pending_provider_switch =
                         Some(monocode_core::agent::ProviderSwitch {
                             from: self.summary.provider.clone(),
+                            model_label: self.model_label().to_string(),
                             cwd: self.execution_cwd().to_owned(),
                             model: self.model.clone(),
                             model_settings: self.settings.model_settings.clone(),
@@ -2255,6 +2353,7 @@ impl Conversation {
             ComposerMenu::Access => &self.access_anchor,
             ComposerMenu::Account => &self.account_anchor,
             ComposerMenu::Workspace => &self.workspace_anchor,
+            ComposerMenu::GitActions => &self.git_action_anchor,
             ComposerMenu::Setting(ix) => self
                 .mono_ui
                 .setting_anchors
@@ -2467,6 +2566,12 @@ impl Conversation {
                 );
                 ("Add to message", items, 250., MenuStyle::Composer)
             }
+            ComposerMenu::GitActions => (
+                "Git actions",
+                self.git_action_menu_items(cx),
+                250.,
+                MenuStyle::Composer,
+            ),
             // ModelPicker: a "Model" row whose flyout lists the models.
             ComposerMenu::Model => {
                 let list = cx.new(|cx| {
@@ -2650,6 +2755,7 @@ impl Conversation {
             self.save_follow_ups(cx);
         }
         self.follow_ups.ready = false;
+        self.clear_background();
         self.approvals.clear();
         self.questions.clear();
         self.controls = None;
@@ -2667,9 +2773,11 @@ impl Conversation {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<Entity<crate::composer_runner::Runner>> {
-        if cx
-            .try_global::<crate::settings::Preferences>()
-            .is_some_and(|p| !p.composer_mascot)
+        // A Mono already signs its turns with its own mascot.
+        if self.settings.mono.is_some()
+            || cx
+                .try_global::<crate::settings::Preferences>()
+                .is_some_and(|p| !p.composer_mascot)
         {
             return None;
         }
@@ -2685,6 +2793,7 @@ impl Conversation {
         Some(runner)
     }
     fn composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let radius = 12.;
         let command = if self.follow_ups.draft_selected {
             Some(input::Command::Draft)
         } else if self.settings.orchestrator {
@@ -2743,6 +2852,7 @@ impl Conversation {
             .children(self.model_list_popover(cx))
             .children(self.orchestration_card(cx))
             .children(if self.is_remote() { None } else { self.usage_notice(false, cx) })
+            .child(self.background_shelf(window, cx))
             .child(self.message_queue(window, cx))
             .children(if self.is_remote() { None } else { self.auth_notice(cx) })
             .when(self.settings.worktree_removed,|d|d.child(div().mb_2().p_3().rounded_lg().border_1().border_color(content(0.1)).flex().items_center().gap_3().text_size(px(12.)).child(div().flex_1().child("Worktree deleted. Select a branch or worktree to continue this conversation.")).child(tool_pill("reattach-worktree","Select worktree").child("Select worktree").on_click(cx.listener(|this,_,window,cx|this.open_git(GitMode::Worktree,window,cx))))))
@@ -2800,12 +2910,17 @@ impl Conversation {
             })
             .child(self.approval_shelf(window, cx))
             .child(
-                crate::native_shell::composer_surface(self.input.focus_handle(cx).is_focused(window))
+                div().id("composer-box").flex().flex_col()
                     .capture_action(cx.listener(|this, _: &input::Paste, _, cx| {
                         if this.paste_attachments(cx) {
                             cx.stop_propagation();
                         }
                     }))
+                    .relative()
+                    .rounded(px(radius))
+                    .border_1()
+                    .border_color(composer_border(self.input.focus_handle(cx).is_focused(window)))
+                    .shadow(composer_shadow())
                     .when(self.file_drag, |d| d.border_color(accent_color().opacity(0.6)))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2814,12 +2929,14 @@ impl Conversation {
                         }),
                     )
                     .child(self.completion.read(cx).composer_probe())
+                    .child(self.btw_home.0.probe())
+                    .child(composer_surface(radius))
                     .children(self.attachment_chips(cx))
                     .child(
-                        crate::native_shell::composer_input().child(self.completion.clone()),
+                        div().px_3().pt(px(14.)).pb(px(14.)).child(self.completion.clone()),
                     )
                     .child(
-                        crate::native_shell::composer_toolbar()
+                        div().flex().items_center().gap_1().px_2().pb(px(10.))
                             .child(
                                 tool_pill("composer-add", "Add files or choose a mode")
                                     .aria_expanded(self.menu_is(ComposerMenu::Add))
@@ -2929,7 +3046,9 @@ impl Conversation {
                     )
                     .children(self.attachment_drop_overlay(12.)),
             )
-            .children(runner)
+            .children(runner.map(|runner| {
+                runner.cached(crate::composer_runner::Runner::placement())
+            }))
             .children(self.remote_notice(cx))
             .child(self.workspace_bar(cx))
             .into_any_element()
@@ -3146,24 +3265,28 @@ impl Conversation {
             && (!self.preparing_worktree || self.busy || self.stopping)
             && (busy || (has_value && self.loaded))
             && (busy || !draft || (!self.busy && self.follow_ups.state.draft.is_none()));
-        crate::native_shell::composer_action(busy, enabled)
-            .aria_label(if busy {
+        send_button(
+            "send-or-stop",
+            if busy {
                 "Stop"
             } else if draft {
                 "Save draft"
             } else {
                 "Send"
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !enabled {
-                    return;
-                }
-                if busy {
-                    this.stop(cx);
-                } else {
-                    this.send(cx);
-                }
-            }))
+            },
+            busy,
+            enabled,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if !enabled {
+                return;
+            }
+            if busy {
+                this.stop(cx);
+            } else {
+                this.send(cx);
+            }
+        }))
     }
     // EmptySession.tsx: the composer centred under its question, or resting
     // where it will dock once a neighbouring pane squeezes it narrower than
@@ -3272,7 +3395,7 @@ pub(crate) fn preferred_effort(provider: &str, cx: &gpui::App) -> Option<String>
     cx.try_global::<crate::settings::Preferences>()
         .and_then(|prefs| prefs.provider_efforts.get(provider).cloned())
 }
-fn effort_name(value: &str) -> String {
+pub(crate) fn effort_name(value: &str) -> String {
     match value {
         "default" => "Default",
         "none" => "None",
@@ -3577,11 +3700,20 @@ impl Render for Conversation {
         }
         self.attachment_drop_target("session-chat", cx)
             .relative()
-            .capture_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
-                if this.close_remote_plan(cx) {
-                    cx.stop_propagation();
-                }
-            }))
+            .capture_action(
+                cx.listener(|this, _: &crate::shell::DismissMenu, window, cx| {
+                    if this.close_remote_plan(cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    // BtwSheet: Esc anywhere in this pane folds an open sheet away.
+                    if let Some(btw) = this.btw.clone()
+                        && btw.update(cx, |btw, cx| btw.dismiss(window, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .flex()
             .flex_col()
             .size_full()
@@ -3595,13 +3727,40 @@ impl Render for Conversation {
                         .fold(panel, |panel, region| panel.ignore(region.clone())),
                 )
             })
-            .child(
-                div().flex_1().min_h_0().child(
-                    self.transcript
-                        .clone()
-                        .cached(StyleRefinement::default().size_full()),
-                ),
-            )
+            .child({
+                let pill = self.git_action_pill(cx);
+                let beside = pill.is_some();
+                self.transcript
+                    .update(cx, |t, cx| t.set_jump_beside_pill(beside, cx));
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        self.transcript
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
+                    // Level with the transcript's jump button, which moves to
+                    // the column's other end.
+                    .children(pill.map(|pill| {
+                        div()
+                            .absolute()
+                            .bottom(px(8.))
+                            .left_0()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(COMPOSER_COLUMN))
+                                    .px(px(16.))
+                                    .flex()
+                                    .child(pill),
+                            )
+                    }))
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -3612,12 +3771,22 @@ impl Render for Conversation {
                         div()
                             .w_full()
                             .max_w(px(COMPOSER_COLUMN))
+                            .opacity(self.btw_home.1)
                             .flex()
                             .flex_col()
                             .px(px(10.))
                             .pb(px(6.))
-                            .when_some(self.questions.front(), |d, (card, _)| d.child(card.clone()))
-                            .child(self.composer_motion.clone().wrap(self.composer(window, cx))),
+                            .child({
+                                let composer = self
+                                    .composer_motion
+                                    .clone()
+                                    .wrap(self.composer(window, cx))
+                                    .into_any_element();
+                                let focus = self.input.focus_handle(cx);
+                                let card = self.questions.front().map(|(card, _)| card);
+                                self.question_overlay
+                                    .wrap(composer, card, &focus, window, cx)
+                            }),
                     ),
             )
             .when_some(self.btw.as_ref(), |d, sheet| d.child(sheet.clone()))
@@ -3633,7 +3802,7 @@ fn tool_pill(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div>
         .role(Role::Button)
         .aria_label(label)
         .group(id)
-        .cursor(CursorStyle::Arrow)
+        .cursor_pointer()
         .relative()
         .flex_shrink_0()
         .h(px(26.))
@@ -3650,6 +3819,70 @@ fn tool_pill(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div>
     let pill = pill.debug_selector(move || id.into());
     pill
 }
+/// `[data-composer-box]::before`: the frosted (or, in light themes, solid)
+/// surface inside the composer's border.
+fn composer_surface(radius: f32) -> impl IntoElement {
+    let blur = composer_blur();
+    let fill = composer_fill();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let surface = gpui::fill(bounds, fill).corner_radii(px(radius - 1.));
+            #[cfg(target_os = "macos")]
+            let surface = if blur > 0. {
+                surface.border_color(gpui_apple::metal_renderer::backdrop_blur_marker(
+                    blur * window.scale_factor(),
+                ))
+            } else {
+                surface
+            };
+            #[cfg(not(target_os = "macos"))]
+            let _ = blur;
+            window.paint_quad(surface);
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+/// ComposerAction: the solid send button, or a stop square while busy.
+fn send_button(
+    id: &'static str,
+    label: &'static str,
+    busy: bool,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let accent = primary_action(enabled);
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .flex_shrink_0()
+        .size(px(26.))
+        .rounded_md()
+        .flex()
+        .items_center()
+        .justify_center()
+        .map(|d| match accent {
+            Some((fill, _)) => d
+                .bg(fill)
+                .when(enabled, |d| d.hover(|s| s.bg(fill.blend(content(0.12))))),
+            None => d
+                .bg(white(if enabled { 1. } else { 0.3 }))
+                .when(enabled, |d| d.hover(|s| s.bg(white(0.9)))),
+        })
+        .map(|d| {
+            let ink = accent.map_or(black(if enabled { 1. } else { 0.4 }), |(_, ink)| ink);
+            if busy {
+                d.child(div().size(px(10.)).rounded(px(2.)).bg(ink))
+            } else {
+                d.child(icon("send", 14.).text_color(ink))
+            }
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
 // GitPickerTrigger: the quiet `h-6` controls in the bar under the box.
 fn bar_trigger(
     id: &'static str,
@@ -3660,7 +3893,7 @@ fn bar_trigger(
         .id(id)
         .role(Role::Button)
         .group(id)
-        .cursor(CursorStyle::Arrow)
+        .cursor_pointer()
         .min_w_0()
         .h(px(24.))
         .ml(px(-6.))
@@ -3742,7 +3975,7 @@ impl Conversation {
         self.settings.turns = turns.clone();
         self.transcript.update(cx, |view, cx| {
             view.paseo_mode();
-            view.turns = turns;
+            view.set_turns(turns);
             view.restore_history(history.rows, cx);
         });
     }

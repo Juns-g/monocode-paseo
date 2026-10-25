@@ -107,9 +107,16 @@ impl Shell {
                 .unwrap_or_default(),
             catalogs,
             classic: self.workspace.classic_layout,
+            new_layout_boxy: self.workspace.new_layout_boxy,
             cwd: self.workspace.project.clone(),
             project_label: self.project_label(&self.workspace.project),
             archived,
+            archived_projects: self
+                .workspace
+                .archived_projects
+                .iter()
+                .map(|path| (path.clone(), self.project_label(path)))
+                .collect(),
             projects: self
                 .workspace
                 .projects
@@ -147,7 +154,12 @@ impl Shell {
                     }
                 }
                 SettingsEvent::WhatsNew => {
-                    this.open_whats_new(env!("CARGO_PKG_VERSION").into(), cx)
+                    this.open_whats_new(crate::notifications::updater::version().into(), cx)
+                }
+                SettingsEvent::CheckAppUpdates => {
+                    this.notification_state
+                        .updater
+                        .update(cx, |updater, cx| updater.check(true, cx));
                 }
                 SettingsEvent::CheckHarnessUpdates => {
                     let hidden = this.workspace.preferences.hidden_providers.clone();
@@ -168,6 +180,11 @@ impl Shell {
                     }
                     this.sync_settings(cx);
                 }
+                SettingsEvent::NewLayoutBoxy(boxy) => {
+                    this.workspace.new_layout_boxy = *boxy;
+                    this.layout_changed(cx);
+                    this.sync_settings(cx);
+                }
                 SettingsEvent::OpenSession(id) => {
                     this.close_settings(window, cx);
                     this.open(*id, window, cx);
@@ -180,6 +197,10 @@ impl Shell {
                     }
                 }
                 SettingsEvent::Delete(id) => this.delete_from_settings(*id, window, cx),
+                SettingsEvent::UnarchiveProject(path) => this.unarchive_project(path, cx),
+                SettingsEvent::DeleteProject(path) => {
+                    this.confirm_delete_project(path.clone(), window, cx)
+                }
                 SettingsEvent::RemoveWorktree {
                     cwd,
                     path,
@@ -321,7 +342,6 @@ impl Shell {
         }
         self.refresh_notification_permission();
         self.configure_quick_composer(cx);
-        crate::file_editor::menus(&self.workspace.preferences, cx);
         monocode_core::cli::initialize(&self.workspace.preferences.binary_paths);
         self.keep_visible_idle_agents(cx);
         monocode_core::provider::configure_idle_agents(
@@ -332,7 +352,10 @@ impl Shell {
             monos.update(cx, |m, cx| m.set_preferences(prefs, cx));
         }
         crate::settings::apply_keybindings(&self.workspace.preferences, cx);
+        // After the keymap, so the menu shows rebound shortcuts.
+        crate::app_menu::install(&self.workspace.preferences, cx);
         cx.set_global(self.workspace.preferences.clone());
+        self.sync_right_panel(cx);
         if let Some(center) = crate::accounts::get(cx) {
             center.update(cx, |center, cx| {
                 let changed = center.mask_emails != self.workspace.preferences.mask_emails

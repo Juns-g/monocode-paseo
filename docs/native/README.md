@@ -12,8 +12,9 @@ uses React/Tauri. Native builds have their own Cargo workspace and lockfile.
 - At least one installed, signed-in agent CLI. See [provider setup](../providers.md).
 
 The native commands do not require `npm install` or a frontend build.
-macOS is the primary preview target. Linux and Windows GUI builds and interaction
-remain unverified; see [preview limitations](parity.md).
+macOS is the primary preview target. A Linux ARM64 source build has been
+smoke-tested in a VM; Linux x64 packages and Windows GUI interaction still need
+runtime testing. See [preview limitations](parity.md).
 
 ## Develop
 
@@ -52,14 +53,14 @@ open "crates/monocode-gpui/target/release/Monocode Native.app"
 ```
 
 The app has a separate name and application ID (`dev.usemono.gpui`) so it can be
-installed alongside MonoCode. It is signed locally, without Apple notarization
-or automatic updates. Linux and Windows builds produce a standalone executable
+installed alongside MonoCode. Local source builds are signed locally, without
+Apple notarization or configured automatic updates. Linux and Windows builds
+produce a standalone executable
 under `crates/monocode-gpui/target/release/`. `CARGO_TARGET_DIR` and
 `CARGO_BUILD_TARGET` can change these output paths.
 
-The native preview is currently distributed as source. The **Monocode Native
-Preview** GitHub Actions workflow runs checks and build verification. Production
-release tags and updater feeds still use Tauri.
+The **Monocode Native Preview** GitHub Actions workflow runs checks and build
+verification.
 
 ## Data and configuration
 
@@ -76,11 +77,20 @@ Development stores `monocode.db` under:
 Release builds open `com.monocode.desktop/monocode.db` under macOS Application
 Support, Linux's XDG data directory, or Windows' `%APPDATA%`. The app uses the
 existing desktop schema and session IDs. GPUI preferences are saved beside the
-database in `monocode.db.gpui.json`.
+database in `monocode.db.gpui.sqlite3`.
 
-On macOS, supported desktop preferences and workspace state are read from the
-installed app. Native preference edits are stored separately. Some desktop
-layout concepts still need native support; see [preview limitations](parity.md).
+Supported desktop preferences and workspace state are read from the installed
+app's webview localStorage on macOS and Linux. The Windows WebView2 reader is
+implemented and covered by synthetic fixtures on Linux; reading a real Windows
+profile remains unverified. Native preference edits are stored separately.
+Some desktop layout concepts still need native support; see
+[preview limitations](parity.md).
+
+The Windows reader always opens a temporary copy of localStorage. Copying while
+Tauri is writing is best-effort: an inconsistent copy can leave desktop
+preferences incomplete or unavailable for that launch. Close Tauri before
+starting GPUI for the first time. See [verification](verification.md) for
+recorded checks.
 
 To inspect the installed database without opening a window or changing it, use
 the executable from a release build:

@@ -76,6 +76,7 @@ impl Protocol {
             if !self.claude_prompt_sent && started.elapsed() >= Duration::from_secs(8) {
                 self.claude_prompt(stdin)?;
             }
+            self.sync_background(&mut events);
             if self.claude_result_seen
                 && self.activities.claude_background.is_empty()
                 && self.activities.claude_pending.is_empty()
@@ -157,7 +158,9 @@ impl Protocol {
 
     pub(super) fn codex_access(&self) -> (Value, &'static str, Value, &'static str) {
         let (policy, sandbox, mut sandbox_policy, reviewer) = self.request.settings.access.codex();
-        if (self.request.settings.operator || self.request.settings.orchestrator)
+        if (self.request.settings.operator
+            || self.request.settings.operator_enabled
+            || self.request.settings.orchestrator)
             && sandbox_policy["type"] != "dangerFullAccess"
         {
             sandbox_policy["networkAccess"] = true.into();

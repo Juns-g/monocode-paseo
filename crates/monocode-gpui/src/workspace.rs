@@ -51,6 +51,18 @@ impl TitleTab {
     }
 }
 
+/// A named section of projects in the original project navigation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct ProjectRailGroup {
+    pub id: String,
+    pub name: String,
+    pub collapsed: bool,
+    pub color_index: Option<usize>,
+    pub custom_color: Option<String>,
+    pub mascot: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Workspace {
@@ -68,6 +80,9 @@ pub(crate) struct Workspace {
     pub tab_workspaces: HashMap<i64, String>,
     pub active: Option<i64>,
     pub projects: Vec<String>,
+    /// Projects archived from the rail, newest first. Their chats stay in
+    /// history; adding the project again takes it out of this list.
+    pub archived_projects: Vec<String>,
     pub project: String,
     /// Last focused open session in each project, independent of tab order.
     pub project_focus: HashMap<String, i64>,
@@ -97,9 +112,22 @@ pub(crate) struct Workspace {
     pub focused: HashMap<i64, i64>,
     /// Each project's terminal dock (ProjectTerminalDock), by project path.
     pub docks: HashMap<String, TerminalDock>,
-    /// React's classic layout: a full-height sidebar beside a full-height
-    /// workspace that holds its own tabs and footer, instead of the inset card.
+    /// Each project's saved commands, run from the footer's Actions button.
+    pub actions: HashMap<String, Vec<ProjectAction>>,
+    /// The id of the action each project last ran; the footer shows it.
+    pub last_actions: HashMap<String, String>,
+    /// Original layout: separate project and session sidebars.
     pub classic_layout: bool,
+    /// The new single-sidebar layout can keep its full-height, square frame.
+    pub new_layout_boxy: bool,
+    pub project_rail_open: bool,
+    pub project_rail_monos_pinned: bool,
+    pub project_rail_width: f32,
+    pub project_rail_pinned: HashSet<String>,
+    pub project_rail_groups: Vec<ProjectRailGroup>,
+    pub project_rail_assignments: HashMap<String, String>,
+    pub classic_sidebar_tabs: HashMap<String, String>,
+    pub classic_sidebar_tab_order: Vec<String>,
     pub new_layout_prompt_dismissed: bool,
     pub preferences: crate::settings::Preferences,
     pub session_filters: monocode_core::session_filters::Filters,
@@ -112,6 +140,29 @@ pub(crate) struct Workspace {
     pub desktop_workspace_snapshot: Option<serde_json::Value>,
     /// Exact source strings retained for preferences with no native equivalent.
     pub desktop_preferences_metadata: Option<serde_json::Value>,
+}
+
+/// A saved command the footer runs in a terminal with one click.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ProjectAction {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    /// One of `ACTION_ICONS`.
+    pub icon: String,
+}
+/// The icons an action can wear, in picker order; the first is the default.
+pub(crate) const ACTION_ICONS: [&str; 6] =
+    ["play", "test-tube", "hammer", "rocket", "bug", "package"];
+impl ProjectAction {
+    pub fn icon(&self) -> &'static str {
+        ACTION_ICONS
+            .iter()
+            .find(|icon| **icon == self.icon)
+            .copied()
+            .unwrap_or(ACTION_ICONS[0])
+    }
 }
 
 /// Port of src/features/projects/model/projectTerminal.ts.
@@ -242,6 +293,7 @@ impl Default for Workspace {
             tab_workspaces: HashMap::new(),
             active: None,
             projects: Vec::new(),
+            archived_projects: Vec::new(),
             project: String::new(),
             project_focus: HashMap::new(),
             recent_files: HashMap::new(),
@@ -263,7 +315,19 @@ impl Default for Workspace {
             layouts: Default::default(),
             focused: Default::default(),
             docks: Default::default(),
+            actions: HashMap::new(),
+            last_actions: HashMap::new(),
             classic_layout: false,
+            // Fresh installs start on the boxy frame; saved choices are kept.
+            new_layout_boxy: true,
+            project_rail_open: true,
+            project_rail_monos_pinned: false,
+            project_rail_width: 220.,
+            project_rail_pinned: HashSet::new(),
+            project_rail_groups: Vec::new(),
+            project_rail_assignments: HashMap::new(),
+            classic_sidebar_tabs: HashMap::new(),
+            classic_sidebar_tab_order: Vec::new(),
             new_layout_prompt_dismissed: false,
             preferences: crate::settings::Preferences::default(),
             session_filters: Default::default(),
@@ -275,10 +339,95 @@ impl Default for Workspace {
     }
 }
 impl Workspace {
+    /// Seed original-rail concepts from the exact desktop preference strings.
+    /// Native edits then live in their own persisted fields.
+    pub(crate) fn restore_project_rail_metadata(&mut self) {
+        let Some(metadata) = self.desktop_preferences_metadata.as_ref() else {
+            return;
+        };
+        let read = |key: &str| -> Option<serde_json::Value> {
+            metadata
+                .get(key)?
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+        };
+        if let Some(value) = read("monocode.railMonosPinned") {
+            self.project_rail_monos_pinned = value.as_bool().unwrap_or(false);
+        }
+        if self.classic_sidebar_tab_order.is_empty()
+            && let Some(value) = read("monocode.sidebarTabOrder")
+        {
+            self.classic_sidebar_tab_order = serde_json::from_value::<Vec<String>>(value)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|tab| ["sessions", "files", "changes"].contains(&tab.as_str()))
+                .collect();
+        }
+        if self.classic_sidebar_tabs.is_empty()
+            && let Some(value) = read("monocode.projectSidebarTabs.v1")
+        {
+            self.classic_sidebar_tabs = serde_json::from_value::<HashMap<String, String>>(value)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, tab)| ["sessions", "files", "changes"].contains(&tab.as_str()))
+                .collect();
+        }
+        if let Some(value) = read("monocode.projectRailPinned") {
+            self.project_rail_pinned = serde_json::from_value(value).unwrap_or_default();
+        }
+        if let Some(value) = read("monocode.projectGroups") {
+            self.project_rail_groups = serde_json::from_value(value).unwrap_or_default();
+        }
+        if let Some(value) = read("monocode.projectGroupAssignments") {
+            self.project_rail_assignments = serde_json::from_value(value).unwrap_or_default();
+        }
+        if let Some(value) = read("monocode.projectRailOrder")
+            && let Ok(order) = serde_json::from_value::<Vec<String>>(value)
+        {
+            let mut projects: Vec<_> = order
+                .into_iter()
+                .filter(|p| self.projects.contains(p))
+                .collect();
+            projects.extend(
+                self.projects
+                    .iter()
+                    .filter(|p| !projects.contains(p))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            self.projects = projects;
+        }
+    }
+
+    pub fn boxy_layout(&self) -> bool {
+        self.classic_layout || self.new_layout_boxy
+    }
+
     pub fn restore(saved: Option<&str>, sessions: &[(i64, String)], cwd: &str) -> Self {
         let mut state = saved
             .and_then(|s| serde_json::from_str::<Self>(s).ok())
             .unwrap_or_default();
+        // Before the project rail returned, "classic" meant the boxy version
+        // of the single-sidebar layout. Keep that appearance for existing users.
+        if let Some(saved) = saved.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            && saved.get("new_layout_boxy").is_none()
+        {
+            state.new_layout_boxy = state.classic_layout;
+            state.classic_layout = false;
+        }
+        let has_rail_state = saved
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .is_some_and(|value| value.get("project_rail_pinned").is_some());
+        if !has_rail_state {
+            state.restore_project_rail_metadata();
+        }
+        // Hidden project navigation is retired; collapsed always means icons.
+        state.preferences.collapsed_project_rail = "compact".into();
+        state.project_rail_width = if state.project_rail_width.is_finite() {
+            state.project_rail_width.clamp(176., 360.)
+        } else {
+            220.
+        };
         if state.project.is_empty() {
             state.project = cwd.into();
         }
@@ -405,6 +554,7 @@ impl Workspace {
         state
     }
     pub fn add_project(&mut self, path: &str) {
+        self.archived_projects.retain(|p| p != path);
         if !self.projects.iter().any(|p| p == path) {
             self.projects.push(path.into());
         }
@@ -767,6 +917,29 @@ pub(crate) fn project_name(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_boxy_layout_and_hidden_rail_migrate_without_changing_appearance() {
+        let state = super::Workspace::restore(
+            Some(r#"{"classic_layout":true,"preferences":{"collapsed_project_rail":"hidden"}}"#),
+            &[],
+            "/work",
+        );
+        assert!(!state.classic_layout);
+        assert!(state.new_layout_boxy);
+        assert!(state.boxy_layout());
+        assert_eq!(state.preferences.collapsed_project_rail, "compact");
+        let saved = serde_json::to_string(&state).unwrap();
+        let mut state = super::Workspace::restore(Some(&saved), &[], "/work");
+        state.classic_layout = true;
+        state.project_rail_open = false;
+        state.project_rail_width = 248.;
+        let saved = serde_json::to_string(&state).unwrap();
+        let state = super::Workspace::restore(Some(&saved), &[], "/work");
+        assert!(state.classic_layout && state.new_layout_boxy);
+        assert!(!state.project_rail_open);
+        assert_eq!(state.project_rail_width, 248.);
+    }
+
     use super::*;
     #[test]
     fn navigation_prunes_closed_tabs_and_a_new_visit_discards_forward() {
@@ -972,6 +1145,9 @@ mod tests {
         let fresh = Workspace::restore(None, &sessions, "/a");
         assert_eq!(fresh.active, Some(2));
         assert_eq!(fresh.project, "/a");
+        assert!(fresh.new_layout_boxy);
+        let rounded = Workspace::restore(Some(r#"{"new_layout_boxy":false}"#), &sessions, "/a");
+        assert!(!rounded.new_layout_boxy);
     }
     #[test]
     fn restoring_history_keeps_only_remembered_or_selected_projects() {

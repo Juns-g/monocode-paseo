@@ -19,7 +19,7 @@ pub(crate) mod widgets;
 pub(crate) use keymap::apply as apply_keybindings;
 pub(crate) use model::Section;
 pub(crate) use pages::command_shortcut;
-pub(crate) use preferences::{ModelChoice, Preferences};
+pub(crate) use preferences::{ModelChoice, Preferences, UI_SCALE_PERCENTS};
 pub(crate) use presets::{AgentPreset, ConfiguredAgent};
 
 use crate::{
@@ -50,10 +50,13 @@ pub(crate) struct SettingsContext {
     pub remote: Option<std::sync::Arc<monocode_core::remote::Connections>>,
     pub monos: Vec<MonoSetting>,
     pub classic: bool,
+    pub new_layout_boxy: bool,
     /// The selected project, or empty outside one.
     pub cwd: String,
     pub project_label: String,
     pub archived: Vec<ArchivedSession>,
+    /// Projects archived from the rail, as (path, label).
+    pub archived_projects: Vec<(String, String)>,
     /// Projects the Worktrees, Providers and Inbox pages offer.
     pub projects: Vec<(String, String)>,
     pub sessions: Vec<(i64, String, bool)>,
@@ -74,9 +77,11 @@ impl PartialEq for SettingsContext {
         }
         self.monos == other.monos
             && self.classic == other.classic
+            && self.new_layout_boxy == other.new_layout_boxy
             && self.cwd == other.cwd
             && self.project_label == other.project_label
             && self.archived == other.archived
+            && self.archived_projects == other.archived_projects
             && self.projects == other.projects
             && self.sessions == other.sessions
             && self.quick_error == other.quick_error
@@ -99,15 +104,19 @@ pub(crate) struct MonoSetting {
 
 pub(crate) enum SettingsEvent {
     WhatsNew,
+    CheckAppUpdates,
     CheckHarnessUpdates,
     ManageInboxProvider(String),
     Changed(Box<Preferences>),
-    /// The Appearance page's New layout switch.
+    /// The Appearance page's Layout picker: true for Focused, false for Classic.
     NewLayout(bool),
+    NewLayoutBoxy(bool),
     Section(Section),
     OpenSession(i64),
     Archive(i64, bool),
     Delete(i64),
+    UnarchiveProject(String),
+    DeleteProject(String),
     ChooseBackground,
     RemoveWorktree {
         cwd: String,

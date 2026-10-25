@@ -1,7 +1,8 @@
 # Native verification
 
 Status recorded on October 22, 2026, on macOS Apple Silicon. These are local
-results, not a release certification. See [preview limitations](parity.md) for
+results, not a release certification. Later dated sections supplement this
+snapshot. See [preview limitations](parity.md) for
 remaining runtime and platform work.
 
 ## Recorded results
@@ -42,6 +43,47 @@ completion/approval alerts were not manually checked.
 Reopening Tauri after native use of the live production database remains a manual
 check. Concurrent shared-data startup, scheduled tasks and phone connections
 remain unverified and deferred.
+
+## Desktop preference migration — October 23, 2026
+
+On Linux, all 27 automated desktop preference tests and strict core Clippy (`--all-targets`,
+`--profile native-dev`, `-D warnings`) passed. The installed Linux WebKitGTK
+preference store was readable. Synthetic fixtures verified that WebView2 reads
+preserve source filenames and contents with the source database both open/locked
+and closed, and that empty origins do not hide saved preferences. A WebKitGTK
+fixture also verified eight saved projects reach the restored native workspace.
+The full core suite passed serially: 557 passed, 1 ignored. The initial parallel
+run failed two provider-process fixtures; both passed in a serial rerun and in
+the full serial suite.
+
+The Windows-only module's conditional-compilation path passed an isolated
+`-D warnings` check on Linux. This was not a native Windows build. Real WebView2
+profile compatibility, a Windows build and Windows execution remain unverified.
+Copies of actively written LevelDB files are best-effort and may be incomplete
+or unreadable; close Tauri before first-launch preference restoration.
+
+The installed-profile integration test is ignored by default because it reads
+personal storage. To run that read-only check explicitly:
+
+```sh
+cargo test --manifest-path crates/monocode-gpui/Cargo.toml --locked -p monocode-core --profile native-dev installed_desktop_dir_reads -- --ignored
+```
+
+## Preview 1 candidate — October 25, 2026
+
+The [native CI run for `b106d32b`](https://github.com/hardbeat920/monocode/actions/runs/40185511105)
+passed. It checked core on macOS, Linux and Windows, and formatting, strict
+Clippy, tests and a GUI build on macOS. The same revision passed all 657 GPUI
+tests locally, with 11 ignored, plus formatting and strict Clippy. Local fixture
+tests required access to loopback networking, file watching and process sampling.
+
+A Linux ARM64 source build was launched and exercised in an Ubuntu 24.04 Noodle
+VM. Rust 1.98 avoided a compiler failure with Rust 1.99.1, and a VM-specific
+shared-memory workaround with software OpenGL enabled rendering. This was a
+launch/UI smoke test, not live provider or packaged Linux x64 upgrade coverage.
+
+Packaged preview-to-preview updates, Windows GUI execution, and macOS
+completion/approval alerts, sounds and Dock badges still need runtime testing.
 
 ## Local checks
 

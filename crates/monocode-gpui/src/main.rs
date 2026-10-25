@@ -1,5 +1,11 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod accounts;
 mod activity;
+mod app_menu;
 mod arcade;
 mod assets;
 mod automations;
@@ -20,10 +26,13 @@ mod file_editor;
 mod file_icons;
 mod fixtures;
 mod fonts;
+mod fs_watch;
 mod git_cache;
 mod git_graph;
 mod git_picker;
 mod git_status;
+#[cfg(target_os = "macos")]
+mod hang_watchdog;
 mod history;
 mod image_lightbox;
 mod image_memory;
@@ -31,9 +40,12 @@ mod inbox;
 mod input;
 mod markdown;
 mod markdown_model;
+#[cfg(target_os = "macos")]
+mod memory_log;
 #[cfg(all(test, target_os = "macos"))]
 mod metal_tests;
 mod mobile;
+mod modal;
 mod monos;
 mod native_shell;
 mod notes;
@@ -49,6 +61,7 @@ mod project_background;
 mod project_search;
 mod project_settings;
 mod project_tabs;
+mod pulse;
 mod questions;
 mod quick_composer;
 mod quick_open;
@@ -93,12 +106,27 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 actions!(application, [Quit]);
 fn quit(cx: &mut App) {
+    if notifications::updater::defer_quit(cx) {
+        return;
+    }
     let shutdown = cx
         .background_executor()
         .spawn(async { monocode_core::process::shutdown_all() });
     cx.spawn(async move |cx| {
         shutdown.await;
         cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
+/// Quit, then relaunch the same app once this process has exited.
+fn restart(cx: &mut App) {
+    let shutdown = cx
+        .background_executor()
+        .spawn(async { monocode_core::process::shutdown_all() });
+    cx.spawn(async move |cx| {
+        shutdown.await;
+        cx.update(|cx| cx.restart());
     })
     .detach();
 }
@@ -205,6 +233,13 @@ fn main() {
         std::process::exit(code);
     }
     let cli_args: Vec<_> = std::env::args().skip(1).collect();
+    if cli_args
+        .first()
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("Monocode Native {}", notifications::updater::version());
+        return;
+    }
     if cli_args.first().is_some_and(|a| a == "visual-mcp") {
         if let Err(error) = monocode_core::visual_bridge::mcp_stdio() {
             eprintln!("{error}");
@@ -499,14 +534,20 @@ fn main() {
             }
             cx.set_global(title_raster);
             image_memory::init(cx);
+            #[cfg(target_os = "macos")]
+            memory_log::start(cx);
+            #[cfg(target_os = "macos")]
+            hang_watchdog::start(database.with_file_name("gpui-hangs"), cx);
             input::bind(cx);
             image_lightbox::bind(cx);
             composer_completion::bind(cx);
             file_editor::bind(cx);
             popover::bind(cx);
+            cx.set_prompt_builder(modal::prompt_builder);
             explorer::bind(cx);
             history::bind(cx);
             diff_view::bind(cx);
+            fonts::init(cx);
             terminal::bind(cx);
             let modifier = if cfg!(target_os = "macos") {
                 "cmd"
@@ -515,6 +556,7 @@ fn main() {
             };
             cx.bind_keys([KeyBinding::new(&format!("{modifier}-q"), Quit, None)]);
             shell::bind_keys(cx);
+            app_menu::bind(cx);
             usage_footer::bind(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -523,7 +565,7 @@ fn main() {
             })
             .detach();
             cx.open_window(
-                native_shell::window_options("Monocode Native", None, cx),
+                native_shell::window_options("Monocode Native", Some("dev.usemono.gpui"), cx),
                 |window, cx| {
                     let shell = cx.new(|cx| {
                         shell::Shell::new_with_metadata(

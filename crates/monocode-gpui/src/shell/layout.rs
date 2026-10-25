@@ -1,7 +1,6 @@
-// The window's body in either layout. Inset (TitleBar.tsx's inset layout):
-// tabs across the window above a rounded card, the footer below it. Classic
-// (App.tsx without `insetLayout`): a full-height sidebar behind a rule, beside
-// a full-height workspace holding its tabs, body and bordered footer.
+// Navigation and frame style are independent. The original layout adds a
+// project rail beside the sessions sidebar. The new layout keeps one sidebar
+// and offers either an inset rounded card or the existing full-height boxy frame.
 use super::{CORNER_BUTTONS_WIDTH, CORNER_CONTROL_GAP, Shell, titlebar_drag_area};
 use crate::{
     popover::{Anchor, popover},
@@ -17,6 +16,84 @@ use gpui::{
 };
 use std::collections::HashMap;
 
+const CARD_RADIUS: f32 = 10.;
+
+// GPUI overflow clips rectangles. Capture outside the bordered frame so the
+// final mask includes its background, border and children at the outer radius.
+// A mask inside the frame only covers its inset content rectangle.
+fn card_corner_mask(begin: bool) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let r = px(CARD_RADIUS)
+                .min(bounds.size.width / 2.)
+                .min(bounds.size.height / 2.);
+            #[cfg(target_os = "macos")]
+            let corners = [
+                bounds.origin,
+                gpui::point(bounds.right() - r, bounds.top()),
+                gpui::point(bounds.right() - r, bounds.bottom() - r),
+                gpui::point(bounds.left(), bounds.bottom() - r),
+            ];
+            #[cfg(target_os = "macos")]
+            for (corner, origin) in corners.into_iter().enumerate() {
+                window.paint_quad(
+                    gpui::fill(gpui::Bounds::new(origin, gpui::size(r, r)), gpui::black())
+                        .border_color(gpui_apple::metal_renderer::corner_clip_marker(
+                            begin,
+                            corner as u8,
+                        )),
+                );
+            }
+            if !begin {
+                // The areas outside the curve belong to the surrounding
+                // chrome, just like the gutters and footer. Restoring the
+                // window's unwashed glass here leaves dark square corners.
+                #[cfg(target_os = "macos")]
+                let outside = inset_chrome_wash();
+                #[cfg(not(target_os = "macos"))]
+                let outside = shell_fill().blend(inset_chrome_wash());
+                let vertices = [
+                    (
+                        bounds.origin,
+                        gpui::point(bounds.left() + r, bounds.top()),
+                        gpui::point(bounds.left(), bounds.top() + r),
+                    ),
+                    (
+                        gpui::point(bounds.right(), bounds.top()),
+                        gpui::point(bounds.right(), bounds.top() + r),
+                        gpui::point(bounds.right() - r, bounds.top()),
+                    ),
+                    (
+                        gpui::point(bounds.right(), bounds.bottom()),
+                        gpui::point(bounds.right() - r, bounds.bottom()),
+                        gpui::point(bounds.right(), bounds.bottom() - r),
+                    ),
+                    (
+                        gpui::point(bounds.left(), bounds.bottom()),
+                        gpui::point(bounds.left(), bounds.bottom() - r),
+                        gpui::point(bounds.left() + r, bounds.bottom()),
+                    ),
+                ];
+                for (corner, start, end) in vertices {
+                    let mut path = gpui::PathBuilder::fill();
+                    path.move_to(corner);
+                    path.line_to(start);
+                    path.arc_to(gpui::point(r, r), px(0.), false, false, end);
+                    path.close();
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, outside);
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// The right panel toggle: chrome_button's 24px square.
 fn panel_button(enabled: bool, dot: bool) -> gpui::Stateful<gpui::Div> {
     let id = "toggle-right-panel";
@@ -26,7 +103,7 @@ fn panel_button(enabled: bool, dot: bool) -> gpui::Stateful<gpui::Div> {
         .role(Role::Button)
         .aria_label(super::TOGGLE_RIGHT_PANEL_LABEL)
         .group(id)
-        .cursor(CursorStyle::Arrow)
+        .cursor_pointer()
         .size(px(24.))
         .flex_shrink_0()
         .flex()
@@ -61,12 +138,51 @@ fn panel_button(enabled: bool, dot: bool) -> gpui::Stateful<gpui::Div> {
 }
 
 impl Shell {
-    /// `Workspace: Toggle Layout` (cmd-shift-l), until the settings view lands.
+    pub(super) fn classic_titlebar_spans_window(&self, cx: &gpui::App) -> bool {
+        cfg!(target_os = "macos")
+            && self.workspace.classic_layout
+            && !self.workspace.project_rail_open
+            && self.settings.is_none()
+            && !self.app_view_open()
+            && self.app_search.is_none()
+            && !self.mono_active(cx)
+    }
+    /// Switch navigation layouts without changing the new layout's frame style.
     pub(super) fn toggle_layout(&mut self, cx: &mut Context<Self>) {
+        // Someone leaving the original layout before answering the new-layout
+        // notice has never picked a frame, so they land on the boxy default.
+        // Those who already went through it keep the frame they had.
+        if self.workspace.classic_layout && !self.workspace.new_layout_prompt_dismissed {
+            self.workspace.new_layout_boxy = true;
+            self.workspace.new_layout_prompt_dismissed = true;
+        }
         self.workspace.classic_layout = !self.workspace.classic_layout;
-        let classic = self.workspace.classic_layout;
-        if !classic && let Some(view) = self.active_app_view {
+        self.project_resize = None;
+        self.layout_changed(cx);
+        self.sync_settings(cx);
+    }
+    /// Flip the Focused layout between its rounded card and boxy frame.
+    /// Classic has no frame choice, so the shortcut does nothing there.
+    pub(super) fn toggle_workspace_style(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.classic_layout {
+            return;
+        }
+        self.workspace.new_layout_boxy = !self.workspace.new_layout_boxy;
+        self.layout_changed(cx);
+        self.sync_settings(cx);
+    }
+    pub(super) fn layout_changed(&mut self, cx: &mut Context<Self>) {
+        let classic = self.workspace.boxy_layout();
+        if !self.workspace.classic_layout
+            && let Some(view) = self.active_app_view
+        {
             self.remember_title_tab(TitleTab::App(view));
+        }
+        if !self.workspace.classic_layout
+            && let Some(id) = self.monos.as_ref().and_then(|m| m.read(cx).active.clone())
+        {
+            self.remember_title_tab(self.mono_tab(id));
+            self.reveal_active_tab(cx);
         }
         if let Some(search) = &self.app_search {
             search.view.update(cx, |v, cx| v.set_classic(classic, cx));
@@ -76,6 +192,13 @@ impl Shell {
         self.resources
             .update(cx, |monitor, cx| monitor.set_classic(classic, cx));
         self.invalidate_chrome(cx);
+        self.drop_peek();
+        if !self.workspace.classic_layout && !self.query.is_empty() {
+            self.query.clear();
+            self.classic_session_search
+                .update(cx, |input, cx| input.set_text(String::new(), cx));
+        }
+        self.sync_right_panel(cx);
         self.fit_sidebar(cx);
         self.persist(cx);
         cx.notify();
@@ -89,7 +212,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let classic = self.workspace.classic_layout;
+        let classic = self.workspace.boxy_layout();
         self.usage_footer
             .update(cx, |footer, cx| footer.set_classic(classic, cx));
         self.resources
@@ -105,20 +228,110 @@ impl Shell {
             )];
         }
         let card = self.workspace_content(right_shown, right_width, full, window, cx);
-        let titlebar = self.titlebar(window, cx);
-        let sidebar = self.sidebar_contents().into_any_element();
-        let footer = self.footer_row(cx).into_any_element();
-        crate::native_shell::inset_layout(
-            titlebar,
-            sidebar,
-            card.into_any_element(),
-            footer,
-            self.workspace.sidebar_width,
-            self.sidebar_fraction,
-            self.sidebar_resize(cx).into_iter().collect(),
-        )
+        let card = div()
+            .id("rounded-main-pane")
+            .debug_selector(|| "rounded-main-pane".into())
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .overflow_hidden()
+            .child(card_corner_mask(true))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .overflow_hidden()
+                    .bg(inset_pane_fill())
+                    .rounded(px(CARD_RADIUS))
+                    .border_1()
+                    .border_color(content(0.08))
+                    .child(card),
+            )
+            .child(card_corner_mask(false));
+        let footer = self.footer_row(cx);
+        vec![
+            div()
+                .h(px(TITLE_BAR_HEIGHT))
+                .flex_shrink_0()
+                .bg(inset_chrome_wash())
+                .child(self.titlebar(window, cx))
+                .into_any_element(),
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .relative()
+                .when(sidebar_width > 0., |d| {
+                    d.child(
+                        // Keep the sidebar still beneath the moving card. Clip
+                        // its covered part so text cannot bleed through the
+                        // translucent workspace or receive covered clicks.
+                        div()
+                            .id("sidebar-frame")
+                            .debug_selector(|| "sidebar-frame".into())
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .w(px(sidebar_width))
+                            .h_full()
+                            .overflow_hidden()
+                            .bg(inset_chrome_wash())
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .w(px(self.workspace.sidebar_width))
+                                    .h_full()
+                                    .opacity(self.sidebar_fraction)
+                                    .child(self.sidebar_contents()),
+                            ),
+                    )
+                })
+                .child(div().w(px(sidebar_width)).h_full().flex_shrink_0())
+                .child(
+                    div()
+                        .id("main-pane-frame")
+                        .debug_selector(|| "main-pane-frame".into())
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .pr_1p5()
+                        .pl(px(6. * (1. - self.sidebar_fraction)))
+                        .child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(6.))
+                                .bg(inset_chrome_wash()),
+                        )
+                        .when(self.sidebar_fraction < 1., |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(6. * (1. - self.sidebar_fraction)))
+                                    .bg(inset_chrome_wash()),
+                            )
+                        })
+                        .child(card)
+                        .child(footer),
+                )
+                .children(self.sidebar_resize(cx))
+                .into_any_element(),
+        ]
     }
-
     fn classic_body(
         &mut self,
         sidebar_width: f32,
@@ -128,6 +341,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let sidebar_width = if !self.session_sidebar_available(cx) {
+            0.
+        } else {
+            sidebar_width
+        };
         // The right panel runs full height beside the workspace column, so
         // opening it pushes the tabs, body and footer together.
         let card = self.workspace_content(false, right_width, full, window, cx);
@@ -135,19 +353,35 @@ impl Shell {
             .right_panel
             .clone()
             .filter(|_| right_shown && self.settings.is_none())
-            .map(|panel| self.right_panel_frame(panel, right_width, full, cx));
-        let footer = self.footer_row(cx);
-        let tab_bar = self.titlebar(window, cx);
-        let navigation = self.navigation(cx);
-        let corner = self
-            .settings
-            .is_none()
-            .then(|| self.panel_toggle(window, cx));
-        div()
+            .map(|panel| self.right_panel_frame(panel, right_width, full, window, cx));
+        let footer = (!self.classic_surface_open(cx)).then(|| self.footer_row(cx));
+        let spans_window = self.classic_titlebar_spans_window(cx);
+        let original = self.workspace.classic_layout;
+        let compact_surface = cfg!(target_os = "macos")
+            && original
+            && !self.workspace.project_rail_open
+            && self.settings.is_none()
+            && self.classic_surface_open(cx);
+        let tab_bar = if spans_window || (original && self.app_search.is_some()) {
+            None
+        } else if original && self.app_view_open() {
+            Some(self.classic_app_surface_header(cx))
+        } else if original && self.mono_active(cx) {
+            Some(self.classic_mono_header(cx))
+        } else {
+            Some(self.titlebar(window, cx))
+        };
+        let show_navigation = !spans_window;
+        let navigation = show_navigation.then(|| self.navigation(cx));
+        let corner = (self.settings.is_none() && !original).then(|| self.panel_toggle(window, cx));
+        let body = div()
             .flex_1()
             .min_h_0()
             .flex()
             .relative()
+            .when(self.workspace.classic_layout, |d| {
+                d.child(self.project_rail_frame(cx))
+            })
             .when(sidebar_width > 0., |d| {
                 d.child(
                     div()
@@ -159,7 +393,12 @@ impl Shell {
                         .flex_shrink_0()
                         .overflow_hidden()
                         .border_r_1()
-                        .border_color(crate::right_panel::stroke())
+                        .border_color(if original {
+                            content(0.07)
+                        } else {
+                            crate::right_panel::stroke()
+                        })
+                        .when(original, |d| d.bg(pane_fill()))
                         .child(
                             // Full width while it slides; the frame clips it.
                             div()
@@ -171,15 +410,17 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 .opacity(self.sidebar_fraction)
-                                .child(
-                                    // The traffic lights head the sidebar, where
-                                    // the window's top is; the toggle floats
-                                    // above them (see below).
-                                    titlebar_drag_area()
-                                        .w_full()
-                                        .h(px(TITLE_BAR_HEIGHT))
-                                        .flex_shrink_0(),
-                                )
+                                .when(!original, |d| {
+                                    d.child(
+                                        // The traffic lights head the sidebar, where
+                                        // the window's top is; the toggle floats
+                                        // above them (see below).
+                                        titlebar_drag_area()
+                                            .w_full()
+                                            .h(px(TITLE_BAR_HEIGHT))
+                                            .flex_shrink_0(),
+                                    )
+                                })
                                 .child(div().flex_1().min_h_0().child(self.sidebar_contents())),
                         ),
                 )
@@ -193,39 +434,70 @@ impl Shell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .bg(pane_fill())
-                    .child(tab_bar)
+                    .when(!compact_surface, |d| d.bg(pane_fill()))
+                    .when(compact_surface, |d| {
+                        // Keep one continuous shell tint behind all traffic
+                        // lights; the content wash starts below the title bar.
+                        d.relative().child(
+                            div()
+                                .debug_selector(|| "classic-surface-background".into())
+                                .absolute()
+                                .top(px(TITLE_BAR_HEIGHT))
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .bg(pane_fill()),
+                        )
+                    })
+                    .children(tab_bar)
                     .child(card)
-                    .child(
+                    .children(footer.map(|footer| {
                         footer
                             .h(px(28.))
                             .px_3()
                             .border_t_1()
-                            .border_color(crate::right_panel::stroke()),
-                    ),
+                            .border_color(crate::right_panel::stroke())
+                    })),
             )
             .children(self.sidebar_resize(cx))
             .children(panel.map(|panel| div().h_full().bg(pane_fill()).child(panel)))
-            .child(
-                // The traffic lights, toggle and arrows ride above the sidebar's
-                // header as in the inset title bar: the toggle holds still, and
-                // the arrows sit at the open sidebar's edge or after the toggle.
-                div().absolute().top_0().left_0().child(navigation),
-            )
-            .child(
-                // The right panel toggle holds the window's corner too, above
-                // the strip or an open panel's tab row.
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .h(px(TITLE_BAR_HEIGHT))
-                    .children(corner),
-            )
-            .into_any_element()
+            .when(show_navigation, |d| {
+                d.child(
+                    // The traffic lights, toggle and arrows ride above the sidebar's
+                    // header as in the inset title bar: the toggle holds still, and
+                    // the arrows sit at the open sidebar's edge or after the toggle.
+                    div().absolute().top_0().left_0().children(navigation),
+                )
+            })
+            .when(!spans_window, |d| {
+                d.child(
+                    // The right panel toggle holds the window's corner too, above
+                    // the strip or an open panel's tab row.
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .h(px(TITLE_BAR_HEIGHT))
+                        .children(corner),
+                )
+            });
+        if spans_window {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.titlebar(window, cx))
+                .child(body)
+                .into_any_element()
+        } else {
+            body.into_any_element()
+        }
     }
     /// Classic: the corner's buttons, `pr-3` from the edge.
     pub(super) fn corner_room(&self, cx: &gpui::App) -> f32 {
+        if self.workspace.classic_layout && !self.mono_active(cx) {
+            return 0.;
+        }
         if self.mono_active(cx) {
             return if self.corner_tabs_shown() {
                 let minimum = if self.workspace.right_panel_width >= 312. {
@@ -255,8 +527,9 @@ impl Shell {
             && self.settings.is_none()
             && self.app_search.is_none()
     }
-    /// Classic: the panel toggle holds the corner while Explorer, Changes and
-    /// History start at the panel's left edge. The open tab names itself.
+    /// Classic: the panel toggle holds the corner while Explorer, Terminal (when
+    /// it lives in the panel) and History start at the panel's left edge. The
+    /// open tab names itself.
     pub(super) fn classic_corner(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let row = div()
             .h(px(TITLE_BAR_HEIGHT))
@@ -282,21 +555,27 @@ impl Shell {
             .corner_reveal
             .as_ref()
             .and_then(|reveal| reveal.progress(current, window, cx));
-        let tabs = [
+        let mut tabs = vec![
             (
                 "right-panel-explorer",
                 "Explorer",
                 "file-script",
                 RightTab::Files,
             ),
-            (
-                "right-panel-changes",
-                "Changes",
-                "git-branch",
-                RightTab::Changes,
-            ),
             ("right-panel-history", "History", "clock", RightTab::Graph),
         ];
+        if self.terminal_in_panel(cx) {
+            tabs.insert(
+                1,
+                (
+                    "right-panel-terminal",
+                    "Terminal",
+                    "terminal",
+                    RightTab::Terminal,
+                ),
+            );
+        }
+        let count = tabs.len();
         row.pl_1p5()
             .pr_3()
             .when(open, |d| {
@@ -326,11 +605,12 @@ impl Shell {
                                     crate::project_tabs::TabLabel::from(label).max_width(
                                         crate::right_panel::tab_label_width(
                                             self.project_tabs_width(cx),
+                                            count,
                                         ),
                                     ),
                                     path,
                                     selected,
-                                    tab == RightTab::Changes && changes && !selected,
+                                    false,
                                     unfolded,
                                     window,
                                 )
@@ -383,11 +663,15 @@ impl Shell {
         }
     }
     fn sidebar_resize(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        (self.workspace.sidebar_visible && self.sidebar_slide.is_none()).then(|| {
+        (self.session_sidebar_available(cx)
+            && self.workspace.sidebar_visible
+            && self.sidebar_slide.is_none())
+        .then(|| {
             // The classic sidebar owns its right rule; the inset workspace
             // owns the rule just beyond the sidebar's edge.
-            let border = self.workspace.sidebar_width
-                + if self.workspace.classic_layout {
+            let border = self.project_rail_drawn_width()
+                + self.workspace.sidebar_width
+                + if self.workspace.boxy_layout() {
                     -0.5
                 } else {
                     0.5
@@ -482,12 +766,12 @@ impl Shell {
                 ),
             )
             .when_some(panel, |d, panel| {
-                d.child(self.right_panel_frame(panel, right_width, full, cx))
+                d.child(self.right_panel_frame(panel, right_width, full, window, cx))
             })
     }
     /// The usage chips with the terminal controls at the far end.
     fn footer_row(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let height = if self.workspace.classic_layout {
+        let height = if self.workspace.boxy_layout() {
             28.
         } else {
             30.
@@ -496,7 +780,7 @@ impl Shell {
             .w_full()
             .h(px(30.))
             .flex_shrink_0()
-            .when(!self.workspace.classic_layout, |d| {
+            .when(!self.workspace.boxy_layout(), |d| {
                 d.overflow_hidden().bg(inset_chrome_wash())
             })
             .flex()
@@ -514,17 +798,17 @@ impl Shell {
         if !self.resources.read(cx).chip_shown() {
             return None;
         }
-        let classic = self.workspace.classic_layout;
-        // The terminal group sits 8px on; alone, the chip takes its inset margin.
+        let classic = self.workspace.boxy_layout();
+        // The terminal group sits one footer gap on; alone, the chip takes its inset margin.
         let alone = self.app_view_open() || self.workspace.project.is_empty();
         Some(
             div()
                 .flex_shrink_0()
                 .map(|d| match (classic, alone) {
                     (true, true) => d,
-                    (true, false) => d.mr(px(8.)),
+                    (true, false) => d.mr(px(super::terminal_dock::FOOTER_GAP)),
                     (false, true) => d.mr(px(6.)).pb(px(2.)),
-                    (false, false) => d.mr(px(8.)).pb(px(2.)),
+                    (false, false) => d.mr(px(super::terminal_dock::FOOTER_GAP)).pb(px(2.)),
                 })
                 .child(self.resources.clone())
                 .into_any_element(),
@@ -570,10 +854,10 @@ impl Shell {
             div()
                 .absolute()
                 .size_full()
-                .bg(black(0.4))
+                .child(crate::modal::scrim("running-work-scrim"))
                 .child(
                     popover("running-work-modal", anchor)
-                        .modal_surface(self.workspace.classic_layout)
+                        .modal_surface(self.workspace.boxy_layout())
                         .width(width)
                         .gap(0.)
                         .max_height(viewport.height.as_f32() - 32.)
@@ -633,32 +917,24 @@ mod tests {
             .unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
-        for classic in [false, true] {
-            let selectors = if classic {
-                [
-                    "right-panel-explorer",
-                    "right-panel-changes",
-                    "right-panel-history",
-                ]
+        for boxy in [false, true] {
+            let selectors = if boxy {
+                ["right-panel-explorer", "right-panel-history"]
             } else {
-                [
-                    "right-panel-tab-Explorer",
-                    "right-panel-tab-Changes",
-                    "right-panel-tab-History",
-                ]
+                ["right-panel-tab-Explorer", "right-panel-tab-History"]
             };
             let label_selector = Box::leak(format!("{}-label", selectors[1]).into_boxed_str());
             let mut full_label_width = None;
-            for width in [420., 312., 280., 260., 220., 420.] {
+            for width in [420., 290., 270., 260., 220., 420.] {
                 window
                     .update(visual, |shell, _, cx| {
-                        shell.workspace.classic_layout = classic;
+                        shell.workspace.new_layout_boxy = boxy;
                         shell.workspace.right_panel_width = width;
                         shell
                             .right_panel
                             .as_ref()
                             .unwrap()
-                            .update(cx, |panel, cx| panel.select(RightTab::Changes, cx));
+                            .update(cx, |panel, cx| panel.select(RightTab::Graph, cx));
                         shell.invalidate_chrome(cx);
                         cx.notify();
                     })
@@ -670,8 +946,7 @@ mod tests {
                 let toggle = visual.debug_bounds("toggle-right-panel").unwrap();
                 let search = visual.debug_bounds("titlebar-file-search").unwrap();
                 assert!(tabs[0].right() <= tabs[1].left());
-                assert!(tabs[1].right() <= tabs[2].left());
-                assert!(tabs[2].right() <= stats.left());
+                assert!(tabs[1].right() <= stats.left());
                 assert!(stats.right() <= search.left());
                 assert!(search.right() <= toggle.left());
                 assert_eq!(search.left() - stats.right(), px(CORNER_CONTROL_GAP));
@@ -683,7 +958,7 @@ mod tests {
                         assert_eq!(label.size.width, full_width);
                     }
                     full_label_width = Some(label.size.width);
-                } else if width == 312. {
+                } else if width == 290. {
                     let label = visual.debug_bounds(label_selector).unwrap();
                     assert!(label.size.width > px(0.));
                     assert!(label.size.width < full_label_width.unwrap());
@@ -691,13 +966,13 @@ mod tests {
                     assert!(visual.debug_bounds(label_selector).is_none());
                     assert!(tabs.iter().all(|tab| tab.size.width == px(26.)));
                     // The icon keeps its action after the label disappears.
-                    visual.simulate_click(tabs[2].center(), Default::default());
+                    visual.simulate_click(tabs[0].center(), Default::default());
                     visual.run_until_parked();
                     window
                         .update(visual, |shell, _, cx| {
                             assert_eq!(
                                 shell.right_panel.as_ref().unwrap().read(cx).tab(),
-                                RightTab::Graph
+                                RightTab::Files
                             )
                         })
                         .unwrap();
@@ -726,7 +1001,13 @@ mod tests {
                 .unwrap();
             visual.run_until_parked();
             assert!(visual.debug_bounds("right-panel-frame").is_none());
-            let toggle = visual.debug_bounds("toggle-right-panel").unwrap();
+            let toggle = visual
+                .debug_bounds(if classic {
+                    "classic-mono-overview"
+                } else {
+                    "toggle-right-panel"
+                })
+                .unwrap();
             visual.simulate_click(toggle.center(), Default::default());
             visual.run_until_parked();
             assert!(visual.debug_bounds("mono-overview-panel").is_some());
@@ -782,20 +1063,31 @@ mod tests {
                 })
                 .unwrap();
             visual.run_until_parked();
-            assert_eq!(
-                visual.debug_bounds("right-panel-frame").unwrap(),
-                mono_bounds
-            );
+            if classic {
+                assert!(visual.debug_bounds("right-panel-frame").is_none());
+            } else {
+                assert_eq!(
+                    visual.debug_bounds("right-panel-frame").unwrap(),
+                    mono_bounds
+                );
+            }
             assert!(visual.debug_bounds("mono-overview-panel").is_none());
-            let toggle = visual.debug_bounds("toggle-right-panel").unwrap();
-            visual.simulate_click(toggle.center(), Default::default());
-            visual.run_until_parked();
+            if !classic {
+                let toggle = visual.debug_bounds("toggle-right-panel").unwrap();
+                visual.simulate_click(toggle.center(), Default::default());
+                visual.run_until_parked();
+            }
             window
                 .update(visual, |_, w, cx| {
                     manager.update(cx, |m, cx| m.open(&mono, w, cx))
                 })
                 .unwrap();
             visual.run_until_parked();
+            if classic {
+                let toggle = visual.debug_bounds("classic-mono-overview").unwrap();
+                visual.simulate_click(toggle.center(), Default::default());
+                visual.run_until_parked();
+            }
             assert!(visual.debug_bounds("right-panel-frame").is_none());
             window
                 .update(visual, |shell, _, _| {

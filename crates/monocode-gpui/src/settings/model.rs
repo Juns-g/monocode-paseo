@@ -255,6 +255,18 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "live running sessions rail card",
     ),
     (
+        "action-opens-terminal",
+        Section::General,
+        "Show terminal for actions",
+        "actions commands run script dock background",
+    ),
+    (
+        "terminal-in-panel",
+        Section::General,
+        "Terminal in side panel",
+        "terminal dock right panel tab shell focused layout",
+    ),
+    (
         "file-tabs",
         Section::General,
         "File tabs",
@@ -324,8 +336,8 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
     (
         "inset-layout",
         Section::Appearance,
-        "New layout",
-        "classic preview sidebar navigation tabs inset workspace card rounded floating linear frame",
+        "Layout",
+        "classic focused new preview sidebar navigation tabs inset workspace card rounded floating linear frame",
     ),
     (
         "interface-scale",

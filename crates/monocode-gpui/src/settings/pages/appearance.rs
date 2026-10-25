@@ -255,28 +255,19 @@ impl SettingsView {
                 )
             })
             .collect();
-        let layout = vec![
+        let mut layout = vec![
             self.row(
                 Some("inset-layout"),
                 true,
-                "New layout",
-                Some("Use the redesigned sidebar and workspace.".into()),
-                vec![self.toggle("inset-layout", "New layout", inset, false, cx, |_, on, cx| {
-                    cx.emit(SettingsEvent::NewLayout(on))
-                })],
-            ),
-            self.row(
-                Some("collapsed-project-rail"),
-                false,
-                "Collapsed project rail",
-                Some("Keep project navigation available as a compact icon rail, or hide the rail completely.".into()),
+                "Layout",
+                Some("Classic keeps everything in one sidebar. Focused adds a project switcher, workspace tabs and a right panel.".into()),
                 vec![self.segmented(
-                    "collapsed-project-rail",
-                    "Collapsed project rail",
-                    &p.collapsed_project_rail,
-                    &[("compact", "Icon rail"), ("hidden", "Hidden")],
+                    "inset-layout",
+                    "Layout",
+                    if inset { "focused" } else { "classic" },
+                    &[("classic", "Classic"), ("focused", "Focused")],
                     cx,
-                    |this, v, cx| this.update(cx, |p| p.collapsed_project_rail = v.into()),
+                    |_, value, cx| cx.emit(SettingsEvent::NewLayout(value == "focused")),
                 )],
             ),
             self.row(
@@ -313,6 +304,33 @@ impl SettingsView {
                 )],
             ),
         ];
+        if inset {
+            layout.insert(
+                1,
+                self.row(
+                    Some("new-layout-style"),
+                    false,
+                    "Workspace style",
+                    Some(if cfg!(target_os = "macos") {
+                        "Choose a rounded card or a full-height boxy workspace. ⌘⌥L switches between them.".into()
+                    } else {
+                        "Choose a rounded card or a full-height boxy workspace. Ctrl+Alt+L switches between them.".into()
+                    }),
+                    vec![self.segmented(
+                        "new-layout-style",
+                        "Workspace style",
+                        if self.ctx.new_layout_boxy {
+                            "boxy"
+                        } else {
+                            "rounded"
+                        },
+                        &[("rounded", "Rounded"), ("boxy", "Boxy")],
+                        cx,
+                        |_, value, cx| cx.emit(SettingsEvent::NewLayoutBoxy(value == "boxy")),
+                    )],
+                ),
+            );
+        }
         page.push(self.group(None, false, "Layout", None, None, layout));
         page
     }

@@ -6,6 +6,10 @@ use gpui::{
 };
 
 fn action(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
+    plain_action(id, label).hover(|s| s.bg(content(0.07)).text_color(content(1.)))
+}
+/// An [`action`] without its hover, for callers that set their own.
+fn plain_action(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
     let id: SharedString = id.into();
     let label = label.into();
     div()
@@ -22,7 +26,6 @@ fn action(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Statef
         .text_size(px(12.))
         .text_color(content(0.7))
         .cursor_pointer()
-        .hover(|s| s.bg(content(0.07)).text_color(content(1.)))
         .child(label)
 }
 fn icon_action(id: impl Into<SharedString>, label: &str, name: &'static str) -> Stateful<Div> {
@@ -710,9 +713,7 @@ impl Inbox {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(1024.))
-                    .mx_auto()
-                    .px(px(32.))
+                    .px(px(12.))
                     .pt(px(20.))
                     .pb(px(if is_pr { 0. } else { 20. }))
                     .flex()
@@ -979,11 +980,12 @@ impl Inbox {
                                         *tab != Tab::Checks || item.provider == "github"
                                     })
                                     .map(|(tab, label)| {
-                                        action(format!("inbox-tab-{label}"), label)
+                                        plain_action(format!("inbox-tab-{label}"), label)
                                             .role(Role::Tab)
                                             .h_full()
                                             .px_0()
                                             .rounded_none()
+                                            .hover(|s| s.text_color(content(1.)))
                                             .when(self.tab == tab, |d| {
                                                 d.border_b_2()
                                                     .border_color(content(1.))
@@ -1025,7 +1027,7 @@ impl Inbox {
             );
         let body = match self.tab {
             Tab::Summary => self.summary_view(&item, window, cx),
-            Tab::Code => self.diff_view(cx),
+            Tab::Code => self.diff_view(),
             Tab::Checks => self.checks_view(cx),
         };
         div()
@@ -1740,7 +1742,7 @@ impl Inbox {
     }
 
     fn summary_body_width(&self) -> Pixels {
-        (self.summary_width.get().min(px(1024.)) - px(64.)).max(px(1.))
+        (self.summary_width.get().min(px(1024.)) - px(24.)).max(px(1.))
     }
 
     fn summary_view(&self, item: &Item, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1972,57 +1974,17 @@ impl Inbox {
         div()
             .id(("inbox-summary-row", ix))
             .w_full()
-            .max_w(px(1024.))
-            .mx_auto()
-            .px(px(32.))
+            .px(px(12.))
             .child(body)
             .into_any_element()
     }
 
-    fn diff_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn diff_view(&self) -> AnyElement {
         div()
             .min_h_0()
             .flex_1()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .h(px(32.))
-                    .px(px(12.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .when(
-                        self.item().is_some_and(|item| item.provider == "github"),
-                        |d| {
-                            d.child(
-                                action("inbox-diff-hunks", "Hunks")
-                                    .h(px(24.))
-                                    .when(!self.diff_full, |d| d.bg(content(0.1)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.diff_full {
-                                            this.diff_full = false;
-                                            this.diff = None;
-                                            this.set_tab(Tab::Code, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                action("inbox-diff-full", "Full file")
-                                    .h(px(24.))
-                                    .when(self.diff_full, |d| d.bg(content(0.1)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.diff_full {
-                                            this.diff_full = true;
-                                            this.diff = None;
-                                            this.set_tab(Tab::Code, cx);
-                                        }
-                                    })),
-                            )
-                        },
-                    ),
-            )
             .when(self.extra_loading, |d| d.child(message("Loading changes…")))
             .when_some(self.extra_error.clone(), |d, text| d.child(error(text)))
             .when(self.diff.is_some(), |d| {
@@ -2037,7 +1999,7 @@ impl Inbox {
     }
 
     fn checks_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        div().id("inbox-checks-scroll").min_h_0().flex_1().overflow_y_scroll().px(px(32.)).py(px(20.))
+        div().id("inbox-checks-scroll").min_h_0().flex_1().overflow_y_scroll().px(px(12.)).py(px(20.))
             .when(self.extra_loading, |d| d.child(message("Loading checks…")))
             .when_some(self.extra_error.clone(), |d, text| d.child(error(text)))
             .when_some(self.checks.clone(), |d, checks| {
@@ -2394,16 +2356,18 @@ impl Inbox {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x00000040))
-            .child(
+            .child(crate::modal::scrim("inbox-connect-scrim"))
+            .child(crate::modal::enter(
+                "inbox-connect-card",
                 div()
+                    .relative()
                     .w(px(440.))
                     .max_w_full()
                     .p(px(24.))
-                    .rounded(px(16.))
+                    .rounded(px(crate::modal::RADIUS))
                     .border_1()
-                    .border_color(content(0.1))
-                    .bg(shell_fill())
+                    .border_color(content(crate::modal::BORDER))
+                    .child(crate::modal::surface(crate::modal::RADIUS - 1.))
                     .flex()
                     .flex_col()
                     .gap(px(12.))
@@ -2498,23 +2462,23 @@ impl Inbox {
                             })
                             .child(div().flex_1())
                             .child(
-                                action(
-                                    "inbox-connect-submit",
-                                    if self.connecting {
-                                        "Connecting…"
-                                    } else if provider == "github" {
-                                        "Check again"
-                                    } else {
-                                        "Connect"
-                                    },
+                                crate::modal::disabled(
+                                    crate::modal::primary_button(
+                                        "inbox-connect-submit",
+                                        if self.connecting {
+                                            "Connecting…"
+                                        } else if provider == "github" {
+                                            "Check again"
+                                        } else {
+                                            "Connect"
+                                        },
+                                    ),
+                                    self.connecting,
                                 )
-                                .bg(content(1.))
-                                .text_color(shell_fill())
-                                .when(self.connecting, |d| d.opacity(0.4))
                                 .on_click(cx.listener(|this, _, _, cx| this.connect(false, cx))),
                             ),
                     ),
-            )
+            ))
             .into_any_element()
     }
 
@@ -2875,7 +2839,10 @@ impl gpui::Render for Inbox {
             .when(self.project_picker, |d| d.child(self.project_menu(cx)))
             .when(self.action_menu, |d| d.child(self.action_menu_view(cx)))
             .when(self.connect_provider.is_some(), |d| {
-                d.child(self.connection_dialog(cx))
+                d.child(crate::modal::window_overlay(
+                    window,
+                    self.connection_dialog(cx),
+                ))
             })
             .when(self.confirm_action.is_some(), |d| {
                 d.child(self.action_confirmation(cx))

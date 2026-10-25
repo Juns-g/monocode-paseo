@@ -128,6 +128,8 @@ pub struct Settings {
     pub model_settings: std::collections::HashMap<String, String>,
     pub plan: bool,
     pub operator: bool,
+    /// A submitted /operator grants this thread access independently of its next draft.
+    pub operator_enabled: bool,
     pub orchestrator: bool,
     pub new_worktree: bool,
     pub worktree_base: Option<String>,
@@ -141,6 +143,8 @@ pub struct Settings {
 #[serde(default)]
 pub struct ProviderSwitch {
     pub from: String,
+    /// The outgoing model's display name, for the transfer status.
+    pub model_label: String,
     pub cwd: String,
     pub model: Option<String>,
     pub model_settings: std::collections::HashMap<String, String>,
@@ -161,6 +165,9 @@ pub struct MonoContext {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TurnInfo {
+    /// An accepted steer belongs to the provider run that opened this receipt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined_turn: Option<usize>,
     pub provider_turn_id: Option<String>,
     pub provider: String,
     pub model: String,

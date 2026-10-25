@@ -183,7 +183,7 @@ impl Conversation {
                                 if preserve {
                                     view.paseo_mode();
                                 }
-                                view.turns = turns;
+                                view.set_turns(turns);
                                 view.install_prepared_history(history, cx);
                             });
                         }

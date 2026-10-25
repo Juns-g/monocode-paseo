@@ -1077,7 +1077,7 @@ mod refresh_write_tests {
         for _ in 0..128 {
             store.register_remote_summary(&project, &snapshot).unwrap();
             store
-                .sync_remote_summaries(&project, &[snapshot.clone()])
+                .sync_remote_summaries(&project, std::slice::from_ref(&snapshot))
                 .unwrap();
             let id = store.sessions().unwrap()[0].id;
             let settings = store.agent_settings(id).unwrap().unwrap();
@@ -1259,7 +1259,7 @@ mod refresh_write_tests {
         assert!(store.remote_projects().unwrap().contains_key(&hidden.key));
     }
     #[test]
-    fn bulk_refresh_one_atomic_write_and_unchanged_snapshot_zero_writes_matches_single_path() {
+    fn bulk_refresh_one_transaction_and_unchanged_snapshot_zero_writes_matches_single_path() {
         let directory = tempfile::tempdir().unwrap();
         let batch = Store::open_monocode(&directory.path().join("batch.db")).unwrap();
         let serial = Store::open_monocode(Path::new(":memory:")).unwrap();
@@ -1278,20 +1278,11 @@ mod refresh_write_tests {
             after.0 - before.0,
             after.1 - before.1
         );
-        use sha2::Digest;
-        let digest = format!(
-            "{:x}",
-            sha2::Sha256::digest(
-                std::fs::read(directory.path().join("batch.db.gpui.json")).unwrap()
-            )
-        );
-        assert_eq!(
-            digest, "a00ae217a388a488e204428723c05aaf482cfe774caa59298daac890845edaeb",
-            "canonical remote JSON golden; compare per-item values below"
-        );
+        assert!(directory.path().join("batch.db.gpui.sqlite3").exists());
+        assert!(!directory.path().join("batch.db.gpui.json").exists());
         assert!(
             after.0 - before.0 <= 1,
-            "bulk refresh wrote {} extras files",
+            "bulk refresh committed {} settings transactions",
             after.0 - before.0
         );
         for v in &values {
@@ -1345,7 +1336,9 @@ mod refresh_write_tests {
         store.save_remote_session(&pending).unwrap();
         let before = store.sidecar_write_metrics();
         for _ in 0..10 {
-            store.sync_remote_summaries(&p, &[list.clone()]).unwrap();
+            store
+                .sync_remote_summaries(&p, std::slice::from_ref(&list))
+                .unwrap();
             store.register_remote_summary(&p, &snapshot).unwrap();
             store.save_remote_session(&pending).unwrap();
         }
@@ -1409,9 +1402,9 @@ mod refresh_write_tests {
             .unwrap();
         let before = store.setting(SESSIONS).unwrap();
         let metrics = store.sidecar_write_metrics();
-        let sidecar = directory.path().join("db.gpui.json");
-        std::fs::rename(&sidecar, directory.path().join("before.json")).unwrap();
-        std::fs::create_dir(&sidecar).unwrap();
+        let settings =
+            rusqlite::Connection::open(directory.path().join("db.gpui.sqlite3")).unwrap();
+        settings.execute_batch("CREATE TRIGGER reject_batch BEFORE INSERT ON settings BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;").unwrap();
         let result = store.register_remote_summaries(
             &p,
             &[json!({"id":"new","harness":"hermes","model":"hermes:exact"})],

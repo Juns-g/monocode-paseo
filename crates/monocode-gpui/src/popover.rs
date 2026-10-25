@@ -3,8 +3,8 @@
 // src/features/files/ui/ExplorerMenu.tsx.
 use crate::theme::*;
 use gpui::{
-    AnyElement, AnyView, App, Bounds, BoxShadow, Context, CursorStyle, DispatchPhase, Display,
-    Element, ElementId, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
+    AnyElement, AnyView, App, Bounds, BoxShadow, Context, Corners, DispatchPhase, Display, Element,
+    ElementId, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
     InspectorElementId, KeyBinding, LayoutId, MouseDownEvent, Pixels, Point,
     Position as CssPosition, Role, SharedString, Style, Toggled, Window, actions, canvas, deferred,
     div, point, prelude::*, px, rgb, rgba, size,
@@ -239,6 +239,8 @@ impl AnchorSlot {
 pub(crate) enum Anchor {
     Slot(AnchorSlot),
     Point(Point<Pixels>),
+    /// Centre the measured card in the window, for modals.
+    Center,
     /// Follow the row vertically, but always measure the gap from the parent
     /// card's edge, regardless of its row padding or menu style.
     Submenu {
@@ -251,6 +253,7 @@ impl Anchor {
         match self {
             Self::Slot(slot) => slot.get().unwrap_or_default(),
             Self::Point(p) => Bounds::new(*p, size(px(0.), px(0.))),
+            Self::Center => Bounds::default(),
             Self::Submenu { row, surface } => {
                 let row = row.get().unwrap_or_default();
                 let surface = surface.get().unwrap_or(row);
@@ -344,7 +347,8 @@ impl Popover {
         self.animate = false;
         self
     }
-    /// Modal.tsx: 16px corners, a 7% rule and the shared dialog tint.
+    /// The standard modal card ([`crate::modal`]): 16px corners, the 10%
+    /// rule and the dialog tint.
     pub(crate) fn modal_surface(mut self, classic: bool) -> Self {
         self.modal_classic = Some(classic);
         self
@@ -440,7 +444,7 @@ impl Popover {
             RADIUS
         };
         let border = if self.modal_classic.is_some() {
-            0.07
+            crate::modal::BORDER
         } else {
             0.1
         };
@@ -475,14 +479,7 @@ impl Popover {
             })
             .rounded(px(radius))
             .opacity(enter)
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(20.), rgba(0x0000001a).into())
-                    .blur_radius(px(25.))
-                    .spread_radius(px(-5.)),
-                BoxShadow::new(px(0.), px(8.), rgba(0x0000001a).into())
-                    .blur_radius(px(10.))
-                    .spread_radius(px(-6.)),
-            ])
+            .shadow(shadow())
             .child(glass(tint, radius))
             .child(
                 div()
@@ -520,26 +517,53 @@ fn tint() -> Hsla {
     content(0.02)
 }
 // On macOS the renderer blurs what is already drawn behind this quad.
-// Elsewhere there is no blur, so the tint becomes an opaque card.
+// Light themes, and platforms without the blur, paint an opaque card.
 fn glass(tint: Hsla, radius: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| {
-            #[cfg(target_os = "macos")]
-            let quad = gpui::fill(bounds, tint).border_color(
-                gpui_apple::metal_renderer::backdrop_blur_marker(BLUR * window.scale_factor()),
-            );
-            #[cfg(not(target_os = "macos"))]
-            let quad = gpui::fill(bounds, {
-                let mut fill = crate::theme::pane_fill();
-                fill.a = 1.;
-                fill
-            });
-            window.paint_quad(quad.corner_radii(px(radius)));
-        },
+        move |bounds, _, window, _| paint_glass(bounds, Corners::all(px(radius)), tint, window),
     )
     .absolute()
     .size_full()
+}
+/// The popover surface: `tint` over a backdrop blur, or the opaque card.
+pub(crate) fn paint_glass(
+    bounds: Bounds<Pixels>,
+    corners: Corners<Pixels>,
+    tint: Hsla,
+    window: &mut Window,
+) {
+    let opaque = crate::theme::floating_fill();
+    let light = crate::theme::is_light();
+    #[cfg(target_os = "macos")]
+    let quad = if light {
+        gpui::fill(bounds, opaque)
+    } else {
+        gpui::fill(bounds, tint).border_color(gpui_apple::metal_renderer::backdrop_blur_marker(
+            BLUR * window.scale_factor(),
+        ))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let quad = {
+        let _ = (light, tint);
+        gpui::fill(bounds, opaque)
+    };
+    window.paint_quad(quad.corner_radii(corners));
+}
+/// The default popover glass tint.
+pub(crate) fn glass_tint() -> Hsla {
+    tint()
+}
+/// The popover's two-layer drop shadow.
+pub(crate) fn shadow() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.), px(20.), rgba(0x0000001a).into())
+            .blur_radius(px(25.))
+            .spread_radius(px(-5.)),
+        BoxShadow::new(px(0.), px(8.), rgba(0x0000001a).into())
+            .blur_radius(px(10.))
+            .spread_radius(px(-6.)),
+    ]
 }
 
 struct Placed {
@@ -604,7 +628,14 @@ impl Element for Placed {
         let top = placed.top.unwrap_or_else(|| {
             viewport.1 - placed.bottom.unwrap_or(0.) - height.min(placed.max_height)
         });
-        let target = point(px(placed.left).round(), px(top).round());
+        let target = if matches!(self.anchor, Anchor::Center) {
+            point(
+                px(((viewport.0 - f32::from(surface.width)) / 2.).max(0.)).round(),
+                px(((viewport.1 - height) / 2.).max(0.)).round(),
+            )
+        } else {
+            point(px(placed.left).round(), px(top).round())
+        };
         let moving = target + entrance_offset(placed.side, self.progress);
         // One offset moves the glass, frame, content, clipping and hitboxes.
         window.with_element_offset(moving - bounds.origin, |window| {
@@ -1257,7 +1288,7 @@ impl Menu {
             })
             .when(has_submenu, |d| d.aria_expanded(open))
             .aria_selected(highlighted)
-            .cursor(CursorStyle::Arrow)
+            .cursor_pointer()
             .relative()
             .flex_shrink_0()
             .w_full()
