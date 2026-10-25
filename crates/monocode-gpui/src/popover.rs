@@ -1556,7 +1556,7 @@ impl Render for Menu {
                     .line_height(px(15.))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(content(0.4))
-                    .child(text.to_uppercase())
+                    .child(crate::i18n::t(text).to_uppercase())
                     .into_any(),
                 MenuItem::Note(text) => div()
                     .flex_shrink_0()
@@ -1565,7 +1565,7 @@ impl Render for Menu {
                     .text_size(px(11.))
                     .line_height(px(16.))
                     .text_color(content(0.5))
-                    .child(text.clone())
+                    .child(crate::i18n::t(text))
                     .into_any(),
                 MenuItem::Separator => separator(ix, style),
                 MenuItem::Action(action) => {

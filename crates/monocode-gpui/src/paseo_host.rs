@@ -13,20 +13,103 @@ pub(crate) fn active() -> bool {
     crate::paseo_prototype::is_bundle()
 }
 
+/// Personal defaults are runtime data; never bundled into a public build.
+pub(crate) fn prototype_config() -> Value {
+    let path = std::env::var_os("PASEO_PROTOTYPE_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::paseo_prototype::data_dir().join("prototype.json"));
+    std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+pub(crate) fn terminal_path(
+    enabled: bool,
+    expected: &str,
+    project: &str,
+    endpoint: &str,
+    cwd: &str,
+) -> Result<String, &'static str> {
+    let refused = "Terminals are not available on remote projects.";
+    let binding = monocode_core::remote::parse_remote_path(project).ok_or(refused)?;
+    let authority = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))
+        .and_then(|s| s.split('/').next())
+        .unwrap_or("");
+    let loopback = authority
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.ip().is_loopback())
+        || authority
+            .strip_prefix("localhost:")
+            .is_some_and(|port| port.parse::<u16>().is_ok());
+    if !enabled || expected.is_empty() || binding.environment_id != expected || !loopback {
+        return Err(refused);
+    }
+    let path = if let Some(remote) = monocode_core::remote::parse_remote_path(cwd) {
+        if remote.environment_id != expected {
+            return Err(refused);
+        }
+        remote.host_path
+    } else {
+        cwd.into()
+    };
+    let path = Path::new(&path);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("Project folder not found on this Mac");
+    }
+    path.canonicalize()
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|_| "Project folder not found on this Mac")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StatusBucket {
+    NeedsInput,
+    Failed,
+    Attention,
+    Working,
+    Done,
+}
+impl StatusBucket {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::NeedsInput,
+        Self::Failed,
+        Self::Attention,
+        Self::Working,
+        Self::Done,
+    ];
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::NeedsInput => "Needs input",
+            Self::Failed => "Failed",
+            Self::Attention => "Attention",
+            Self::Working => "Working",
+            Self::Done => "Done",
+        }
+    }
+    pub(crate) fn from_details(details: &Value, busy: bool, approval: bool) -> Self {
+        if approval {
+            return Self::NeedsInput;
+        }
+        match details["bucket"].as_str() {
+            Some("needs_input") => Self::NeedsInput,
+            Some("failed") => Self::Failed,
+            Some("attention") => Self::Attention,
+            Some("running") => Self::Working,
+            _ if busy => Self::Working,
+            _ => Self::Done,
+        }
+    }
+}
+
 pub(crate) const PROJECT_SELECTION: &str = "paseo_project_selection";
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct ProjectSelection {
     pub(crate) default_names: Vec<String>,
     pub(crate) added: Vec<String>,
-}
-impl Default for ProjectSelection {
-    fn default() -> Self {
-        Self {
-            default_names: vec!["日常".into(), "Bots".into()],
-            added: Vec::new(),
-        }
-    }
 }
 impl ProjectSelection {
     pub(crate) fn read(value: Option<&Value>) -> Self {
@@ -47,6 +130,8 @@ pub(crate) fn project_ui(preferences: &crate::settings::Preferences) -> bool {
 pub(crate) struct Host {
     pub(crate) child: Arc<Mutex<Child>>,
     pub(crate) cwd: String,
+    pub(crate) server_id: String,
+    pub(crate) endpoint: String,
     pub(crate) store: Option<Store>,
     pub(crate) selection: ProjectSelection,
     pub(crate) projects: Vec<String>,
@@ -91,8 +176,14 @@ fn resources() -> Result<PathBuf, String> {
 
 pub(crate) fn start(directory: &Path) -> Result<Host, String> {
     let resource = resources()?;
-    let node =
-        std::fs::read_to_string(resource.join("node-path.txt")).map_err(|e| e.to_string())?;
+    let node = prototype_config()
+        .get("nodePath")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .map(Ok)
+        .unwrap_or_else(|| {
+            std::fs::read_to_string(resource.join("node-path.txt")).map_err(|e| e.to_string())
+        })?;
     let mut child = Command::new(node.trim())
         .arg(resource.join("paseo-host.mjs"))
         .arg(directory)
@@ -105,6 +196,8 @@ pub(crate) fn start(directory: &Path) -> Result<Host, String> {
     let mut host = Host {
         child: Arc::new(Mutex::new(child)),
         cwd: String::new(),
+        server_id: String::new(),
+        endpoint: String::new(),
         store: None,
         selection: Default::default(),
         labels: Default::default(),
@@ -124,10 +217,22 @@ pub(crate) fn start(directory: &Path) -> Result<Host, String> {
         .map_err(|e| e.to_string())?;
     let info: Value = serde_json::from_str(&line)
         .map_err(|_| "Paseo host did not start; daemon connection or loopback unavailable")?;
-    if info["serverId"] != "srv_MzCqkvvnXXZL" {
+    let connections = Connections::new(directory);
+    let remembered = connections
+        .list()?
+        .first()
+        .map(|m| m.environment_id.clone());
+    let expected = prototype_config()["serverId"]
+        .as_str()
+        .map(str::to_owned)
+        .or(remembered);
+    if info["serverId"].as_str().is_none_or(str::is_empty)
+        || expected
+            .as_deref()
+            .is_some_and(|expected| info["serverId"] != expected)
+    {
         return Err("Paseo daemon identity mismatch".into());
     }
-    let connections = Connections::new(directory);
     // This directory belongs only to this bundle. Exactly one machine is provisioned.
     for old in connections.list()? {
         connections.disconnect(&old.id)?;
@@ -143,6 +248,11 @@ pub(crate) fn start(directory: &Path) -> Result<Host, String> {
             .ok_or("Missing host credential")?
             .into(),
     )?;
+    if machine.environment_id != info["serverId"].as_str().unwrap_or("") {
+        return Err("Paseo daemon identity mismatch".into());
+    }
+    host.server_id = machine.environment_id.clone();
+    host.endpoint = machine.endpoint.clone();
     let db = Store::open_monocode(&directory.join("monocode.db"))?;
     db.ephemeral_remote_status(&machine.environment_id);
     let visible = connections.request(&machine.id, "projects.list", json!({}))?;
@@ -159,6 +269,28 @@ pub(crate) fn start(directory: &Path) -> Result<Host, String> {
             .as_ref()
             .and_then(|v| v["preferences"].get(PROJECT_SELECTION)),
     );
+    if saved
+        .as_ref()
+        .and_then(|v| v["preferences"].get(PROJECT_SELECTION))
+        .is_none()
+    {
+        host.selection.default_names = prototype_config()["defaultProjectNames"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if host.selection.default_names.is_empty()
+            && let Some(name) = visible
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|p| p["name"].as_str())
+        {
+            host.selection.default_names.push(name.into());
+        }
+    }
     let selected = saved
         .as_ref()
         .and_then(|v| v["project"].as_str())
@@ -409,27 +541,36 @@ pub(crate) fn perf_check(directory: &Path) -> Result<(), String> {
 
 /// Pure UI restrictions for this bundle; never changes real-host defaults.
 pub(crate) fn restrict_workspace(w: &mut crate::workspace::Workspace) {
+    if !w.preferences.extra.contains_key("paseo_local_ui_v1") {
+        w.preferences.notes = true;
+        w.sidebar_notes_visible = true;
+        w.preferences.working_agents = true;
+        w.sidebar_activity_visible = true;
+        w.preferences
+            .extra
+            .insert("paseo_local_ui_v1".into(), json!(true));
+    }
+
     w.sidebar_automations_visible = false;
     w.sidebar_inbox_visible = false;
-    w.sidebar_notes_visible = false;
-    w.sidebar_activity_visible = false;
     w.preferences.monos = false;
-    w.preferences.notes = false;
     w.preferences.quick_composer = false;
-    w.preferences.working_agents = false;
     w.preferences.show_remaining_usage = false;
     w.preferences.idle_agents = 0;
-    w.preferences.notifications = false;
     w.title_order.retain(|tab| {
         matches!(
             tab,
-            crate::workspace::TitleTab::Session(_) | crate::workspace::TitleTab::Search
+            crate::workspace::TitleTab::Session(_)
+                | crate::workspace::TitleTab::Search
+                | crate::workspace::TitleTab::App(crate::workspace::AppView::Notes)
         )
     });
     w.scope_focus.retain(|_, tab| {
         matches!(
             tab,
-            crate::workspace::TitleTab::Session(_) | crate::workspace::TitleTab::Search
+            crate::workspace::TitleTab::Session(_)
+                | crate::workspace::TitleTab::Search
+                | crate::workspace::TitleTab::App(crate::workspace::AppView::Notes)
         )
     });
 }
@@ -451,12 +592,73 @@ mod tests {
         cx.set_reduce_motion(true);
     }
     #[test]
+    fn local_terminal_authority_and_status_order_are_explicit() {
+        let dir = std::env::temp_dir().join(format!(
+            "paseo-terminal-test-{}",
+            monocode_core::mono::new_id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let cwd = dir.as_path().to_str().unwrap();
+        let project = format!("remote://fixture{cwd}");
+        assert_eq!(
+            terminal_path(true, "fixture", &project, "http://127.0.0.1:1234", cwd).unwrap(),
+            dir.as_path().canonicalize().unwrap().to_str().unwrap()
+        );
+        assert!(
+            terminal_path(false, "fixture", &project, "http://127.0.0.1:1234", cwd)
+                .unwrap_err()
+                .contains("remote projects")
+        );
+        assert!(terminal_path(true, "other", &project, "http://127.0.0.1:1234", cwd).is_err());
+        assert!(
+            terminal_path(
+                true,
+                "fixture",
+                &project,
+                "http://example.invalid:1234",
+                cwd
+            )
+            .is_err()
+        );
+        assert_eq!(
+            terminal_path(
+                true,
+                "fixture",
+                &project,
+                "http://127.0.0.1:1234",
+                "/synthetic/missing-folder"
+            )
+            .unwrap_err(),
+            "Project folder not found on this Mac"
+        );
+        assert_eq!(
+            StatusBucket::ALL.map(StatusBucket::label),
+            ["Needs input", "Failed", "Attention", "Working", "Done"]
+        );
+        for (value, wanted) in [
+            ("needs_input", StatusBucket::NeedsInput),
+            ("failed", StatusBucket::Failed),
+            ("attention", StatusBucket::Attention),
+            ("running", StatusBucket::Working),
+            ("done", StatusBucket::Done),
+        ] {
+            assert_eq!(
+                StatusBucket::from_details(&json!({"bucket":value}), false, false),
+                wanted
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
     fn project_selection_defaults_and_add_back_are_persistent_opt_in() {
-        let config = ProjectSelection::default();
-        assert!(config.includes("daily", "日常", true));
-        assert!(config.includes("bots", "Bots", true));
+        let config = ProjectSelection {
+            default_names: vec!["Workspace".into(), "Helpers".into()],
+            added: vec![],
+        };
+        assert!(config.includes("daily", "Workspace", true));
+        assert!(config.includes("bots", "Helpers", true));
         assert!(!config.includes("fixture", "fixture", true));
-        assert!(!config.includes("daily", "日常", false));
+        assert!(!config.includes("daily", "Workspace", false));
         let mut config = config;
         config.added.push("fixture".into());
         let value = serde_json::to_value(config).unwrap();
@@ -477,7 +679,7 @@ mod tests {
             "original titlebar + exists"
         );
         // Switch by the real original project tab, then click the new affordance.
-        let project = cx.debug_bounds("project-space-1").expect("Bots tab");
+        let project = cx.debug_bounds("project-space-1").expect("Helpers tab");
         cx.simulate_click(project.center(), Default::default());
         cx.run_until_parked();
         let button = cx
@@ -616,13 +818,15 @@ mod tests {
             (expected.width.0 as u32, expected.height.0 as u32)
         );
         let output = PathBuf::from(
-            std::env::var_os("PASEO_R11_RENDER_DIR")
+            std::env::var_os("PASEO_R11B_RENDER_DIR")
+                .or_else(|| std::env::var_os("PASEO_R11_RENDER_DIR"))
                 .or_else(|| std::env::var_os("PASEO_R9_RENDER_DIR"))
                 .or_else(|| std::env::var_os("PASEO_R8_RENDER_DIR"))
                 .expect("Set isolated render directory"),
         );
         std::fs::create_dir_all(&output).unwrap();
         image.save(output.join("r11-default-window.png")).unwrap();
+
         cx.update_window(window.into(), |shell, window, cx| {
             shell
                 .downcast::<crate::shell::Shell>()
@@ -655,5 +859,39 @@ mod tests {
             .unwrap()
             .save(output.join("r11-favorites.png"))
             .unwrap();
+        for lang in ["en", "zh-CN"] {
+            cx.update_window(window.into(), |shell, window, cx| {
+                shell
+                    .downcast::<crate::shell::Shell>()
+                    .unwrap()
+                    .update(cx, |shell, cx| {
+                        shell.paseo_fixture_r11b(lang, true, true, window, cx)
+                    });
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(output.join(format!("r11b-{lang}-terminal-status.png")))
+                .unwrap();
+            cx.update_window(window.into(), |shell, window, cx| {
+                shell
+                    .downcast::<crate::shell::Shell>()
+                    .unwrap()
+                    .update(cx, |shell, cx| {
+                        shell.paseo_fixture_show_favorites(window, cx)
+                    });
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(output.join(format!("r11b-{lang}-favorites.png")))
+                .unwrap();
+        }
     }
 }

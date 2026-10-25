@@ -27,6 +27,7 @@ impl Shell {
                 this.remote_refreshing = false;
                 match result {
                     Ok(Some(index)) => {
+                        this.remote_details.extend(index.presentation);
                         let project = index.project;
                         if let Some(revision) = index.revision {
                             this.remote_revisions.insert(project.clone(), revision);

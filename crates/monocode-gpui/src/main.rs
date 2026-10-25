@@ -34,6 +34,7 @@ mod git_status;
 #[cfg(target_os = "macos")]
 mod hang_watchdog;
 mod history;
+mod i18n;
 mod image_lightbox;
 mod image_memory;
 mod inbox;
@@ -425,6 +426,14 @@ fn main() {
         workspace.preferences.extra.insert(
             paseo_host::PROJECT_SELECTION.into(),
             serde_json::to_value(&host.selection).expect("project selection"),
+        );
+        workspace.preferences.extra.insert(
+            "paseo_environment".into(),
+            serde_json::json!(host.server_id),
+        );
+        workspace.preferences.extra.insert(
+            "paseo_host_endpoint".into(),
+            serde_json::json!(host.endpoint),
         );
         workspace.projects = host.projects.clone();
         for (key, path) in &host.icons {

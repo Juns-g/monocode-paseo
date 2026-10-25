@@ -573,6 +573,7 @@ pub(crate) struct Shell {
     remote_project_picker: Option<remote_projects::Open>,
     remote_refreshing: bool,
     remote_revisions: HashMap<String, String>,
+    remote_details: HashMap<i64, serde_json::Value>,
     remote_marks: HashMap<i64, (bool, bool)>,
     _remote_clock: gpui::Task<()>,
     sessions: HashMap<i64, Entity<Conversation>>,
@@ -802,6 +803,7 @@ impl Shell {
         if crate::paseo_host::active() {
             crate::paseo_host::restrict_workspace(&mut workspace);
         }
+        crate::i18n::configure(&workspace.preferences);
         monocode_core::cli::initialize(&workspace.preferences.binary_paths);
         let latest_state = Arc::new(Mutex::new(serde_json::to_string(&workspace).unwrap()));
         let quit_state = latest_state.clone();
@@ -931,6 +933,7 @@ impl Shell {
             remote_project_picker: None,
             remote_refreshing: false,
             remote_revisions: HashMap::new(),
+            remote_details: Default::default(),
             remote_marks: HashMap::new(),
             _remote_clock: remote_clock,
             sessions: HashMap::new(),
@@ -2810,6 +2813,29 @@ impl Shell {
             })
             .unwrap_or_else(|| self.working_copy().to_owned())
     }
+    fn allowed_terminal_cwd(&self, cx: &App) -> Result<String, String> {
+        let cwd = self.terminal_cwd(cx);
+        if !self.workspace.project.starts_with("remote://") {
+            return Ok(cwd);
+        }
+        let prefs = &self.workspace.preferences;
+        crate::paseo_host::terminal_path(
+            crate::paseo_host::project_ui(prefs),
+            prefs
+                .extra
+                .get("paseo_environment")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            &self.workspace.project,
+            prefs
+                .extra
+                .get("paseo_host_endpoint")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            &cwd,
+        )
+        .map_err(crate::i18n::t)
+    }
     fn spawn_terminal(&mut self, cwd: String, cx: &mut Context<Self>) -> Entity<Terminal> {
         let terminal = cx.new(|cx| Terminal::new(cwd, cx));
         self.observations
@@ -2818,7 +2844,7 @@ impl Shell {
     }
     /// A restored dock reopens its tabs as fresh shells once it is shown.
     fn ensure_terminals(&mut self, project: &str, cx: &mut Context<Self>) {
-        if project.starts_with("remote://") {
+        if project.starts_with("remote://") && self.allowed_terminal_cwd(cx).is_err() {
             return;
         }
         let Some(dock) = self.workspace.docks.get(project) else {
@@ -2827,6 +2853,29 @@ impl Shell {
         let wanted = dock.terminals.clone();
         let have = self.terminals.get(project).map_or(0, Vec::len);
         for cwd in wanted.into_iter().skip(have) {
+            let cwd = if project.starts_with("remote://") {
+                let prefs = &self.workspace.preferences;
+                let Ok(cwd) = crate::paseo_host::terminal_path(
+                    crate::paseo_host::project_ui(prefs),
+                    prefs
+                        .extra
+                        .get("paseo_environment")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    project,
+                    prefs
+                        .extra
+                        .get("paseo_host_endpoint")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    &cwd,
+                ) else {
+                    continue;
+                };
+                cwd
+            } else {
+                cwd
+            };
             let terminal = self.spawn_terminal(cwd, cx);
             self.terminals
                 .entry(project.to_owned())
@@ -2871,8 +2920,8 @@ impl Shell {
     /// Terminal: New (cmd-`): another terminal in the project's dock, which
     /// opens if it was hidden.
     fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.project.starts_with("remote://") {
-            self.error = Some("Terminals are not available on remote projects.".into());
+        if let Err(error) = self.allowed_terminal_cwd(cx) {
+            self.error = Some(error);
             cx.notify();
             return;
         }
@@ -2880,7 +2929,7 @@ impl Shell {
             return;
         }
         let project = self.workspace.project.clone();
-        let cwd = self.terminal_cwd(cx);
+        let cwd = self.allowed_terminal_cwd(cx).expect("terminal guard");
         let was_open = self
             .workspace
             .docks
@@ -2912,8 +2961,8 @@ impl Shell {
     }
     /// Terminal: Toggle (cmd-j).
     fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.project.starts_with("remote://") {
-            self.error = Some("Terminals are not available on remote projects.".into());
+        if let Err(error) = self.allowed_terminal_cwd(cx) {
+            self.error = Some(error);
             cx.notify();
             return;
         }
@@ -5040,21 +5089,21 @@ impl Shell {
                 let count = tabs.len();
                 let closable = tab.session().is_none_or(|id| self.tab_can_close(id, cx));
                 let mut items = vec![
-                    MenuAction::new("close", "Close Tab")
+                    MenuAction::new("close", crate::i18n::t("Close Tab"))
                         .shortcut(format!("{MOD}W"))
                         .disabled(!closable)
                         .into(),
                     MenuItem::Separator,
-                    MenuAction::new("others", "Close Other Tabs")
+                    MenuAction::new("others", crate::i18n::t("Close Other Tabs"))
                         .disabled(count < 2)
                         .into(),
-                    MenuAction::new("right", "Close Tabs to the Right")
+                    MenuAction::new("right", crate::i18n::t("Close Tabs to the Right"))
                         .disabled(ix + 1 >= count)
                         .into(),
-                    MenuAction::new("left", "Close Tabs to the Left")
+                    MenuAction::new("left", crate::i18n::t("Close Tabs to the Left"))
                         .disabled(ix == 0)
                         .into(),
-                    MenuAction::new("all", "Close All Tabs")
+                    MenuAction::new("all", crate::i18n::t("Close All Tabs"))
                         .shortcut(if cfg!(target_os = "macos") {
                             "⌘⇧W"
                         } else {
@@ -5080,7 +5129,9 @@ impl Shell {
                             },
                         )
                         .into(),
-                        MenuAction::new("delete", "Delete").danger().into(),
+                        MenuAction::new("delete", crate::i18n::t("Delete"))
+                            .danger()
+                            .into(),
                     ]);
                 }
                 (
@@ -5152,12 +5203,15 @@ impl Shell {
             MenuTarget::ProjectRailAdd => (
                 "Open project".into(),
                 vec![
-                    MenuAction::new("open-project", "Open folder…")
+                    MenuAction::new("open-project", crate::i18n::t("Open folder…"))
                         .icon("folder-add")
                         .into(),
-                    MenuAction::new("open-remote-project", "Open folder on a machine…")
-                        .icon("globe")
-                        .into(),
+                    MenuAction::new(
+                        "open-remote-project",
+                        crate::i18n::t("Open folder on a machine…"),
+                    )
+                    .icon("globe")
+                    .into(),
                 ],
                 230.,
                 MenuStyle::Explorer,
@@ -5271,9 +5325,10 @@ impl Shell {
                             &self.workspace.project,
                         ))
                     });
-                let worktree = MenuAction::new("switch-worktree", "Switch worktree")
-                    .icon("folder-tree")
-                    .flyout(self.worktree_flyout(events, window, cx));
+                let worktree =
+                    MenuAction::new("switch-worktree", crate::i18n::t("Switch worktree"))
+                        .icon("folder-tree")
+                        .flyout(self.worktree_flyout(events, window, cx));
                 (
                     format!("{} menu", self.project_label(&self.workspace.project)).into(),
                     vec![
@@ -5283,7 +5338,7 @@ impl Shell {
                         }
                         .into(),
                         MenuItem::Separator,
-                        MenuAction::new("switch-project", "Switch project")
+                        MenuAction::new("switch-project", crate::i18n::t("Switch project"))
                             .icon("folder")
                             .flyout(Flyout {
                                 view: picker.into(),
@@ -5295,14 +5350,17 @@ impl Shell {
                                 surface: None,
                             })
                             .into(),
-                        MenuAction::new("project-settings", "Project settings")
+                        MenuAction::new("project-settings", crate::i18n::t("Project settings"))
                             .icon("sliders")
                             .flyout(self.project_settings_flyout(events, window, cx))
                             .into(),
-                        MenuAction::new("open-remote-project", "Open folder on a machine…")
-                            .icon("globe")
-                            .into(),
-                        MenuAction::new("settings", "Settings")
+                        MenuAction::new(
+                            "open-remote-project",
+                            crate::i18n::t("Open folder on a machine…"),
+                        )
+                        .icon("globe")
+                        .into(),
+                        MenuAction::new("settings", crate::i18n::t("Settings"))
                             .icon("settings")
                             .shortcut(format!("{MOD},"))
                             .into(),
@@ -5318,7 +5376,7 @@ impl Shell {
                     vec![
                         MenuItem::Custom(controls.clone().into(), controls.read(cx).focus(cx)),
                         MenuItem::Separator,
-                        MenuAction::new("delete-project-group", "Delete group")
+                        MenuAction::new("delete-project-group", crate::i18n::t("Delete group"))
                             .icon("trash")
                             .description("Projects will become ungrouped")
                             .danger()
@@ -5334,14 +5392,20 @@ impl Shell {
                 let mut items: Vec<MenuItem> = vec![
                     MenuItem::Custom(controls.clone().into(), controls.read(cx).focus(cx)),
                     MenuItem::Separator,
-                    MenuAction::new("background", "Background image")
+                    MenuAction::new("background", crate::i18n::t("Background image"))
                         .icon("image-add")
                         .into(),
                 ];
                 if *rail {
-                    let mut groups = vec![MenuAction::new("project-group:new", "New group…")];
+                    let mut groups = vec![MenuAction::new(
+                        "project-group:new",
+                        crate::i18n::t("New group…"),
+                    )];
                     if self.workspace.project_rail_assignments.contains_key(path) {
-                        groups.push(MenuAction::new("project-group:", "No group"));
+                        groups.push(MenuAction::new(
+                            "project-group:",
+                            crate::i18n::t("No group"),
+                        ));
                     }
                     groups.extend(self.workspace.project_rail_groups.iter().map(|group| {
                         MenuAction::new(format!("project-group:{}", group.id), group.name.clone())
@@ -5352,7 +5416,7 @@ impl Shell {
                     }));
                     let pinned = self.workspace.project_rail_pinned.contains(path);
                     items.extend([
-                        MenuAction::new("project-group", "Move to group")
+                        MenuAction::new("project-group", crate::i18n::t("Move to group"))
                             .icon("folder-tree")
                             .submenu(groups)
                             .into(),
@@ -5376,8 +5440,10 @@ impl Shell {
                     MenuItem::Separator,
                     self.project_notification_menu(path).into(),
                     MenuItem::Separator,
-                    MenuAction::new("archive", "Archive").icon("archive").into(),
-                    MenuAction::new("delete", "Delete")
+                    MenuAction::new("archive", crate::i18n::t("Archive"))
+                        .icon("archive")
+                        .into(),
+                    MenuAction::new("delete", crate::i18n::t("Delete"))
                         .icon("trash")
                         .danger()
                         .into(),
@@ -6083,68 +6149,102 @@ impl Shell {
         if self.session_hover == Some(id) {
             return self.session_archive_button(id, session, cx);
         }
+        let details = self
+            .remote_details
+            .get(&id)
+            .unwrap_or(&serde_json::Value::Null);
+        let bucket = crate::paseo_host::StatusBucket::from_details(
+            details,
+            session.busy,
+            session.needs_approval(),
+        );
+        if crate::paseo_host::project_ui(&self.workspace.preferences)
+            && bucket == crate::paseo_host::StatusBucket::Failed
+        {
+            return div()
+                .flex()
+                .gap_1()
+                .text_size(px(11.))
+                .text_color(rgb(0xf87171))
+                .child(icon("circle-alert", 14.))
+                .child(crate::i18n::t("Failed"))
+                .into_any();
+        }
         div()
             .flex_shrink_0()
             .text_size(px(11.))
             .line_height(px(16.))
             .font_weight(FontWeight::NORMAL)
             .text_color(content(0.4))
-            .child(if session.needs_approval() {
-                div()
-                    .id(("session-approval", id as usize))
-                    .role(Role::Image)
-                    .aria_label("Needs approval")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(rgb(0xfbbf24))
-                    .child(icon("circle-alert", 14.))
-                    .when(detailed, |d| d.child("Needs approval"))
-                    .into_any()
-            } else if detailed && session.responding() {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(content(0.5))
-                    .children(self.session_marks.get(&id).cloned())
-                    .child("Working…")
-                    .into_any()
-            } else if detailed && self.unseen_finished.contains(&id) {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(rgb(0x2dd4bf))
-                    .child(icon("check-circle-2", 14.).text_color(rgb(0x2dd4bf)))
-                    .child("Done")
-                    .into_any()
-            } else if session.has_saved_draft() {
-                div()
-                    .id(("session-draft", id as usize))
-                    .role(Role::Image)
-                    .aria_label("Draft")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(icon("circle-dashed-hi", 14.).text_color(content(0.4)))
-                    .when(detailed, |d| d.child("Draft"))
-                    .into_any()
-            } else if let Some(reminder) = self.reminders.iter().find(|r| r.session_id == id) {
-                div()
-                    .id(("session-reminder", id as usize))
-                    .aria_label(local_reminder_label(reminder.due_at))
-                    .text_color(rgb(0xf59e0b))
-                    .child(session_groups::reminder_caption(reminder.due_at))
-                    .into_any()
-            } else {
-                div()
-                    .child(monocode_core::time::relative(
-                        session.summary.updated_at,
-                        monocode_core::time::now_ms(),
-                    ))
-                    .into_any()
-            })
+            .child(
+                if session.needs_approval()
+                    || (crate::paseo_host::project_ui(&self.workspace.preferences)
+                        && bucket == crate::paseo_host::StatusBucket::NeedsInput)
+                {
+                    div()
+                        .id(("session-approval", id as usize))
+                        .role(Role::Image)
+                        .aria_label("Needs approval")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_color(rgb(0xfbbf24))
+                        .child(icon("circle-alert", 14.))
+                        .when(detailed, |d| d.child(crate::i18n::t("Needs approval")))
+                        .into_any()
+                } else if detailed
+                    && (session.responding()
+                        || (crate::paseo_host::project_ui(&self.workspace.preferences)
+                            && bucket == crate::paseo_host::StatusBucket::Working))
+                {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_color(content(0.5))
+                        .children(self.session_marks.get(&id).cloned())
+                        .child(crate::i18n::t("Working…"))
+                        .into_any()
+                } else if detailed
+                    && (self.unseen_finished.contains(&id)
+                        || (crate::paseo_host::project_ui(&self.workspace.preferences)
+                            && bucket == crate::paseo_host::StatusBucket::Attention))
+                {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_color(rgb(0x2dd4bf))
+                        .child(icon("check-circle-2", 14.).text_color(rgb(0x2dd4bf)))
+                        .child(crate::i18n::t("Done"))
+                        .into_any()
+                } else if session.has_saved_draft() {
+                    div()
+                        .id(("session-draft", id as usize))
+                        .role(Role::Image)
+                        .aria_label("Draft")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(icon("circle-dashed-hi", 14.).text_color(content(0.4)))
+                        .when(detailed, |d| d.child(crate::i18n::t("Draft")))
+                        .into_any()
+                } else if let Some(reminder) = self.reminders.iter().find(|r| r.session_id == id) {
+                    div()
+                        .id(("session-reminder", id as usize))
+                        .aria_label(local_reminder_label(reminder.due_at))
+                        .text_color(rgb(0xf59e0b))
+                        .child(session_groups::reminder_caption(reminder.due_at))
+                        .into_any()
+                } else {
+                    div()
+                        .child(monocode_core::time::relative(
+                            session.summary.updated_at,
+                            monocode_core::time::now_ms(),
+                        ))
+                        .into_any()
+                },
+            )
             .into_any()
     }
 
@@ -6197,8 +6297,24 @@ impl Shell {
                         })
             })
             .collect();
+        let created = crate::paseo_host::project_ui(&self.workspace.preferences)
+            && self
+                .workspace
+                .preferences
+                .extra
+                .get("paseo_sort")
+                .and_then(|v| v.as_str())
+                == Some("created");
         ids.sort_by_key(|id| {
-            std::cmp::Reverse((self.session_metadata(*id, cx).summary.updated_at, *id))
+            let at = if created {
+                self.remote_details
+                    .get(id)
+                    .and_then(|v| v["createdAt"].as_u64())
+                    .unwrap_or(0)
+            } else {
+                self.session_metadata(*id, cx).summary.updated_at
+            };
+            std::cmp::Reverse((at, *id))
         });
         ids
     }
@@ -6429,7 +6545,7 @@ impl Shell {
                                                 .bg(content(0.1))
                                                 .hover(|s| s.bg(content(0.18)))
                                                 .child(icon("plus", 14.))
-                                                .child("New chat")
+                                                .child(crate::i18n::t("New chat"))
                                                 .on_click(
                                                     cx.listener(|this, _, _, cx| this.new_chat(cx)),
                                                 ),
@@ -8484,7 +8600,7 @@ pub(crate) fn paseo_shell_fixture(cx: &mut Context<Shell>) -> Shell {
     let project = store
         .remember_remote_project(
             "paseo-fixture",
-            &serde_json::json!({"id":"p", "cwd":"/fixture", "name":"日常"}),
+            &serde_json::json!({"id":"p", "cwd":"/fixture", "name":"Workspace"}),
         )
         .unwrap();
     let snapshot = serde_json::json!({"projectId":"p", "revision":1, "status":"idle", "updatedAt":10000,
@@ -8503,7 +8619,7 @@ pub(crate) fn paseo_shell_fixture(cx: &mut Context<Shell>) -> Shell {
     state.compact_session_cards = false;
     crate::paseo_host::restrict_workspace(&mut state);
     // Real project picker/image path; synthetic artwork in the test's temp area.
-    for (index, name) in ["日常", "Bots"].iter().enumerate() {
+    for (index, name) in ["Workspace", "Helpers"].iter().enumerate() {
         let key = if index == 0 {
             project.key.clone()
         } else {
@@ -8513,7 +8629,7 @@ pub(crate) fn paseo_shell_fixture(cx: &mut Context<Shell>) -> Shell {
             store
                 .remember_remote_project(
                     "paseo-fixture",
-                    &serde_json::json!({"id":"second","cwd":"/second","name":"Bots"}),
+                    &serde_json::json!({"id":"second","cwd":"/second","name":"Helpers"}),
                 )
                 .unwrap();
             state.projects.push(key.clone());
@@ -8558,6 +8674,7 @@ pub(crate) fn paseo_shell_fixture(cx: &mut Context<Shell>) -> Shell {
         "paseo_visible_projects".into(),
         serde_json::json!(state.projects),
     );
+    state.preferences.native_locale = Some("en".into());
     state.preferences.agent_presets = vec![crate::settings::AgentPreset {
         id: "fixture-preset".into(),
         name: "Saved Hermes preset".into(),
@@ -8612,6 +8729,59 @@ impl Shell {
                 .any(|p| p == "remote://paseo-fixture/hidden")
         );
     }
+    pub(crate) fn paseo_fixture_r11b(
+        &mut self,
+        lang: &str,
+        terminal: bool,
+        status: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.preferences.native_locale = Some(lang.into());
+        self.workspace.preferences.extra.insert(
+            "paseo_environment".into(),
+            serde_json::json!("paseo-fixture"),
+        );
+        self.workspace.preferences.extra.insert(
+            "paseo_host_endpoint".into(),
+            serde_json::json!("http://127.0.0.1:1234"),
+        );
+        crate::i18n::configure(&self.workspace.preferences);
+        if let Some(id) = self.workspace.active {
+            self.sessions[&id].update(cx, |v, cx| {
+                v.test_close_model_menu(window, cx);
+                v.settings.worktree_cwd = Some(std::env::temp_dir().to_string_lossy().into_owned());
+            });
+            if status {
+                self.workspace
+                    .preferences
+                    .extra
+                    .insert("paseo_group".into(), serde_json::json!("status"));
+                let template = self.session_metadata(id, cx).summary.clone();
+                for (ix, bucket) in ["needs_input", "failed", "attention", "running", "done"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let sid = if ix == 0 { id } else { -1000 - ix as i64 };
+                    if sid != id {
+                        let mut row = template.clone();
+                        row.id = sid;
+                        row.title = format!("Synthetic {bucket}");
+                        self.session_summaries.insert(sid, row);
+                        if !self.order.contains(&sid) {
+                            self.order.push(sid);
+                        }
+                    }
+                    self.remote_details.insert(sid,serde_json::json!({"bucket":bucket,"enteredAt":1000+ix,"createdAt":2000+ix}));
+                }
+            }
+        }
+        if terminal {
+            self.new_terminal(window, cx);
+        }
+        self.invalidate_chrome(cx);
+        cx.notify();
+    }
     pub(crate) fn paseo_fixture_show_favorites(
         &mut self,
         window: &mut Window,
@@ -8648,6 +8818,73 @@ mod tests {
     use super::*;
     use gpui::{EntityInputHandler, TestAppContext, WindowHandle};
     use monocode_core::store::Store;
+    #[gpui::test]
+    fn paseo_terminal_uses_existing_dock_and_local_cwd_and_refuses_missing(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, _) = window(cx);
+        let dir = std::env::temp_dir().join(format!(
+            "paseo-terminal-test-{}",
+            monocode_core::mono::new_id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        window
+            .update(cx, |shell, w, cx| {
+                let project = format!("remote://fixture{}", dir.as_path().to_str().unwrap());
+                shell.workspace.project = project.clone();
+                shell.workspace.active = None;
+                shell.new_terminal(w, cx);
+                assert!(!shell.terminals.contains_key(&project));
+                assert!(shell.error.as_ref().unwrap().contains("remote projects"));
+                shell.workspace.preferences.extra.insert(
+                    crate::paseo_host::PROJECT_SELECTION.into(),
+                    serde_json::json!({}),
+                );
+                shell
+                    .workspace
+                    .preferences
+                    .extra
+                    .insert("paseo_environment".into(), serde_json::json!("fixture"));
+                shell.workspace.preferences.extra.insert(
+                    "paseo_host_endpoint".into(),
+                    serde_json::json!("http://127.0.0.1:1234"),
+                );
+                shell.new_terminal(w, cx);
+                assert_eq!(shell.terminals[&project].len(), 1);
+                assert_eq!(
+                    shell.terminals[&project][0].read(cx).cwd,
+                    dir.as_path().canonicalize().unwrap().to_str().unwrap()
+                );
+                assert!(shell.actions_button(cx).is_some());
+                let action = crate::workspace::ProjectAction {
+                    id: "synthetic-action".into(),
+                    name: "Synthetic".into(),
+                    command: "echo synthetic".into(),
+                    icon: "terminal".into(),
+                };
+                shell
+                    .workspace
+                    .actions
+                    .insert(project.clone(), vec![action]);
+                shell.run_action("synthetic-action", w, cx);
+                assert_eq!(
+                    shell.terminals[&project].last().unwrap().read(cx).cwd,
+                    dir.canonicalize().unwrap().to_string_lossy()
+                );
+                shell.workspace.project = "remote://fixture/synthetic/missing-folder".into();
+                shell.new_terminal(w, cx);
+                assert!(!shell.terminals.contains_key(&shell.workspace.project));
+                assert!(
+                    shell
+                        .error
+                        .as_ref()
+                        .unwrap()
+                        .contains("Project folder not found")
+                );
+            })
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[gpui::test]
     fn hovering_archive_preserves_history_and_does_not_select_the_row(cx: &mut TestAppContext) {
         let (window, a, b) = window(cx);

@@ -104,7 +104,7 @@ fn provider_mark_id(provider: &str) -> Option<&'static str> {
         "omp" => Some("omp"),
         "claude" | "claude-code" => Some("claude"),
         "codex" => Some("codex"),
-        id if id.starts_with("juns-hermes-") => Some("hermes"),
+        id if id.contains("-hermes-") => Some("hermes"),
         _ => None,
     }
 }
@@ -117,7 +117,7 @@ fn provider_mark(provider: &str, side: f32) -> gpui::Div {
             Some(id) => provider_icon(id, side).into_any_element(),
             None => icon("chat", side).into_any_element(),
         })
-        .when(provider.starts_with("juns-hermes-"), |d| {
+        .when(provider.contains("-hermes-"), |d| {
             d.child(
                 div()
                     .absolute()
@@ -617,7 +617,7 @@ mod tests {
             })
         };
         let mut entries = vec![
-            entry("Bots", "bot-a", "bot", 8, "juns-hermes-x"),
+            entry("Helpers", "bot-a", "bot", 8, "example-hermes-x"),
             entry("Daily", "shared", "old", 9, "hermes"),
             entry("Daily", "single-b", "b", 10, "omp"),
             entry("Daily", "shared", "new", 12, "codex"),
@@ -629,7 +629,7 @@ mod tests {
         let grouped = sections(&entries);
         assert_eq!(
             grouped.iter().map(|s| s.key).collect::<Vec<_>>(),
-            ["Daily", "Bots"]
+            ["Daily", "Helpers"]
         );
         let workspaces = &grouped[0].workspaces;
         assert_eq!(
@@ -663,7 +663,7 @@ mod tests {
             card_title(&workspaces[1], workspaces[1].entries[0]),
             "Long title new"
         );
-        assert_eq!(provider_mark_id("juns-hermes-x"), Some("hermes"));
+        assert_eq!(provider_mark_id("example-hermes-x"), Some("hermes"));
         assert_eq!(provider_mark_id("claude-code"), Some("claude"));
         assert_eq!(provider_mark_id("unknown-provider"), None);
     }

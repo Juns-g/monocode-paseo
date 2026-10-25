@@ -8,7 +8,7 @@ import {resolveHostWorktreeAsync} from '../../../host/git-worktrees.ts';
 import {PaseoHost,Attempts,projectBlocks,SERVER,harness} from './host-adapter.mjs';
 function fixture(){
   const directory=mkdtempSync(join(tmpdir(),'paseo-adapter-test-'));
-  const a={id:'a',provider:'juns-hermes-storage',cwd:'/fixture',workspaceId:'w',status:'idle',model:'opaque:exact-model',updatedAt:'2026-10-25T00:00:00Z',pendingPermissions:[],activeTurn:null};
+  const a={id:'a',provider:'example-hermes-storage',cwd:'/fixture',workspaceId:'w',status:'idle',model:'opaque:exact-model',updatedAt:'2026-10-25T00:00:00Z',pendingPermissions:[],activeTurn:null};
   const e={agent:a,project:{projectKey:'p',projectName:'Synthetic',workspaceName:'Short',checkout:{cwd:'/fixture',currentBranch:'main'}}};
   const events={sends:0,cancels:0,writes:[]};let changed;
   const client={getLastServerInfoMessage:()=>({serverId:SERVER,version:'synthetic'}),
@@ -30,7 +30,7 @@ test('all directory pages, cwd identities, aliases, pending-only input, pins and
   await f.host.directory();assert.equal(f.host.entries.size,2);assert.equal(f.host.projects.size,1);
   const result=(await f.host.request('sessions.list',{projectId:'paseo:/fixture'})).result;
   assert.equal(result[0].harness,'hermes');assert.equal(result[0].model,'hermes:opaque:exact-model');
-  assert.equal(result[0].needsInput,false);assert.equal(result[1].archived,true);assert.equal(harness('juns-hermes-travel'),'hermes');f.close();
+  assert.equal(result[0].needsInput,false);assert.equal(result[1].archived,true);assert.equal(harness('example-hermes-travel'),'hermes');f.close();
 });
 test('actual native Blocks retain all prose, tool state, stable ids, user timestamps and completed duration',()=>{
   const page={epoch:'e',agent:{status:'idle'},entries:[
@@ -200,7 +200,7 @@ test('configure maps exact model/thinking/features for exact alias, keeps mode, 
 });
 
 test('new agents select full-access modes from each daemon provider catalog, including custom aliases',async()=>{
-  for(const [provider,id] of [['hermes','dont_ask'],['juns-hermes-travel','dont_ask'],['claude-code','bypassPermissions'],['codex','full-access'],['omp','full']]) {
+  for(const [provider,id] of [['hermes','dont_ask'],['example-hermes-travel','dont_ask'],['claude-code','bypassPermissions'],['codex','full-access'],['omp','full']]) {
     const f=fixture();try{
       f.a.cwd=f.directory;f.e.project.checkout.cwd=f.directory;
       f.client.listAvailableProviders=async()=>({providers:[{provider,available:true}]});
@@ -299,11 +299,11 @@ test('conditional directory returns no rows for an unchanged revision and change
   }finally{f.close();}
 });
 
-test('Bots navigation unions child cwds while create stays in root workspace and preserves agent authority',async()=>{
+test('Helpers navigation unions child cwds while create stays in root workspace and preserves agent authority',async()=>{
   const f=fixture();try{
-    const root=join(f.directory,'Bots'),child=join(root,'bot-juns-storage');mkdirSync(child,{recursive:true});
+    const root=join(f.directory,'Helpers'),child=join(root,'bot-example-storage');mkdirSync(child,{recursive:true});
     const agents=[{...f.a,id:'root',provider:'hermes',cwd:root,workspaceId:'root-w',updatedAt:1000},{...f.a,id:'child',cwd:child,workspaceId:'child-w',updatedAt:2000}];
-    const entries=agents.map(agent=>({agent,project:{...f.e.project,projectName:'Bots',checkout:{cwd:agent.cwd,currentBranch:null}}}));
+    const entries=agents.map(agent=>({agent,project:{...f.e.project,projectName:'Helpers',checkout:{cwd:agent.cwd,currentBranch:null}}}));
     f.client.fetchAgentHistory=async()=>({entries,pageInfo:{}});
     f.client.fetchWorkspaces=async()=>({entries:agents.map(a=>({id:a.workspaceId,workspaceKind:'directory',name:a.id})),pageInfo:{}});
     f.client.fetchAgent=async id=>({agent:agents.find(a=>a.id===id)});
@@ -323,7 +323,7 @@ test('Bots navigation unions child cwds while create stays in root workspace and
 test('canonical cwd aliases share one stable navigation identity without rewriting daemon cwds',async()=>{
   const f=fixture();try{
     const actual=join(f.directory,'actual'),alias=join(f.directory,'Alias');mkdirSync(actual);symlinkSync(actual,alias,'dir');
-    const entries=[actual,alias].map((cwd,i)=>({agent:{...f.a,id:'alias-'+i,cwd},project:{...f.e.project,projectName:'日常',checkout:{cwd}}}));
+    const entries=[actual,alias].map((cwd,i)=>({agent:{...f.a,id:'alias-'+i,cwd},project:{...f.e.project,projectName:'Workspace',checkout:{cwd}}}));
     f.client.fetchAgentHistory=async()=>({entries,pageInfo:{}});await f.host.directory();
     const first=[...f.host.projects.values()][0];assert.equal(f.host.projects.size,1);
     f.client.fetchAgentHistory=async()=>({entries:[...entries].reverse(),pageInfo:{}});await f.host.directory(true);
@@ -331,4 +331,25 @@ test('canonical cwd aliases share one stable navigation identity without rewriti
     assert.equal((await f.host.request('sessions.list',{projectId:first.id})).result.length,2);
     assert.equal(f.host.entries.get('alias-0').agent.cwd,actual);assert.equal(f.host.entries.get('alias-1').agent.cwd,alias);
   }finally{f.close();}
+});
+
+test('runtime server identity is learned once and cannot change after attachment',async()=>{
+ const f=fixture();let serverId='synthetic-runtime';f.client.getLastServerInfoMessage=()=>({serverId});
+ const host=new PaseoHost(f.client,f.directory);host.connected=true;
+ await host.directory();assert.equal(host.serverId,serverId);
+ serverId='wrong-runtime';await assert.rejects(host.request('projects.list',{}),/identity/);
+ host.close();f.close();
+});
+test('Paseo bucket changes are volatile and entered time stays stable within a bucket',async()=>{
+ const f=fixture();await f.host.directory();
+ const query=()=>f.host.request('sessions.list',{projectId:'paseo:/fixture',withRevision:true});
+ const before=(await query()).result;const entered=f.host.entries.get('a').paseoStatusEnteredAt;
+ f.a.updatedAt='2026-10-25T00:01:00Z';await f.host.directory(true);
+ assert.equal(f.host.entries.get('a').paseoStatusEnteredAt,entered);
+ f.a.status='running';f.a.activeTurn={turnId:'synthetic'};await f.host.directory(true);
+ const running=(await query()).result;assert.equal(f.host.entries.get('a').paseoBucket,'running');
+ assert.equal(before.structuralRevision,running.structuralRevision);
+ f.a.status='error';await f.host.directory(true);assert.equal(f.host.entries.get('a').paseoBucket,'failed');
+ f.a.pendingPermissions=[{id:'permission'}];await f.host.directory(true);assert.equal(f.host.entries.get('a').paseoBucket,'needs_input');
+ f.close();
 });

@@ -15,6 +15,7 @@ use std::{
 /// the bulk-import lock. Contended refreshes yield to explicit UI/send operations.
 pub(crate) struct ProjectIndex {
     pub(crate) project: String,
+    pub(crate) presentation: HashMap<i64, serde_json::Value>,
     pub(crate) summaries: Vec<(Session, bool, bool, bool)>,
     pub(crate) retained: HashSet<i64>,
     pub(crate) revision: Option<String>,
@@ -64,6 +65,7 @@ pub(crate) fn refresh_project_index(
     };
     let started = std::time::Instant::now();
     let registered = guard.sync_remote_summaries(&project, values)?;
+    let presentation=registered.iter().zip(values).map(|(r,v)|(r.summary.id,serde_json::json!({"bucket":v["paseoBucket"],"enteredAt":v["paseoStatusEnteredAt"],"createdAt":v["createdAt"]}))).collect();
     let summaries = registered
         .into_iter()
         .zip(values)
@@ -78,6 +80,7 @@ pub(crate) fn refresh_project_index(
     let lock_ms = started.elapsed().as_secs_f64() * 1000.;
     Ok(Some(ProjectIndex {
         project: project.key,
+        presentation,
         summaries,
         retained,
         revision: response["revision"].as_str().map(str::to_owned),

@@ -26,6 +26,23 @@ pub(crate) struct AgentPreset {
 }
 
 impl AgentPreset {
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "{} · {}{}{}",
+            Kind::from_id(&self.provider).label(),
+            self.model,
+            self.thinking_option_id
+                .as_ref()
+                .map(|v| format!(" · {v}"))
+                .unwrap_or_default(),
+            if self.notes.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", self.notes)
+            }
+        )
+    }
+
     pub(crate) fn settings(&self) -> Result<(Kind, Settings), String> {
         let kind = Kind::parse(&self.provider).ok_or("Unknown preset agent")?;
         let full = matches!(

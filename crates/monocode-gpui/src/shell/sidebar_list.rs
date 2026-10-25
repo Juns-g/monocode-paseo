@@ -30,6 +30,7 @@ enum Row {
     },
     ClassicFolderNew(String),
     ClassicGap(usize),
+    Status(crate::paseo_host::StatusBucket, usize),
     Empty,
 }
 
@@ -262,18 +263,95 @@ impl Shell {
 
     fn sidebar_scope(&self) -> String {
         format!(
-            "{}\0{}\0{}\0{:?}\0{}\0{}\0{}",
+            "{}\0{}\0{}\0{:?}\0{}\0{}\0{}\0{:?}\0{:?}",
             self.workspace.project,
             self.working_copy(),
             self.query,
             self.workspace.session_filters,
             self.workspace.preferences.show_archived,
             self.workspace.boxy_layout(),
-            self.workspace.classic_layout
+            self.workspace.classic_layout,
+            self.workspace.preferences.extra.get("paseo_group"),
+            self.workspace.preferences.extra.get("paseo_sort")
         )
     }
 
     pub(super) fn prepare_sidebar_list(&mut self, entries: &[Entry], cx: &App) {
+        if crate::paseo_host::project_ui(&self.workspace.preferences)
+            && self
+                .workspace
+                .preferences
+                .extra
+                .get("paseo_group")
+                .and_then(|v| v.as_str())
+                == Some("status")
+        {
+            let mut rows = vec![Row::Navigation];
+            let mut ids = self.sidebar_session_ids(cx);
+            let created = self
+                .workspace
+                .preferences
+                .extra
+                .get("paseo_sort")
+                .and_then(|v| v.as_str())
+                == Some("created");
+            ids.sort_by(|a, b| {
+                let key = |id: &i64| {
+                    self.remote_details
+                        .get(id)
+                        .and_then(|v| v[if created { "createdAt" } else { "enteredAt" }].as_u64())
+                        .unwrap_or(self.session_metadata(*id, cx).summary.updated_at)
+                };
+                key(b).cmp(&key(a)).then_with(|| {
+                    self.session_metadata(*a, cx)
+                        .summary
+                        .title
+                        .cmp(&self.session_metadata(*b, cx).summary.title)
+                })
+            });
+            for bucket in crate::paseo_host::StatusBucket::ALL {
+                let members: Vec<_> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        let m = self.session_metadata(*id, cx);
+                        let details = self
+                            .remote_details
+                            .get(id)
+                            .unwrap_or(&serde_json::Value::Null);
+                        crate::paseo_host::StatusBucket::from_details(
+                            details,
+                            m.busy,
+                            m.needs_approval(),
+                        ) == bucket
+                    })
+                    .collect();
+                if members.is_empty() {
+                    continue;
+                }
+                rows.push(Row::Status(bucket, members.len()));
+                if bucket != crate::paseo_host::StatusBucket::Done
+                    || self
+                        .workspace
+                        .preferences
+                        .extra
+                        .get("paseo_done_collapsed")
+                        .and_then(|v| v.as_bool())
+                        != Some(true)
+                {
+                    rows.extend(members.into_iter().map(Row::Session));
+                }
+            }
+            if ids.is_empty() {
+                rows.push(Row::Heading {
+                    label: "Status",
+                    first: true,
+                });
+                rows.push(Row::Empty);
+            }
+            self.sidebar_list.update(self.sidebar_scope(), rows);
+            return;
+        }
         if self.workspace.classic_layout {
             self.prepare_classic_sidebar_list(entries);
             return;
@@ -345,7 +423,23 @@ impl Shell {
             if self.rails.children.contains(id) {
                 continue;
             }
-            let label = age_label(self.session_metadata(*id, cx).summary.updated_at, now);
+            let created = crate::paseo_host::project_ui(&self.workspace.preferences)
+                && self
+                    .workspace
+                    .preferences
+                    .extra
+                    .get("paseo_sort")
+                    .and_then(|v| v.as_str())
+                    == Some("created");
+            let at = if created {
+                self.remote_details
+                    .get(id)
+                    .and_then(|v| v["createdAt"].as_u64())
+                    .unwrap_or(0)
+            } else {
+                self.session_metadata(*id, cx).summary.updated_at
+            };
+            let label = age_label(at, now);
             if previous != Some(label) {
                 rows.push(Row::Heading { label, first });
                 previous = Some(label);
@@ -530,6 +624,42 @@ impl Shell {
                     .into_any();
             }
             Row::ClassicGap(height) => return div().h(px(height as f32)).into_any(),
+            Row::Status(bucket, count) => div()
+                .id(("paseo-status-group", bucket as usize))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .text_color(content(0.5))
+                .child(div().flex_1().child(format!(
+                    "{} · {}",
+                    crate::i18n::t(bucket.label()),
+                    count
+                )))
+                .when(ix == 1 && !self.workspace.classic_layout, |d| {
+                    d.child(self.sidebar_filter_button(cx))
+                })
+                .when(bucket == crate::paseo_host::StatusBucket::Done, |d| {
+                    d.child(icon("chevron-down", 12.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let collapsed = this
+                                .workspace
+                                .preferences
+                                .extra
+                                .get("paseo_done_collapsed")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            this.workspace.preferences.extra.insert(
+                                "paseo_done_collapsed".into(),
+                                serde_json::json!(!collapsed),
+                            );
+                            this.invalidate_chrome(cx);
+                            this.persist(cx);
+                            cx.notify();
+                        }))
+                })
+                .into_any(),
             Row::Empty => div()
                 .px_2()
                 .py_2()
@@ -553,36 +683,36 @@ impl Shell {
 impl Shell {
     pub(super) fn sidebar_options_menu_items(&self) -> Vec<MenuItem> {
         let mut items = vec![
-            MenuAction::new("sidebar-notes", "Notes")
+            MenuAction::new("sidebar-notes", crate::i18n::t("Notes"))
                 .icon("note")
                 .toggle(self.workspace.sidebar_notes_visible)
                 .disabled(!self.workspace.preferences.notes)
                 .into(),
-            MenuAction::new("sidebar-automations", "Automations")
+            MenuAction::new("sidebar-automations", crate::i18n::t("Automations"))
                 .icon("zap")
                 .toggle(self.workspace.sidebar_automations_visible)
                 .into(),
-            MenuAction::new("sidebar-inbox", "Inbox")
+            MenuAction::new("sidebar-inbox", crate::i18n::t("Inbox"))
                 .icon("inbox")
                 .toggle(self.workspace.sidebar_inbox_visible)
                 .into(),
-            MenuAction::new("sidebar-monos", "Monos")
+            MenuAction::new("sidebar-monos", crate::i18n::t("Monos"))
                 .icon("ghost")
                 .toggle(self.workspace.preferences.monos)
                 .into(),
-            MenuAction::new("sidebar-activity", "Activity")
+            MenuAction::new("sidebar-activity", crate::i18n::t("Activity"))
                 .icon("response-activity")
                 .toggle(self.workspace.sidebar_activity_visible)
                 .disabled(!self.workspace.preferences.working_agents)
                 .into(),
             MenuItem::Separator,
-            MenuAction::new("compact-session-cards", "Compact view")
+            MenuAction::new("compact-session-cards", crate::i18n::t("Compact view"))
                 .icon("list-bullet")
                 .toggle(self.workspace.compact_session_cards)
                 .into(),
         ];
         if crate::paseo_host::active() {
-            items.retain(|item| !matches!(item, MenuItem::Action(action) if ["sidebar-notes","sidebar-automations","sidebar-inbox","sidebar-monos","sidebar-activity"].contains(&action.id.as_ref())));
+            items.retain(|item| !matches!(item, MenuItem::Action(action) if ["sidebar-automations","sidebar-inbox","sidebar-monos"].contains(&action.id.as_ref())));
         }
         items
     }
@@ -677,7 +807,13 @@ impl Shell {
                             .text_color(content(0.35))
                             .group_hover("rail-search", |s| s.text_color(content(0.7))),
                     )
-                    .child(div().flex_1().min_w_0().h(px(20.)).child("Search"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(20.))
+                            .child(crate::i18n::t("Search")),
+                    )
                     .child(
                         // The shortcut span sits outside the label's `font-medium`.
                         div()
@@ -746,7 +882,7 @@ impl Shell {
                         } else {
                             0.35
                         })))
-                        .child(div().flex_1().child(label))
+                        .child(div().flex_1().child(crate::i18n::t(label)))
                         .when(unread, |row| {
                             row.child(
                                 div()
@@ -841,10 +977,51 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use super::age_label;
+    use super::{Row, age_label};
     use chrono::TimeZone;
     use gpui::TestAppContext;
 
+    #[gpui::test]
+    fn paseo_status_groups_and_footer_use_live_ram_metadata(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::shell::bind_keys(cx);
+            crate::popover::bind(cx);
+        });
+        let window = cx.add_window(|_, cx| crate::shell::paseo_shell_fixture(cx));
+        window
+            .update(cx, |shell, w, cx| {
+                shell.paseo_fixture_r11b("en", true, true, w, cx);
+                let entries = shell.session_entries(&shell.sidebar_session_ids(cx), cx);
+                shell.prepare_sidebar_list(&entries, cx);
+                let groups: Vec<_> = shell
+                    .sidebar_list
+                    .rows
+                    .iter()
+                    .filter_map(|r| {
+                        if let Row::Status(bucket, _) = r {
+                            Some(*bucket)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                assert_eq!(groups, crate::paseo_host::StatusBucket::ALL);
+                let before = locked(&shell.store).unwrap().ui_state().unwrap();
+                let id = *shell.remote_details.keys().next().unwrap();
+                shell.remote_details.get_mut(&id).unwrap()["enteredAt"] = serde_json::json!(9999);
+                shell.invalidate_chrome(cx);
+                shell.refresh_sidebar_structure(cx);
+                assert_eq!(locked(&shell.store).unwrap().ui_state().unwrap(), before);
+                shell.change_session_filter("paseo-sort:created", cx);
+                assert_eq!(shell.workspace.preferences.extra["paseo_sort"], "created");
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("usage-footer").is_none());
+        assert!(visual.debug_bounds("sidebar-filter-button").is_some());
+        assert!(visual.debug_bounds("terminal-dock").is_some());
+    }
     #[gpui::test]
     fn search_field_fills_the_virtual_sidebar_row(cx: &mut TestAppContext) {
         let (window, _, _) = super::super::tests::window(cx);

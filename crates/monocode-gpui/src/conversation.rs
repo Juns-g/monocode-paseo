@@ -2496,18 +2496,18 @@ impl Conversation {
                     "Workspace",
                     vec![
                         MenuItem::Header("Workspace".into()),
-                        MenuAction::new("workspace:current", "Current checkout")
+                        MenuAction::new("workspace:current", crate::i18n::t("Current checkout"))
                             .icon("folder")
                             .checked(
                                 !self.settings.new_worktree && self.settings.worktree_cwd.is_none(),
                             )
                             .into(),
-                        MenuAction::new("workspace:new", "New worktree")
+                        MenuAction::new("workspace:new", crate::i18n::t("New worktree"))
                             .icon("folder-tree")
                             .checked(self.settings.new_worktree)
                             .into(),
                         MenuItem::Separator,
-                        MenuAction::new("workspace:existing", "Existing worktrees")
+                        MenuAction::new("workspace:existing", crate::i18n::t("Existing worktrees"))
                             .icon("folder-tree")
                             .flyout(Flyout {
                                 view: picker.into(),
@@ -2529,25 +2529,25 @@ impl Conversation {
                 let mut items = vec![MenuItem::Header("Add to message".into())];
                 items.extend(
                     [
-                        MenuAction::new("upload", "Upload file")
+                        MenuAction::new("upload", crate::i18n::t("Upload file"))
                             .icon("file-add")
                             .description("Attach files or images"),
-                        MenuAction::new("plan", "Plan mode")
+                        MenuAction::new("plan", crate::i18n::t("Plan mode"))
                             .icon("ai-idea")
                             .icon_color(tint(YELLOW_300, 0.8))
                             .description("Review a plan before building"),
-                        MenuAction::new("operator", "Operator")
+                        MenuAction::new("operator", crate::i18n::t("Operator"))
                             .disabled(self.is_remote())
                             .icon("cursor-magic")
                             .icon_color(tint(SKY_300, 0.8))
                             .description("Give this thread access to MonoCode"),
-                        MenuAction::new("orchestrator", "Orchestrator")
+                        MenuAction::new("orchestrator", crate::i18n::t("Orchestrator"))
                             .disabled(self.is_remote())
                             .icon("share")
                             .icon_color(tint(FUCHSIA_300, 0.65))
                             .badge("v1")
                             .description("Plan and coordinate agent work"),
-                        MenuAction::new("draft", "Draft")
+                        MenuAction::new("draft", crate::i18n::t("Draft"))
                             .icon("circle-dashed-hi")
                             .description("Save this message without starting the agent")
                             .disabled(self.busy || self.follow_ups.state.draft.is_some()),
@@ -2629,15 +2629,15 @@ impl Conversation {
                     items = presets;
                 }
                 items.push(
-                    MenuAction::new("model", "Model")
+                    MenuAction::new("model", crate::i18n::t("Model"))
                         .value_image(provider.id())
                         .value(self.model_label())
                         .flyout(Flyout {
                             view: list.into(),
                             width: 310.,
                             padding: 0.,
-                            height: Some(442.),
-                            max_height: None,
+                            height: (!self.paseo_controls()).then_some(442.),
+                            max_height: self.paseo_controls().then_some(320.),
                             focus: Some(focus),
                             surface: None,
                         })
@@ -2855,7 +2855,7 @@ impl Conversation {
             .child(self.background_shelf(window, cx))
             .child(self.message_queue(window, cx))
             .children(if self.is_remote() { None } else { self.auth_notice(cx) })
-            .when(self.settings.worktree_removed,|d|d.child(div().mb_2().p_3().rounded_lg().border_1().border_color(content(0.1)).flex().items_center().gap_3().text_size(px(12.)).child(div().flex_1().child("Worktree deleted. Select a branch or worktree to continue this conversation.")).child(tool_pill("reattach-worktree","Select worktree").child("Select worktree").on_click(cx.listener(|this,_,window,cx|this.open_git(GitMode::Worktree,window,cx))))))
+            .when(self.settings.worktree_removed,|d|d.child(div().mb_2().p_3().rounded_lg().border_1().border_color(content(0.1)).flex().items_center().gap_3().text_size(px(12.)).child(div().flex_1().child(crate::i18n::t("Worktree deleted. Select a branch or worktree to continue this conversation."))).child(tool_pill("reattach-worktree","Select worktree").child(crate::i18n::t("Select worktree")).on_click(cx.listener(|this,_,window,cx|this.open_git(GitMode::Worktree,window,cx))))))
             .when_some(self.settings.handoff.clone(), |d, handoff| {
                 d.child(
                     div()
@@ -3179,7 +3179,7 @@ impl Conversation {
                                 .aria_label("Cancel editing")
                                 .text_size(px(11.))
                                 .text_color(content(0.6))
-                                .child("Cancel edit")
+                                .child(crate::i18n::t("Cancel edit"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.cancel_edit_last_turn(cx);
                                 })),
@@ -3800,7 +3800,7 @@ fn tool_pill(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div>
     let pill = div()
         .id(id)
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(crate::i18n::t(label))
         .group(id)
         .cursor_pointer()
         .relative()
@@ -3857,7 +3857,7 @@ fn send_button(
     div()
         .id(id)
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(crate::i18n::t(label))
         .cursor_pointer()
         .flex_shrink_0()
         .size(px(26.))
@@ -3942,6 +3942,9 @@ pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
 
 #[cfg(test)]
 impl Conversation {
+    pub(crate) fn test_close_model_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(window, cx);
+    }
     pub(crate) fn test_model_favorites(
         &mut self,
         window: &mut Window,

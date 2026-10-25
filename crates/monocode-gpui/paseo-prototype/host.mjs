@@ -1,7 +1,7 @@
 import {createHostServer} from '../../../host/server.ts';
-import {createClient} from './sdk.mjs';
-import {PaseoHost,SERVER} from './host-adapter.mjs';
-import {projectTimelineRows} from '/Users/juns/code/paseo-fork/packages/server/src/server/agent/timeline-projection.ts';
+import {createClient,readConfig} from './sdk.mjs';
+import {PaseoHost} from './host-adapter.mjs';
+import {projectTimelineRows} from 'paseo-source/packages/server/src/server/agent/timeline-projection.ts';
 import {randomBytes,timingSafeEqual} from 'node:crypto';
 import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
 import {join} from 'node:path';
@@ -16,7 +16,7 @@ if(!/^[A-Za-z0-9_-]{43}$/.test(token))throw Error('Invalid isolated host token')
 const client=createClient();
 const host=new PaseoHost(client,directory,rows=>projectTimelineRows({rows,mode:'projected'}));
 host.allowLiveCheck=process.argv.includes('--live-create');
-const store={environmentId:SERVER,
+const store={get environmentId(){return host.serverId;},
   authenticated(value){return value.length===token.length && timingSafeEqual(Buffer.from(value),Buffer.from(token));},
   projects:()=>host.fileProjects(),
   project:id=>host.fileProject(id)};
@@ -27,10 +27,11 @@ client.subscribeConnectionStatus(state=>{
   host.connected=state.status==='connected';host.invalidate();
   if(host.connected && first){
     first=false;
+    const expected=readConfig().serverId;if(expected&&expected!==client.getLastServerInfoMessage()?.serverId){console.error('Paseo identity mismatch');process.exit(1);}
     host.directory(true).then(()=>{
       server.once('error',()=>{console.error('Paseo host loopback unavailable');process.exit(1);});
       server.listen(0,'127.0.0.1',()=>{
-        process.stdout.write(JSON.stringify({endpoint:`http://127.0.0.1:${server.address().port}`,token,serverId:SERVER,
+        process.stdout.write(JSON.stringify({endpoint:`http://127.0.0.1:${server.address().port}`,token,serverId:host.serverId,
           version:client.getLastServerInfoMessage()?.version})+'\n');
       });
     }).catch(()=>{console.error('Cannot discover Paseo projects');process.exit(1);});

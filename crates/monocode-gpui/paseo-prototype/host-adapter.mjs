@@ -1,13 +1,14 @@
 // Paseo owns execution/history. This module translates the existing Host contract.
+import {deriveAgentStateBucket} from 'paseo-source/packages/protocol/src/agent-state-bucket.ts';
 import {createHash} from 'node:crypto';
 import {readFileSync,writeFileSync,renameSync,mkdirSync,realpathSync,statSync} from 'node:fs';
 import {join,isAbsolute} from 'node:path';
 import {Controller,boundedEntries,joinEntries} from './controller.mjs';
-import {parseQuestionFormQuestions} from '/Users/juns/code/paseo-fork/packages/app/src/components/question-form-card-core.ts';
+import {parseQuestionFormQuestions} from 'paseo-source/packages/app/src/components/question-form-card-core.ts';
 import {fullAccessMode,nativeModel,nativeSettings,configuration} from './configuration.mjs';
 import {SyncTransfers} from '../../../host/sync-transfer.ts';
 
-export const SERVER='srv_MzCqkvvnXXZL';
+export const SERVER='fixture-server'; // Synthetic test identity; runtime learns and pins the handshake.
 export const CAPABILITIES=['sessions','approvals','questions','paseo.preserve-prose','paseo.configure','paseo.project-icons','sessions.no-delete','sessions.list-revision',
   'files.read','files.list','files.index','files.search','files.searchContent','diff','git.branches','git.worktrees',
   'git.index','git.fileDiff','workspace.run'];
@@ -35,6 +36,7 @@ export function summary(entry,projectId) {
     model:`${provider}:${a.model||''}`,runtimeMode:mode(a),createdAt:stamp(a.createdAt),updatedAt:stamp(a.updatedAt),
     status:a.activeTurn||a.status==='running'||a.pendingPermissions?.length?'running':'idle',
     needsInput:!!a.pendingPermissions?.length,pinned:!!entry.workspace?.pinnedAt,archived:!!a.archivedAt,
+    paseoBucket:entry.paseoBucket,paseoStatusEnteredAt:entry.paseoStatusEnteredAt,
     branch:entry.project.checkout.currentBranch,providerSessionId:a.persistence?.sessionId};
 }
 export function projectBlocks(page,entries=page.displayEntries??page.entries,requestNumber=()=>null) {
@@ -103,8 +105,8 @@ export class Attempts {
 
 export class PaseoHost {
   constructor(client,directory,projectTimeline=rows=>rows) {
-    this.client=client;this.projectTimeline=projectTimeline;this.attempts=new Attempts(directory);
-    this.entries=new Map();this.projects=new Map();this.histories=new Map();this.numbers=new Map();
+    this.client=client;this.serverId=client.getLastServerInfoMessage()?.serverId??null;this.projectTimeline=projectTimeline;this.attempts=new Attempts(directory);
+    this.statuses=new Map();this.entries=new Map();this.projects=new Map();this.histories=new Map();this.numbers=new Map();
     this.numberPath=join(directory,'paseo-permission-ids.json');
     try{this.numbers=new Map(JSON.parse(readFileSync(this.numberPath,'utf8')));}catch(e){if(e.code!=='ENOENT')throw e;}
     this.transfers=new SyncTransfers();
@@ -118,8 +120,8 @@ export class PaseoHost {
     if(params.projectId!=null)this.fileProject(params.projectId);
     for(const key of ['path','cwd'])if(typeof params[key]==='string' && isAbsolute(params[key]))params[key]=canonicalPath(params[key]);
   }
-  identity(){if(!this.connected||this.client.getLastServerInfoMessage()?.serverId!==SERVER)throw Error('Paseo disconnected or daemon identity changed');}
-  control(agent){const c=new Controller(this.client,()=>{});c.connected=this.connected;c.selected=agent;c.selectedServer=SERVER;c.invalidate=()=>{};return c;}
+  identity(){const observed=this.client.getLastServerInfoMessage()?.serverId;if(!this.connected||!observed||(this.serverId&&observed!==this.serverId))throw Error('Paseo disconnected or daemon identity changed');this.serverId??=observed;}
+  control(agent){const c=new Controller(this.client,()=>{});c.connected=this.connected;c.selected=agent;c.selectedServer=this.serverId;c.invalidate=()=>{};return c;}
   number(agent,id){const key=JSON.stringify([agent,id]);if(!this.numbers.has(key)){this.numbers.set(key,this.numbers.size+1);const temp=this.numberPath+'.tmp';writeFileSync(temp,JSON.stringify([...this.numbers]),{mode:0o600});renameSync(temp,this.numberPath);}return this.numbers.get(key);}
   invalidate(){for(const h of this.histories.values()){h.dirty=true;h.generation=(h.generation??0)+1;}this.directoryAt=0;}
   async directory(force=false){
@@ -149,16 +151,22 @@ export class PaseoHost {
       }
       for(const entry of entries.values())entry.projectId=aliases.get(entry.projectId)??entry.projectId;
       // Bots workspaces share one navigation project; execution remains agent-owned.
-      const roots=[...projects.values()].filter(p=>p.name==='Bots' && p.cwd.replace(/\/$/,'').endsWith('/Bots'));
+      const roots=[...projects.values()].sort((a,b)=>a.cwd.length-b.cwd.length);
       for(const root of roots){
         const base=navigationPath(root.cwd).replace(/\/$/,'');
+        const key=[...entries.values()].find(e=>e.projectId===root.id)?.project.projectKey;
+        if(!key)continue;
         for(const entry of entries.values()){
-          const p=projects.get(entry.projectId);
-          if(p?.name==='Bots' && navigationPath(entry.project.checkout.cwd).startsWith(base+'/'))entry.projectId=root.id;
+          if(entry.project.projectKey===key && navigationPath(entry.project.checkout.cwd).startsWith(base+'/'))entry.projectId=root.id;
         }
       }
       const liveProjects=new Set([...entries.values()].map(e=>e.projectId));
       for(const id of projects.keys())if(!liveProjects.has(id))projects.delete(id);
+      for(const e of entries.values()){
+        const bucket=deriveAgentStateBucket({...e.agent,status:e.agent.status==='error'?'error':e.agent.activeTurn?'running':e.agent.status,pendingPermissionCount:e.agent.pendingPermissions?.length??0});
+        const old=this.statuses.get(e.agent.id);const entered=old?.bucket===bucket?old.entered:stamp(e.agent.updatedAt)||Date.now();
+        this.statuses.set(e.agent.id,{bucket,entered});e.paseoBucket=bucket;e.paseoStatusEnteredAt=entered;
+      }
       this.entries=entries;this.projects=projects;this.directoryAt=Date.now();
     })();
     try{await this.directoryWork;}finally{this.directoryWork=null;}
@@ -278,7 +286,7 @@ export class PaseoHost {
       if(config.thinkingOptionId===null)delete config.thinkingOptionId;
       const existing=[...this.entries.values()].filter(e=>e.projectId===project.id&&e.agent.workspaceId&&navigationPath(e.agent.cwd||e.project.checkout.cwd)===this.fileProject(project.id).cwd).sort((a,b)=>stamp(b.agent.updatedAt)-stamp(a.agent.updatedAt))[0];
       if(!existing)throw Error('No existing Paseo workspace at this cwd');
-      const hash=createHash('sha256').update(SERVER+':'+c.commandId).digest('hex');
+      const hash=createHash('sha256').update(this.serverId+':'+c.commandId).digest('hex');
       const agentId=`${hash.slice(0,8)}-${hash.slice(8,12)}-4${hash.slice(13,16)}-8${hash.slice(17,20)}-${hash.slice(20,32)}`;
       this.identity();
       const agent=await this.client.createAgent({agentId,workspaceId:existing.agent.workspaceId,config,idempotencyKey:c.commandId});
@@ -292,7 +300,7 @@ export class PaseoHost {
     this.identity();if(c.type==='create')return this.create(c);
     const entry=await this.target(c.sessionId),agent=entry.agent,control=this.control(agent);
     return this.attempts.run(c,async()=>{
-      const base={serverId:SERVER,agentId:agent.id};
+      const base={serverId:this.serverId,agentId:agent.id};
       if(c.type==='configure'){
         const requested={...(c.modelSettings??{})},current=nativeSettings(agent);
         for(const key of ['fast','thinking'])if(requested[key]==='false' && !Object.hasOwn(current,key))delete requested[key];
@@ -353,7 +361,7 @@ export class PaseoHost {
   }
   async request(method,p){
     this.identity();
-    if(method==='environment.describe')return {result:{protocolVersion:1,environmentId:SERVER,name:`Paseo ${this.client.getLastServerInfoMessage()?.version??''}`,
+    if(method==='environment.describe')return {result:{protocolVersion:1,environmentId:this.serverId,name:`Paseo ${this.client.getLastServerInfoMessage()?.version??''}`,
       platform:process.platform,providers:[...new Set((await this.providers()).map(harness))],capabilities:CAPABILITIES}};
     if(['projects.list','sessions.list','projects.open'].includes(method)){
       await this.directory();
@@ -368,7 +376,7 @@ export class PaseoHost {
       if(p.withRevision===true){
         const revision=createHash('sha256').update(JSON.stringify([...values].sort((a,b)=>a.id.localeCompare(b.id)))).digest('hex');
         const structural=[...values].sort((a,b)=>a.id.localeCompare(b.id)).map(value=>{
-          const stable={...value};for(const key of ['updatedAt','status','needsInput'])delete stable[key];return stable;
+          const stable={...value};for(const key of ['updatedAt','status','needsInput','paseoBucket','paseoStatusEnteredAt'])delete stable[key];return stable;
         });
         const structuralRevision=createHash('sha256').update(JSON.stringify(structural)).digest('hex');
         return {result:p.revision===revision?{revision,unchanged:true}:{revision,structuralRevision,values}};
@@ -414,7 +422,7 @@ export class PaseoHost {
     if(method==='commands.dispatch')return {result:await this.command(p)};
     if(method==='sessions.update'){
       const e=await this.target(p.sessionId);if(e.projectId!==p.projectId)throw Error('Wrong project');
-      const c=this.control(e.agent),base={serverId:SERVER,agentId:e.agent.id,workspaceId:e.agent.workspaceId};
+      const c=this.control(e.agent),base={serverId:this.serverId,agentId:e.agent.id,workspaceId:e.agent.workspaceId};
       // Exactly one field per operation avoids partial multi-field mutations.
       if(Object.keys(p).filter(k=>!['sessionId','projectId'].includes(k)).length!==1)throw Error('One supported workspace change required');
       if(p.title!==undefined)await c.dispatch({...base,op:'renameWorkspace',title:p.title});

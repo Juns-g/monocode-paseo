@@ -1,7 +1,7 @@
 import {createInterface} from 'node:readline';
 import {createClient} from './sdk.mjs';
 import {Controller} from './controller.mjs';
-import {projectTimelineRows} from '/Users/juns/code/paseo-fork/packages/server/src/server/agent/timeline-projection.ts';
+import {projectTimelineRows} from 'paseo-source/packages/server/src/server/agent/timeline-projection.ts';
 let queuedSnapshot;
 const emit=value=>{
   if(value.event==='snapshot' && process.stdout.writableLength>1024*1024){queuedSnapshot=value;return;}

@@ -213,9 +213,6 @@ impl Shell {
     }
 
     pub(super) fn open_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::paseo_host::active() {
-            return;
-        }
         self.prepare_app_view(window, cx);
         if self.notes.is_none() {
             let view = cx.new(|cx| notes::Notes::new(self.store.clone(), cx));

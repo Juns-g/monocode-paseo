@@ -536,16 +536,7 @@ impl ModelList {
                     let Ok((kind, _)) = preset.paseo_settings() else {
                         continue;
                     };
-                    let description = format!(
-                        "{} · {}{}",
-                        kind.label(),
-                        preset.model,
-                        preset
-                            .thinking_option_id
-                            .as_ref()
-                            .map(|e| format!(" · {e}"))
-                            .unwrap_or_default()
-                    );
+                    let description = preset.summary();
                     if !query.is_empty()
                         && !format!("{} {description} {}", preset.name, preset.notes)
                             .to_lowercase()
@@ -746,6 +737,12 @@ impl ModelList {
             .map(|model| model_display_name(kind, &model.id, &model.name))
             .unwrap_or_else(|| model_name(kind, id))
     }
+    pub(crate) fn preferred_height(&self, cx: &gpui::App) -> f32 {
+        if self.presets.is_none() {
+            return 442.;
+        }
+        (64. + self.entries(cx).len() as f32 * 48.).clamp(112., 320.)
+    }
     fn current_index(&self, cx: &gpui::App) -> usize {
         self.entries(cx)
             .iter()
@@ -842,7 +839,7 @@ impl ModelList {
         div()
             .id(id)
             .role(Role::Tab)
-            .aria_label(label)
+            .aria_label(crate::i18n::t(&label))
             .aria_selected(selected)
             .group(id)
             .cursor_pointer()
@@ -872,7 +869,7 @@ impl ModelList {
     }
 }
 impl Render for ModelList {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.quick {
             return self.render_quick(cx);
         }
@@ -963,6 +960,11 @@ impl Render for ModelList {
             .role(Role::Dialog)
             .aria_label("Models")
             .size_full()
+            .when(self.presets.is_some(), |d| {
+                d.h(px(self.preferred_height(cx).min(
+                    (window.viewport_size().height.as_f32() - 80.).max(80.),
+                )))
+            })
             .min_h_0()
             .flex()
             .capture_action(cx.listener(|this, _: &input::Up, _, cx| {
@@ -1062,7 +1064,7 @@ impl Render for ModelList {
                                         .py_2()
                                         .text_size(px(12.))
                                         .text_color(content(0.5))
-                                        .child("Loading models…"),
+                                        .child(crate::i18n::t("Loading models…")),
                                 )
                             })
                             .when_some(error, |d, error| {
@@ -1079,7 +1081,7 @@ impl Render for ModelList {
                                                 .role(Role::Button)
                                                 .aria_label("Retry model discovery")
                                                 .py_2()
-                                                .child("Retry")
+                                                .child(crate::i18n::t("Retry"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(kind) = kind {
                                                         this.discover(kind, cx);
@@ -1249,7 +1251,7 @@ impl ModelList {
                         div()
                             .id(id.clone())
                             .role(Role::Tab)
-                            .aria_label(label)
+                            .aria_label(crate::i18n::t(label))
                             .aria_selected(selected)
                             .group(id.clone())
                             .cursor_pointer()
@@ -1549,7 +1551,7 @@ impl Render for ProjectPicker {
                             .flex_shrink_0()
                             .text_size(px(11.))
                             .text_color(content(0.4))
-                            .child("Mono"),
+                            .child(crate::i18n::t("Mono")),
                     )
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
@@ -1787,7 +1789,7 @@ impl Render for ProjectPicker {
                                 .text_color(content(0.75))
                                 .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
                                 .child(icon("globe", 16.).text_color(content(0.75)))
-                                .child("Open folder on a machine…")
+                                .child(crate::i18n::t("Open folder on a machine…"))
                                 .on_click(
                                     cx.listener(|_, _, _, cx| cx.emit(ProjectPicked::Remote)),
                                 ),
@@ -1802,6 +1804,21 @@ mod configured_tests {
     use super::*;
     use gpui::TestAppContext;
 
+    #[gpui::test]
+    fn paseo_favorite_height_hugs_rows_without_changing_ordinary_picker(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::settings::Preferences::default());
+            let list = cx.new(|cx| {
+                ModelList::new_for(Kind::Hermes, None, "/synthetic", Default::default(), cx)
+            });
+            assert_eq!(list.read(cx).preferred_height(cx), 442.);
+            list.update(cx, |list, cx| {
+                list.presets = Some(true);
+                list.tab = ModelTab::Favorites;
+                assert_eq!(list.preferred_height(cx), 112.);
+            });
+        });
+    }
     #[gpui::test]
     fn project_add_picker_keeps_hidden_projects_out_of_default_rows(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {

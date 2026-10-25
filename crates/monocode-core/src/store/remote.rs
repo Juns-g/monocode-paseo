@@ -1136,6 +1136,12 @@ mod refresh_write_tests {
                 v["updatedAt"] = json!(1000 + tick);
                 v["status"] = json!(if tick % 2 == 0 { "running" } else { "idle" });
                 v["needsInput"] = json!(tick % 2 != 0);
+                v["paseoBucket"] = json!(if tick % 2 == 0 {
+                    "running"
+                } else {
+                    "attention"
+                });
+                v["paseoStatusEnteredAt"] = json!(1000 + tick);
             }
             store.sync_remote_summaries(&p, &values).unwrap();
             for row in &rows[..2] {

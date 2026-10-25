@@ -1,5 +1,5 @@
 {
-  "source": "/Users/juns/.paseo/config.json",
+  "source": "/synthetic/paseo/config.json",
   "providers": {
     "hermes": {
       "sourceProvider": "hermes",
@@ -85,7 +85,7 @@
         }
       ],
       "command": [
-        "/Users/juns/.local/bin/claude-sub2tok"
+        "/synthetic/bin/claude"
       ]
     },
     "omp": {

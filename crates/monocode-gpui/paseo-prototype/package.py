@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Package an already optimized native binary as an isolated Paseo prototype."""
-import json, plistlib, shutil, subprocess, sys
+import json, plistlib, shutil, subprocess, sys, os
 from pathlib import Path
 root=Path(__file__).resolve().parents[3]
 out=Path(sys.argv[1]).resolve()
@@ -12,11 +12,11 @@ resources.mkdir(parents=True);binary.parent.mkdir()
 subprocess.run(['node',str(Path(__file__).with_name('bundle.mjs')),str(resources)],check=True,cwd=root)
 shutil.copy2(root/'crates/monocode-gpui/target/release/monocode-gpui',binary)
 shutil.copy2(root/'src-tauri/icons/icon.icns',resources/'monocode.icns')
-for source,name in [(root/'LICENSE','Monocode-LICENSE'),(root/'NOTICE','Monocode-NOTICE'),(Path('/Users/juns/code/paseo-fork/LICENSE'),'Paseo-LICENSE'),(Path('/Users/juns/code/paseo-fork/node_modules/ws/LICENSE'),'ws-LICENSE'),(Path('/Users/juns/code/paseo-fork/node_modules/zod/LICENSE'),'zod-LICENSE')]:
+for source,name in [(root/'LICENSE','Monocode-LICENSE'),(root/'NOTICE','Monocode-NOTICE'),((Path(os.environ['PASEO_SOURCE'])/'LICENSE'),'Paseo-LICENSE'),((Path(os.environ['PASEO_SOURCE'])/'node_modules/ws/LICENSE'),'ws-LICENSE'),((Path(os.environ['PASEO_SOURCE'])/'node_modules/zod/LICENSE'),'zod-LICENSE')]:
     if source.exists():shutil.copy2(source,resources/name)
 metadata={'CFBundleExecutable':'monocode-gpui','CFBundleIdentifier':'dev.usemono.paseo-prototype',
  'CFBundleName':'Monocode Paseo Prototype','CFBundleDisplayName':'Monocode Paseo Prototype',
- 'CFBundlePackageType':'APPL','CFBundleShortVersionString':'0.2.5','CFBundleVersion':'16',
+ 'CFBundlePackageType':'APPL','CFBundleShortVersionString':'0.2.6','CFBundleVersion':'17',
  'MonocodeUpstreamBase':'native-v0.16.0-preview.7','MonocodeUpstreamCommit':'dfcf34c822ca32bbf218efa5bf8fddafa899647b',
  'CFBundleIconFile':'monocode.icns','NSHighResolutionCapable':True,'NSPrincipalClass':'NSApplication',
  'PaseoPrototype':True,'MonocodeDataMode':'paseo-prototype'}

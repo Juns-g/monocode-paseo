@@ -63,7 +63,7 @@ impl Conversation {
             items.push(
                 MenuAction::new(format!("agent-preset:{}", preset.id), preset.name.clone())
                     .image(Kind::from_id(&preset.provider).id())
-                    .description(preset.notes.clone())
+                    .description(preset.summary())
                     .checked(checked)
                     .disabled(
                         self.busy

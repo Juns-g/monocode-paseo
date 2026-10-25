@@ -6,6 +6,7 @@ use std::collections::HashMap;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
+    pub native_locale: Option<String>,
     // General
     pub sounds: bool,
     pub notifications: bool,
@@ -99,6 +100,7 @@ pub(crate) const UI_SCALE_PERCENTS: [u32; 16] = [
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            native_locale: None,
             sounds: true,
             notifications: false,
             project_notifications: serde_json::json!({}),
