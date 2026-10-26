@@ -48,6 +48,7 @@ impl Shell {
                             .collect();
                         for id in removed {
                             this.remote_marks.remove(&id);
+                            this.started_by.remove(&id);
                             this.order.retain(|existing| *existing != id);
                             if let Some(view) = this.sessions.get(&id) {
                                 view.update(cx, |view, cx| {
@@ -66,6 +67,10 @@ impl Shell {
                         }
                         for (summary, running, waiting, draft) in summaries {
                             let id = summary.id;
+                            this.started_by.remove(&id);
+                            if let Some(parent) = index.started_by.get(&id) {
+                                this.started_by.insert(id, *parent);
+                            }
                             this.remote_marks.insert(id, (running, waiting));
                             if draft {
                                 this.draft_sessions.insert(id);
@@ -86,8 +91,8 @@ impl Shell {
                             this.session_summaries.insert(id, summary);
                         }
                         if this.workspace.project == project {
-                            this.refresh_sidebar_structure(cx);
                             this.invalidate_chrome(cx);
+                            this.refresh_sidebar_structure(cx);
                         }
                     }
                     Ok(None) => return,

@@ -46,6 +46,9 @@ pub struct RemoteSession {
     pub summary: Session,
     pub project: RemoteProject,
     pub session_id: Option<String>,
+    /// Host parent identity; resolved only within this binding's environment.
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
     /// Recorded before dispatch, and removed only after a definite receipt.
     #[serde(default)]
     pub outbox: Vec<Value>,
@@ -122,6 +125,35 @@ fn adopt_host_configuration(settings: &mut Settings, host: Settings) {
 }
 
 impl Store {
+    pub(super) fn remote_started_links(&self) -> Result<HashMap<i64, i64>, String> {
+        let sessions = self.remote_sessions()?;
+        let mut ids = HashMap::new();
+        for remote in sessions.values() {
+            if let Some(id) = &remote.session_id {
+                ids.entry((remote.project.environment_id.clone(), id.clone()))
+                    .or_insert(remote.summary.id);
+            }
+        }
+        let links: HashMap<_, _> = sessions.values().filter_map(|remote| {
+            let parent = remote.parent_session_id.as_ref()?;
+            let parent = ids.get(&(remote.project.environment_id.clone(), parent.clone()))?;
+            (*parent != remote.summary.id).then_some((remote.summary.id, *parent))
+        }).collect();
+        Ok(links.iter().filter_map(|(child, parent)| {
+            let mut seen = std::collections::HashSet::from([*child]);
+            let mut current = *parent;
+            loop {
+                if !seen.insert(current) {
+                    return None;
+                }
+                match links.get(&current) {
+                    Some(parent) => current = *parent,
+                    None => return Some((*child, *parent)),
+                }
+            }
+        }).collect())
+    }
+
     /// Opt in only for daemon-authoritative, isolated clients.
     pub fn ephemeral_remote_status(&self, environment: &str) {
         self.remote_status
@@ -432,6 +464,7 @@ impl Store {
             summary: summary.clone(),
             project,
             session_id: None,
+            parent_session_id: None,
             outbox: vec![],
             uploads: vec![],
             rejected: None,
@@ -641,6 +674,9 @@ impl Store {
             summary: summary.clone(),
             project: project.clone(),
             session_id: Some(host_id.into()),
+            parent_session_id: value.get("paseoParentAgentId")
+                .map(|parent| parent.as_str().filter(|id| !id.is_empty()).map(str::to_owned))
+                .unwrap_or_else(|| prior.as_ref().and_then(|r| r.parent_session_id.clone())),
             outbox: prior.as_ref().map(|r| r.outbox.clone()).unwrap_or_default(),
             uploads: prior
                 .as_ref()
@@ -744,6 +780,47 @@ mod tests {
             "session":{"id":id,"harness":"codex","title":"Host conversation","model":"codex:live-model",
                 "runtimeMode":"auto","modelSettings":{"reasoningEffort":"high"},"cwd":"/host/repo/worktree",
                 "blocks":[{"id":"prompt","role":"user","text":"hello"}]}})
+    }
+
+    #[test]
+    fn remote_parent_links_survive_restart_and_follow_authoritative_refresh() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.db");
+        let store = Store::open(&path).unwrap();
+        let project = project(&store, "env");
+        let mut child = snapshot("child");
+        child["paseoParentAgentId"] = json!("parent");
+        let parent = snapshot("parent");
+        let registered = store.sync_remote_summaries(&project, &[child.clone(), parent]).unwrap();
+        let (child_id, parent_id) = (registered[0].summary.id, registered[1].summary.id);
+        let links = store.session_sidebar_metadata(&[project.key.clone()]).started_by;
+        assert_eq!(links.get(&child_id), Some(&parent_id));
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.session_sidebar_metadata(&[project.key.clone()]).started_by.get(&child_id), Some(&parent_id));
+        child["paseoParentAgentId"] = Value::Null;
+        store.register_remote_summary(&project, &child).unwrap();
+        assert!(!store.session_sidebar_metadata(&[project.key]).started_by.contains_key(&child_id));
+    }
+
+    #[test]
+    fn remote_parent_links_never_cross_environments_or_accept_cycles() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let one = project(&store, "one");
+        let two = project(&store, "two");
+        let mut child = snapshot("child");
+        child["paseoParentAgentId"] = json!("parent");
+        let child_id = store.register_remote_summary(&one, &child).unwrap().id;
+        store.register_remote_summary(&two, &snapshot("parent")).unwrap();
+        assert!(!store.session_sidebar_metadata(&[one.key.clone()]).started_by.contains_key(&child_id));
+        let parent_id = store.register_remote_summary(&one, &snapshot("parent")).unwrap().id;
+        assert_eq!(store.session_sidebar_metadata(&[one.key.clone()]).started_by.get(&child_id), Some(&parent_id));
+        let mut parent = snapshot("parent");
+        parent["paseoParentAgentId"] = json!("child");
+        store.register_remote_summary(&one, &parent).unwrap();
+        let links = store.session_sidebar_metadata(&[one.key]).started_by;
+        assert!(!links.contains_key(&child_id));
+        assert!(!links.contains_key(&parent_id));
     }
 
     #[test]

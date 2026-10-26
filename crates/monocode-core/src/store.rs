@@ -487,7 +487,7 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
     }
-    /// Each session another one started through the app CLI, and its caller.
+    /// Each local or host-owned session another session started, and its caller.
     pub fn started_links(&self) -> Result<std::collections::HashMap<i64, i64>, String> {
         let mut links = if self.shared.is_some() {
             self.shared_started_links()?
@@ -500,6 +500,7 @@ impl Store {
             .map(|(child, value)| Ok((child, value.trim().parse().map_err(|_| "Invalid caller")?)))
             .collect::<Result<_, String>>()?;
         links.extend(saved);
+        links.extend(self.remote_started_links()?);
         Ok(links)
     }
     pub fn save_started_link(&self, child: i64, caller: i64) -> Result<(), String> {

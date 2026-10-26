@@ -2,14 +2,14 @@
 import {deriveAgentStateBucket} from 'paseo-source/packages/protocol/src/agent-state-bucket.ts';
 import {createHash} from 'node:crypto';
 import {readFileSync,writeFileSync,renameSync,mkdirSync,realpathSync,statSync} from 'node:fs';
-import {join,isAbsolute} from 'node:path';
+import {join,isAbsolute,resolve,dirname,basename} from 'node:path';
 import {Controller,boundedEntries,joinEntries} from './controller.mjs';
 import {parseQuestionFormQuestions} from 'paseo-source/packages/app/src/components/question-form-card-core.ts';
 import {fullAccessMode,nativeModel,nativeSettings,configuration} from './configuration.mjs';
 import {SyncTransfers} from '../../../host/sync-transfer.ts';
 
 export const SERVER='fixture-server'; // Synthetic test identity; runtime learns and pins the handshake.
-export const CAPABILITIES=['sessions','approvals','questions','paseo.preserve-prose','paseo.configure','paseo.project-icons','sessions.no-delete','sessions.list-revision',
+export const CAPABILITIES=['sessions','approvals','questions','paseo.preserve-prose','paseo.configure','paseo.project-icons','paseo.workspaces','sessions.no-delete','sessions.list-revision',
   'files.read','files.list','files.index','files.search','files.searchContent','diff','git.branches','git.worktrees',
   'git.index','git.fileDiff','workspace.run'];
 const stamp=value=>{const n=typeof value==='number'?value:Date.parse(value);return Number.isFinite(n)?n:0;};
@@ -25,6 +25,14 @@ function navigationPath(path) {
   try{return realpathSync.native(path);}
   catch(error){if(['ENOENT','ENOTDIR'].includes(error.code))return path;throw error;}
 }
+function linkedRepositoryRoot(cwd) {
+  try{
+    const marker=readFileSync(join(cwd,'.git'),'utf8').trim().match(/^gitdir:\s*(.+)$/);
+    if(!marker)return null;
+    const git=resolve(cwd,marker[1]),common=resolve(git,readFileSync(join(git,'commondir'),'utf8').trim());
+    return basename(common)==='.git'?navigationPath(dirname(common)):null;
+  }catch(error){if(['ENOENT','ENOTDIR','EISDIR'].includes(error.code))return null;throw error;}
+}
 export function harness(provider='') {
   if(provider==='hermes'||provider.includes('-hermes-'))return 'hermes';
   return provider==='claude-code'?'claude':provider;
@@ -32,10 +40,11 @@ export function harness(provider='') {
 const mode=agent=>['dont_ask','bypassPermissions','full-access','full'].includes(agent.currentModeId)?'full-access':'supervised';
 export function summary(entry,projectId) {
   const a=entry.agent,provider=harness(a.provider),cwd=a.cwd||entry.project.checkout.cwd;
-  return {id:a.id,projectId,title:entry.workspace?.title||entry.project.workspaceName||a.title||'Paseo agent',harness:provider,cwd,
+  return {id:a.id,projectId,title:((a.labels?.['paseo.parent-agent-id']||(entry.paseoWorkspaceAnchorId&&entry.paseoWorkspaceAnchorId!==a.id))&&a.title)||entry.workspace?.title||entry.project.workspaceName||a.title||'Paseo agent',harness:provider,cwd,
     model:`${provider}:${a.model||''}`,runtimeMode:mode(a),createdAt:stamp(a.createdAt),updatedAt:stamp(a.updatedAt),
     status:a.activeTurn||a.status==='running'||a.pendingPermissions?.length?'running':'idle',
-    needsInput:!!a.pendingPermissions?.length,pinned:!!entry.workspace?.pinnedAt,archived:!!a.archivedAt,
+    needsInput:!!a.pendingPermissions?.length,pinned:!!entry.workspace?.pinnedAt&&!a.archivedAt&&entry.paseoWorkspaceAnchorId===a.id,archived:!!a.archivedAt,
+    paseoWorkspaceId:a.workspaceId??null,paseoParentAgentId:entry.paseoParentAgentId??null,
     paseoBucket:entry.paseoBucket,paseoStatusEnteredAt:entry.paseoStatusEnteredAt,
     branch:entry.project.checkout.currentBranch,providerSessionId:a.persistence?.sessionId};
 }
@@ -143,11 +152,33 @@ export class PaseoHost {
       const ids=new Set([...entries.values()].map(e=>e.agent.workspaceId).filter(Boolean));
       const workspaces=await this.control(null).workspaces(ids);this.identity();
       for(const entry of entries.values())entry.workspace=workspaces.get(entry.agent.workspaceId);
-      // Same checkout aliases share navigation, preserving recorded execution cwds.
-      const canonicalProjects=new Map(),aliases=new Map();
-      for(const p of [...projects.values()].sort((a,b)=>a.cwd<b.cwd?-1:a.cwd>b.cwd?1:0)){
-        const path=navigationPath(p.cwd),prior=canonicalProjects.get(path);
-        if(prior){aliases.set(p.id,prior.id);projects.delete(p.id);}else canonicalProjects.set(path,p);
+      // Workspace-owned controls appear once; preserve real agent identities underneath.
+      const anchors=new Map();
+      const ordered=[...entries.values()].sort((a,b)=>Number(!!a.agent.archivedAt)-Number(!!b.agent.archivedAt)
+        ||Number(!!a.agent.labels?.['paseo.parent-agent-id'])-Number(!!b.agent.labels?.['paseo.parent-agent-id'])
+        ||stamp(a.agent.createdAt)-stamp(b.agent.createdAt)||a.agent.id.localeCompare(b.agent.id));
+      for(const e of ordered){
+        const key=e.agent.workspaceId??e.agent.id;
+        if(!anchors.has(key))anchors.set(key,e.agent.id);
+      }
+      for(const e of entries.values()){
+        e.paseoWorkspaceAnchorId=anchors.get(e.agent.workspaceId??e.agent.id);
+        const labels=e.agent.labels??{};
+        e.paseoParentAgentId=labels['paseo.parent-server-id']&&labels['paseo.parent-server-id']!==this.serverId
+          ?null:labels['paseo.parent-agent-id']||null;
+      }
+      // Linked Git checkouts share navigation, never their execution cwd or agent identity.
+      const canonicalProjects=new Map(),aliases=new Map(),repositoryRoots=new Map();
+      for(const p of projects.values())repositoryRoots.set(p.id,linkedRepositoryRoot(p.cwd));
+      const placements=[...projects.values()].sort((a,b)=>Number(!!repositoryRoots.get(a.id))-Number(!!repositoryRoots.get(b.id))||a.cwd.localeCompare(b.cwd));
+      for(const p of placements){
+        const root=repositoryRoots.get(p.id),path=navigationPath(root??p.cwd),prior=canonicalProjects.get(path);
+        if(prior){aliases.set(p.id,prior.id);projects.delete(p.id);}
+        else{
+          const canonical=root?{id:`paseo:${root}`,cwd:root,name:p.name}:p;
+          canonicalProjects.set(path,canonical);
+          if(canonical.id!==p.id){aliases.set(p.id,canonical.id);projects.delete(p.id);projects.set(canonical.id,canonical);}
+        }
       }
       for(const entry of entries.values())entry.projectId=aliases.get(entry.projectId)??entry.projectId;
       // Bots workspaces share one navigation project; execution remains agent-owned.
@@ -186,7 +217,7 @@ export class PaseoHost {
       h.subscription=this.client.subscribeAgentTimeline(id,()=>{h.dirty=true;h.generation++;});await h.subscription.ready;
     }
     this.histories.delete(id);this.histories.set(id,h);
-    const agentChanged=JSON.stringify(h.agent)!==JSON.stringify(entry.agent);
+    const agentChanged=JSON.stringify(h.agent)!==JSON.stringify(entry.agent)||h.snapshot?.session.title!==summary(entry,entry.projectId).title;
     if(h.dirty||!h.page){
       const generation=h.generation;
       // Re-fetch explicitly after reconnect: SDK subscription restoration misses gaps.
@@ -227,6 +258,16 @@ export class PaseoHost {
       }h.agent=structuredClone(entry.agent);h.changedRows=h.entries;
     }
     return h;
+  }
+  workspaceChoices(projectId){
+    if(!this.projects.has(projectId))throw Error('Unknown Paseo project');
+    const choices=new Map();
+    for(const entry of this.entries.values()){
+      const w=entry.workspace;
+      if(entry.projectId!==projectId||!w||w.archivedAt||w.archivingAt||w.internal)continue;
+      if(!choices.has(w.id))choices.set(w.id,{id:w.id,title:w.title||w.name||w.id,cwd:w.workspaceDirectory||entry.project.checkout.cwd});
+    }
+    return [...choices.values()].sort((a,b)=>a.title.localeCompare(b.title)||a.id.localeCompare(b.id));
   }
   projectList(includeAll=false){
     return [...this.projects.values()].map(p=>{
@@ -274,25 +315,46 @@ export class PaseoHost {
       await this.directory();const project=this.projects.get(c.projectId);
       if(!project)throw Error('Unknown Paseo project');
       this.fileProject(project.id);
-      if(c.worktreeCwd && canonicalPath(c.worktreeCwd)!==this.fileProject(project.id).cwd)throw Error('请在 Paseo 选择工作区；不会创建 worktree');
+      const selected=c.workspaceId==null?null:this.workspaceChoices(project.id).find(w=>w.id===c.workspaceId);
+      if(c.workspaceId!=null&&!selected)throw Error('所选工作区不存在或不属于当前项目；不会自动选择其他工作区。');
+      const cwd=selected?.cwd??project.cwd;
+      if(c.worktreeCwd&&canonicalPath(c.worktreeCwd)!==canonicalPath(cwd))throw Error('工作目录与所选 Paseo 工作区不一致；不会创建 worktree。');
+      const context=c.firstAgentContext;
+      if(context!=null&&(typeof context.prompt!=='string'||context.prompt.length>65536||(context.attachments?.length??0)>0))throw Error('Invalid workspace naming context');
       const available=await this.providers();
       const choices=available.filter(p=>harness(p)===c.harness);
       const provider=choices.includes(c.harness)?c.harness:choices.length===1?choices[0]:null;
       if(!provider)throw Error('Paseo provider unavailable or ambiguous');
-      const config=await this.config(provider,project.cwd,c);
-      const modes=await this.client.listProviderModes(provider,{cwd:project.cwd});this.identity();
+      const config=await this.config(provider,cwd,c);
+      const modes=await this.client.listProviderModes(provider,{cwd});this.identity();
       if(modes.error)throw Error(modes.error);
-      config.modeId=fullAccessMode(modes.modes??[]);config.provider=provider;config.cwd=project.cwd;
+      config.modeId=fullAccessMode(modes.modes??[]);config.provider=provider;config.cwd=cwd;
       if(config.thinkingOptionId===null)delete config.thinkingOptionId;
-      const existing=[...this.entries.values()].filter(e=>e.projectId===project.id&&e.agent.workspaceId&&navigationPath(e.agent.cwd||e.project.checkout.cwd)===this.fileProject(project.id).cwd).sort((a,b)=>stamp(b.agent.updatedAt)-stamp(a.agent.updatedAt))[0];
-      if(!existing)throw Error('No existing Paseo workspace at this cwd');
       const hash=createHash('sha256').update(this.serverId+':'+c.commandId).digest('hex');
       const agentId=`${hash.slice(0,8)}-${hash.slice(8,12)}-4${hash.slice(13,16)}-8${hash.slice(17,20)}-${hash.slice(20,32)}`;
       this.identity();
-      const agent=await this.client.createAgent({agentId,workspaceId:existing.agent.workspaceId,config,idempotencyKey:c.commandId});
+      let agent,workspace;
+      if(selected){
+        agent=await this.client.createAgent({agentId,workspaceId:selected.id,config,idempotencyKey:c.commandId});
+        workspace=[...this.entries.values()].find(e=>e.projectId===project.id&&e.workspace?.id===selected.id)?.workspace;
+      }else{
+        const priorWorkspaces=new Set([...this.entries.values()].map(e=>e.agent.workspaceId));
+        // An inline agent makes the daemon replace firstAgentContext with its
+        // initialPrompt. Keep naming separate from the exactly-once user send.
+        const created=await this.client.createWorkspace({source:{kind:'directory',path:cwd},
+          ...(context?.prompt.trim()?{firstAgentContext:{prompt:context.prompt,attachments:[]}}:{}),idempotencyKey:c.commandId});
+        if(created.error||!created.workspace||created.agent)throw Error(created.error||'Workspace create acknowledgement is incomplete or unexpected; do not replay');
+        workspace=created.workspace;
+        if(priorWorkspaces.has(workspace.id))throw Error('New workspace acknowledgement reused an existing workspace; do not replay');
+        this.identity();
+        agent=await this.client.createAgent({agentId,workspaceId:workspace.id,config,idempotencyKey:c.commandId+':agent'});
+      }
       this.identity();
-      if(agent.id!==agentId||agent.workspaceId!==existing.agent.workspaceId||canonicalPath(agent.cwd)!==this.fileProject(project.id).cwd)throw Error('Create acknowledgement identity mismatch; do not replay');
-      this.entries.set(agent.id,{...existing,agent});this.invalidate();
+      if(agent.id!==agentId||!workspace?.id||agent.workspaceId!==workspace.id||canonicalPath(agent.cwd)!==canonicalPath(cwd)||agent.labels?.['paseo.parent-agent-id'])throw Error('Create acknowledgement identity mismatch; do not replay');
+      const template=[...this.entries.values()].find(e=>e.projectId===project.id&&(!selected||e.agent.workspaceId===selected.id));
+      this.entries.set(agent.id,{...template,project:{...template?.project,workspaceName:workspace.title||workspace.name,checkout:{...template?.project.checkout,cwd}},
+        projectId:project.id,agent,workspace,paseoWorkspaceAnchorId:selected?template?.paseoWorkspaceAnchorId:agent.id,paseoParentAgentId:null});
+      this.invalidate();
       return {commandId:c.commandId,sessionId:agent.id,revision:++this.revision,paseoCreated:true};
     });
   }
@@ -361,6 +423,10 @@ export class PaseoHost {
   }
   async request(method,p){
     this.identity();
+    if(method==='paseo.workspaces'){
+      await this.directory();
+      return {result:this.workspaceChoices(p.projectId)};
+    }
     if(method==='environment.describe')return {result:{protocolVersion:1,environmentId:this.serverId,name:`Paseo ${this.client.getLastServerInfoMessage()?.version??''}`,
       platform:process.platform,providers:[...new Set((await this.providers()).map(harness))],capabilities:CAPABILITIES}};
     if(['projects.list','sessions.list','projects.open'].includes(method)){
@@ -422,6 +488,7 @@ export class PaseoHost {
     if(method==='commands.dispatch')return {result:await this.command(p)};
     if(method==='sessions.update'){
       const e=await this.target(p.sessionId);if(e.projectId!==p.projectId)throw Error('Wrong project');
+      if(e.paseoWorkspaceAnchorId!==e.agent.id)throw Error('工作区的改名、置顶或归档请在主任务上操作。');
       const c=this.control(e.agent),base={serverId:this.serverId,agentId:e.agent.id,workspaceId:e.agent.workspaceId};
       // Exactly one field per operation avoids partial multi-field mutations.
       if(Object.keys(p).filter(k=>!['sessionId','projectId'].includes(k)).length!==1)throw Error('One supported workspace change required');

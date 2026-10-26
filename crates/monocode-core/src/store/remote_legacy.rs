@@ -75,6 +75,7 @@ impl Store {
             summary,
             project,
             session_id,
+            parent_session_id: None,
             outbox: vec![],
             uploads: vec![],
             rejected: None,

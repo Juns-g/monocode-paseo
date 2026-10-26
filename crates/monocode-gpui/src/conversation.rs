@@ -463,6 +463,12 @@ impl Conversation {
 
     pub(crate) fn new(summary: Session, store: Database, cx: &mut Context<Self>) -> Self {
         let input = cx.new(input::Input::new);
+        let mut remote_state = remote::State::default();
+        if summary.cwd.starts_with("remote://") {
+            remote_state.unbound = locked(&store).ok()
+                .and_then(|store| store.remote_session(summary.id).ok().flatten())
+                .is_some_and(|remote| remote.session_id.is_none());
+        }
         // A new tab shows its folder's checkout from the first frame; the
         // load below confirms it rather than popping it in.
         let git = (!summary.has_messages)
@@ -672,7 +678,7 @@ impl Conversation {
             response_menu: None,
             response_request: None,
             summary,
-            remote_state: remote::State::default(),
+            remote_state,
             remote_plans: remote_plans::State::default(),
         }
     }
@@ -1943,6 +1949,32 @@ impl Conversation {
             cx.notify();
             return;
         }
+        if self.paseo_controls() && id.starts_with("workspace:") {
+            if !self.paseo_workspace_draft() {
+                self.status = "已有 Paseo 对话不能在这里变更工作区归属".into();
+                cx.notify();
+                return;
+            }
+            let selected = if id == "workspace:paseo:new" {
+                None
+            } else if let Some(workspace) = id.strip_prefix("workspace:paseo:existing:") {
+                if !self.remote_state.workspace_choices.iter().any(|w| w["id"] == workspace) {
+                    self.status = "所选 Paseo 工作区已不可用，请重新打开新建页".into();
+                    cx.notify();
+                    return;
+                }
+                Some(workspace.to_owned())
+            } else {
+                return;
+            };
+            self.settings.remote_workspace_id = selected;
+            self.settings.new_worktree = false;
+            self.settings.worktree_cwd = None;
+            self.settings.worktree_removed = false;
+            self.save_settings(cx);
+            cx.notify();
+            return;
+        }
         if id == "save-agent-preset" {
             self.save_paseo_preset(cx);
             return;
@@ -2367,6 +2399,11 @@ impl Conversation {
         cx.notify();
     }
     fn toggle_menu(&mut self, kind: ComposerMenu, window: &mut Window, cx: &mut Context<Self>) {
+        if kind == ComposerMenu::Workspace && self.paseo_controls() && !self.paseo_workspace_draft() {
+            self.status = "已有 Paseo 对话不能在这里变更工作区归属".into();
+            cx.notify();
+            return;
+        }
         if self.paseo_controls() && matches!(kind, ComposerMenu::Access | ComposerMenu::Add) {
             self.status = "附件和工作区设置请在 Paseo 管理".into();
             cx.notify();
@@ -2469,6 +2506,32 @@ impl Conversation {
                 ("Switch account", items, 250., MenuStyle::Explorer)
             }
             ComposerMenu::Workspace => {
+                if self.paseo_workspace_draft() {
+                    let mut items = vec![
+                        MenuItem::Header("Paseo 工作区归属".into()),
+                        MenuAction::new("workspace:paseo:new", "新建独立工作区")
+                            .description("创建新的独立对话，不作为当前对话的子任务")
+                            .icon("folder")
+                            .checked(self.settings.remote_workspace_id.is_none())
+                            .into(),
+                    ];
+                    if !self.remote_state.workspace_choices.is_empty() {
+                        items.push(MenuItem::Separator);
+                        items.push(MenuItem::Header("加入已有工作区（同项目）".into()));
+                        for workspace in &self.remote_state.workspace_choices {
+                            let Some(id) = workspace["id"].as_str() else { continue };
+                            items.push(MenuAction::new(
+                                format!("workspace:paseo:existing:{id}"),
+                                workspace["title"].as_str().unwrap_or(id).to_owned(),
+                            )
+                            .description(workspace["cwd"].as_str().unwrap_or(id).to_owned())
+                            .icon("folder")
+                            .checked(self.settings.remote_workspace_id.as_deref() == Some(id))
+                            .into());
+                        }
+                    }
+                    return ("Paseo workspace", items, 340., MenuStyle::Settings);
+                }
                 let picker = cx.new(|cx| {
                     GitPicker::new(
                         self.summary.cwd.clone().into(),
@@ -3058,14 +3121,29 @@ impl Conversation {
         let linked =
             self.git.as_ref().is_some_and(|s| s.linked) || self.settings.worktree_cwd.is_some();
         let new = draft && self.settings.new_worktree;
-        let label = if new {
-            "New worktree"
+        let paseo_draft = self.paseo_workspace_draft();
+        let label: SharedString = if paseo_draft {
+            self.settings.remote_workspace_id.as_deref().map(|id| {
+                let title = self.remote_state.workspace_choices.iter()
+                    .find(|w| w["id"] == id).and_then(|w| w["title"].as_str()).unwrap_or(id);
+                format!("加入：{title}")
+            }).unwrap_or_else(|| "新建独立工作区".into()).into()
+        } else if self.paseo_controls() {
+            "Paseo 工作区".into()
+        } else if new {
+            "New worktree".into()
         } else if linked {
-            "Worktree"
+            "Worktree".into()
         } else {
-            "Current checkout"
+            "Current checkout".into()
         };
-        let enabled = !self.busy && !self.preparing_worktree && self.git.is_some();
+        let enabled = !self.busy && !self.preparing_worktree
+            && if self.paseo_controls() {
+                !self.stopping && paseo_draft && self.loaded
+                    && self.remote_state.online && !self.remote_state.pending
+            } else {
+                self.git.is_some()
+            };
         // Still reading git is not unavailable: don't dim, then brighten.
         let dimmed = !enabled && (self.loaded || self.busy || self.preparing_worktree);
         let workspace = if draft {
@@ -3076,15 +3154,18 @@ impl Conversation {
                 } else {
                     "folder"
                 },
-                label.into(),
+                label.clone(),
             )
             .aria_label(format!("Workspace {label}"))
             .aria_expanded(self.menu_is(ComposerMenu::Workspace))
+            .when(paseo_draft, |d| d.debug_selector(|| "paseo-workspace-selector".into()))
             .child(self.workspace_anchor.probe())
             .when(dimmed, |d| d.opacity(0.4))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if enabled {
-                    this.refresh_git(cx);
+                    if !this.paseo_controls() {
+                        this.refresh_git(cx);
+                    }
                     this.toggle_menu(ComposerMenu::Workspace, window, cx);
                 }
             }))

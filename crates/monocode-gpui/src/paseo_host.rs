@@ -397,6 +397,10 @@ pub(crate) fn check(directory: &Path) -> Result<(), String> {
     let binding = db
         .remote_session(selected.id)?
         .ok_or("Missing remote identity")?;
+    let workspace_choices = connections.request(
+        &machine.id, "paseo.workspaces", json!({"projectId":binding.project.project_id}),
+    )?;
+    let workspace_choices = workspace_choices.as_array().ok_or("Invalid workspace choices")?;
     let id = binding.session_id.ok_or("Missing agent ID")?;
     let snapshot = connections.load_session(&machine.id, &id, None)?;
     let repeated = connections.load_session(&machine.id, &id, Some(&snapshot))?;
@@ -409,7 +413,7 @@ pub(crate) fn check(directory: &Path) -> Result<(), String> {
         "{}",
         json!({"serverId":machine.environment_id,"agentId":id,"sessions":sessions.len(),"nativeRows":history.rows.len(),
         "nativeTurns":turns.len(),"revision":snapshot["revision"],"version":descriptor["name"],"shell":"original",
-        "identityVerified":true,"readOnly":true,"visibleProjects":host.projects.len(),"allProjects":host.all_projects.len(),"iconsResolved":host.icons.len(),"visibleProjectNames":host.projects.iter().filter_map(|key|host.labels.get(key)).collect::<Vec<_>>(),"defaultProjectMatchesNewest":host.projects.first()==Some(&host.cwd)})
+        "identityVerified":true,"readOnly":true,"workspaceChoicesRead":true,"workspaceChoiceCount":workspace_choices.len(),"visibleProjects":host.projects.len(),"allProjects":host.all_projects.len(),"iconsResolved":host.icons.len(),"visibleProjectNames":host.projects.iter().filter_map(|key|host.labels.get(key)).collect::<Vec<_>>(),"defaultProjectMatchesNewest":host.projects.first()==Some(&host.cwd)})
     );
     Ok(())
 }

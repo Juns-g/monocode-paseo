@@ -16,6 +16,7 @@ use std::{
 pub(crate) struct ProjectIndex {
     pub(crate) project: String,
     pub(crate) presentation: HashMap<i64, serde_json::Value>,
+    pub(crate) started_by: HashMap<i64, i64>,
     pub(crate) summaries: Vec<(Session, bool, bool, bool)>,
     pub(crate) retained: HashSet<i64>,
     pub(crate) revision: Option<String>,
@@ -65,6 +66,7 @@ pub(crate) fn refresh_project_index(
     };
     let started = std::time::Instant::now();
     let registered = guard.sync_remote_summaries(&project, values)?;
+    let started_by = guard.started_links()?;
     let presentation=registered.iter().zip(values).map(|(r,v)|(r.summary.id,serde_json::json!({"bucket":v["paseoBucket"],"enteredAt":v["paseoStatusEnteredAt"],"createdAt":v["createdAt"]}))).collect();
     let summaries = registered
         .into_iter()
@@ -81,6 +83,7 @@ pub(crate) fn refresh_project_index(
     Ok(Some(ProjectIndex {
         project: project.key,
         presentation,
+        started_by,
         summaries,
         retained,
         revision: response["revision"].as_str().map(str::to_owned),
@@ -647,6 +650,12 @@ pub(crate) fn run_with_client(
                 create["model"] = json!(host_model(&summary.provider, settings.model.as_deref())?);
                 create["modelSettings"] = json!(model_settings(&summary.provider, &settings));
                 create["runtimeMode"] = json!(settings.access.id());
+                if binding.project.project_id.starts_with("paseo:") {
+                    create["firstAgentContext"] = json!({"prompt":prompt,"attachments":[]});
+                    if let Some(workspace) = &settings.remote_workspace_id {
+                        create["workspaceId"] = json!(workspace);
+                    }
+                }
                 if let Some(path) = &settings.worktree_cwd {
                     let remote = monocode_core::remote::parse_remote_path(path)
                         .ok_or("Invalid remote worktree")?;
@@ -879,3 +888,5 @@ pub(crate) fn run_with_client(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::Host as TestHost;
