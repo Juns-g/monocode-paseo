@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 /// The only sources shown, in display order.
 const ALLOWED: [&str; 2] = ["codex", "antigravity"];
 const PASSIVE_INTERVAL: u64 = 180;
+const LIVE_INTERVAL: u64 = 30;
 const RESET_INTERVAL: u64 = 60;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -54,21 +55,27 @@ pub(super) struct PaseoUsageSource {
 #[serde(rename_all = "camelCase", default)]
 pub(super) struct PaseoUsageResponse {
     pub(super) sources: Vec<PaseoUsageSource>,
+    pub(super) live: bool,
 }
 
 impl PaseoUsageResponse {
     /// Defensive second filter: only Codex and Antigravity ever leave this function.
     pub(super) fn parse(value: Value) -> Result<Vec<PaseoUsageSource>, String> {
-        let mut sources = serde_json::from_value::<Self>(value)
-            .map_err(|_| "Unexpected usage response from Paseo".to_owned())?
-            .sources;
-        sources.retain(|s| ALLOWED.contains(&s.source_id.as_str()));
-        sources.sort_by(|a, b| {
+        Self::parse_with_live(value).map(|(sources, _)| sources)
+    }
+
+    pub(super) fn parse_with_live(value: Value) -> Result<(Vec<PaseoUsageSource>, bool), String> {
+        let mut parsed = serde_json::from_value::<Self>(value)
+            .map_err(|_| "Unexpected usage response from Paseo".to_owned())?;
+        parsed
+            .sources
+            .retain(|s| ALLOWED.contains(&s.source_id.as_str()));
+        parsed.sources.sort_by(|a, b| {
             rank(&a.source_id)
                 .cmp(&rank(&b.source_id))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        Ok(sources)
+        Ok((parsed.sources, parsed.live))
     }
 }
 
@@ -195,6 +202,7 @@ struct PaseoHostUsageCache {
     updated_at: Option<i64>,
     attempted: Option<Instant>,
     error: Option<String>,
+    live: bool,
 }
 
 fn paseo_host_key(project: &str) -> String {
@@ -218,6 +226,7 @@ pub(super) struct PaseoUsageState {
     pub(super) fetching: bool,
     pub(super) attempted: Option<Instant>,
     pub(super) error: Option<String>,
+    pub(super) live: bool,
     /// `None` follows source `summary: true` defaults; `Some(vec)` is the user's explicit pins.
     pub(super) pinned: Option<Vec<UsagePin>>,
     pub(super) on_pins_change: Option<std::rc::Rc<dyn Fn(Vec<UsagePin>, &mut App)>>,
@@ -293,6 +302,7 @@ impl UsageFooter {
                     updated_at: state.updated_at.take(),
                     attempted: prev_attempted,
                     error: state.error.take(),
+                    live: std::mem::take(&mut state.live),
                 },
             );
         } else {
@@ -300,12 +310,14 @@ impl UsageFooter {
             state.updated_at = None;
             state.attempted = None;
             state.error = None;
+            state.live = false;
         }
         if let Some(cached) = state.by_host.remove(&next) {
             state.sources = cached.sources;
             state.updated_at = cached.updated_at;
             state.attempted = cached.attempted;
             state.error = cached.error;
+            state.live = cached.live;
         }
         state.active_host = Some(next);
         state.fetching = false;
@@ -331,7 +343,9 @@ impl UsageFooter {
             w.resets_at
                 .is_some_and(|at| at > state.updated_at.unwrap_or(0) && at <= now)
         });
-        let interval = if reset {
+        let interval = if state.live {
+            LIVE_INTERVAL
+        } else if reset {
             RESET_INTERVAL
         } else {
             PASSIVE_INTERVAL
@@ -363,7 +377,7 @@ impl UsageFooter {
         let work = cx.background_executor().spawn(async move {
             client
                 .request(&machine, "paseo.usage", json!({"forceRefresh": force}))
-                .and_then(PaseoUsageResponse::parse)
+                .and_then(PaseoUsageResponse::parse_with_live)
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -376,8 +390,9 @@ impl UsageFooter {
                 }
                 state.fetching = false;
                 match result {
-                    Ok(sources) => {
+                    Ok((sources, live)) => {
                         state.sources = sources;
+                        state.live = live;
                         state.updated_at = Some(usage::now_ms());
                         state.error = None;
                     }

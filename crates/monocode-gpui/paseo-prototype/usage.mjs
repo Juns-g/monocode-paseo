@@ -84,6 +84,11 @@ export function normalizeUsageReports(reports,now=Date.now()){
 }
 
 export async function fetchPaseoUsage(client,params={},timeoutMs=USAGE_FETCH_TIMEOUT_MS){
+  const raw=await fetchRawPaseoUsage(client,params,timeoutMs);
+  return normalizeUsageReports(raw);
+}
+
+async function fetchRawPaseoUsage(client,params={},timeoutMs=USAGE_FETCH_TIMEOUT_MS){
   const collected=new Map();
   const options={forceRefresh:params?.forceRefresh===true};
   const keep=report=>{if(report&&ALLOWED_USAGE_SOURCES.includes(report.sourceId)&&typeof report.id==='string')collected.set(report.id,report);};
@@ -99,6 +104,84 @@ export async function fetchPaseoUsage(client,params={},timeoutMs=USAGE_FETCH_TIM
     }else{
       for(const report of outcome.payload?.reports??[])keep(report);
     }
-    return normalizeUsageReports([...collected.values()]);
+    return [...collected.values()];
   }finally{clearTimeout(timer);}
+}
+
+function reportTimestamp(entry){
+  return ms(entry?.report?.observedAt)??ms(entry?.fetchedAt)??ms(entry?.successfulAt)??0;
+}
+
+const LIVE_CACHE_TTL_MS=180_000;
+
+/** Caches usage reports and overlays live `status.usage_report_changed` pushes (Paseo >= 0.18.2). */
+export class PaseoUsageTracker {
+  constructor(timeoutMs=USAGE_FETCH_TIMEOUT_MS){
+    this.timeoutMs=timeoutMs;
+    this.reports=new Map();
+    this.hasBaseline=false;
+    this.lastFetchAt=0;
+    this.feed=null;
+    this.subscribed=false;
+  }
+
+  ensureSubscribed(client){
+    if(this.feed)return;
+    if(client?.getLastServerInfoMessage?.()?.features?.usageReportUpdates!==true)return;
+    if(typeof client?.observeEvents!=='function')return;
+    try{
+      const feed=client.observeEvents(['status.usage_report_changed']);
+      feed.subscribe({
+        snapshot:()=>{},
+        update:message=>{
+          if(message?.type!=='status'||message?.payload?.status!=='usage_report_changed')return;
+          this.applyPushed(message.payload.report);
+        },
+      });
+      this.feed=feed;
+      this.subscribed=true;
+    }catch{
+      this.feed=null;
+      this.subscribed=false;
+    }
+  }
+
+  applyPushed(report){
+    if(!report||!ALLOWED_USAGE_SOURCES.includes(report.sourceId)||typeof report.id!=='string')return false;
+    const prev=this.reports.get(report.id);
+    if(prev&&reportTimestamp(report)<reportTimestamp(prev))return false;
+    this.reports.set(report.id,report);
+    return true;
+  }
+
+  async get(client,params={},now=Date.now()){
+    this.ensureSubscribed(client);
+    const force=params?.forceRefresh===true;
+    if(!force&&this.subscribed&&this.hasBaseline&&now-this.lastFetchAt<LIVE_CACHE_TTL_MS){
+      return {...normalizeUsageReports([...this.reports.values()],now),live:true};
+    }
+    const raw=await fetchRawPaseoUsage(client,params,this.timeoutMs);
+    const next=new Map();
+    for(const entry of raw){
+      const existing=this.reports.get(entry.id);
+      if(existing&&!force&&reportTimestamp(existing)>reportTimestamp(entry)){
+        next.set(entry.id,existing);
+      }else{
+        next.set(entry.id,entry);
+      }
+    }
+    this.reports=next;
+    this.hasBaseline=true;
+    this.lastFetchAt=now;
+    return {...normalizeUsageReports([...this.reports.values()],now),live:this.subscribed};
+  }
+
+  close(){
+    const feed=this.feed;
+    this.feed=null;
+    this.subscribed=false;
+    if(feed&&typeof feed.release==='function'){
+      void Promise.resolve(feed.release()).catch(()=>{});
+    }
+  }
 }

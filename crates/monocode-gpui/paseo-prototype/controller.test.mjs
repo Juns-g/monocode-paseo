@@ -179,3 +179,20 @@ test('send forwards images, allows image-only text, still rejects empty sends an
  await assert.rejects(f.c.dispatch({...base,text:'',messageId:'lost',images}),/outcome unknown/);
  await assert.rejects(f.c.dispatch({...base,text:'',messageId:'lost',images}),/already used/);f.c.close();
 });
+
+test('send uses native non-agent queue and uploaded_file image attachments on Paseo >= 0.18.2 hosts',async()=>{
+ const f=fixture(),options=[];
+ f.client.getLastServerInfoMessage=()=>({serverId:'s',features:{nonAgentMessageQueue:true}});
+ f.client.sendAgentMessage=async(id,text,o)=>options.push({id,text,...o});
+ const base={op:'send',serverId:'s',agentId:'a',acknowledgeRace:true};
+ const uploaded=[{type:'uploaded_file',id:'u1',fileName:'a.png',mimeType:'image/png',size:3,path:'/tmp/a.png',role:'image'}];
+ await f.c.dispatch({...base,text:'',messageId:'idle-q',attachments:uploaded});
+ f.setAgent({id:'a',status:'running',activeTurn:{turnId:'t1'},pendingPermissions:[]});
+ await f.c.dispatch({...base,text:'queued follow-up',messageId:'busy-q',activeTurnBehavior:'queue'});
+ await assert.rejects(f.c.dispatch({...base,text:'blocked',messageId:'busy-default'}),/busy/);
+ assert.deepEqual(options,[
+  {id:'a',text:'',messageId:'idle-q',activeTurnBehavior:'queue',attachments:uploaded},
+  {id:'a',text:'queued follow-up',messageId:'busy-q',activeTurnBehavior:'queue'},
+ ]);
+ f.c.close();
+});
