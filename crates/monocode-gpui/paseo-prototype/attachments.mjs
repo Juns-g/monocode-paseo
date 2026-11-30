@@ -75,6 +75,21 @@ export class AttachmentStore {
     }
     return {refs,images};
   }
+  // Streams validated image refs sequentially via Paseo 0.18+'s chunked file.upload.request
+  // and tags each returned uploaded_file attachment with role="image" for native vision blocks.
+  async uploadToPaseo(client,refs) {
+    if(!refs?.length)return [];
+    const uploaded=[];
+    for(const ref of refs){
+      const bytes=readFileSync(this.pathFor(ref.id));
+      const res=await client.uploadFile({fileName:ref.name,mimeType:ref.mimeType,bytes});
+      if(res?.error||!res?.file||res.file.type!=='uploaded_file'){
+        throw Error(res?.error||`Failed to upload image attachment ${ref.name}`);
+      }
+      uploaded.push({...res.file,role:'image'});
+    }
+    return uploaded;
+  }
   bindToMessage(sessionId,messageId,refs) {
     if(!refs?.length)return;
     const messages=this.index[sessionId]??={};

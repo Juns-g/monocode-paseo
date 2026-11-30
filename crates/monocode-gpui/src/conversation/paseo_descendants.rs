@@ -104,12 +104,21 @@ pub(super) struct State {
     pub(super) tree: Option<DescendantTree>,
     pub(super) loading: bool,
     pub(super) last_fetched: Option<Instant>,
-    pub(super) collapsed: bool,
+    /// `None` = auto (expand only while any child is running/attention/error;
+    /// collapse to a single compact bar when all children are done/archived).
+    /// `Some(bool)` = explicit user preference preserved across refreshes.
+    pub(super) collapsed: Option<bool>,
     pub(super) show_archived: bool,
     pub(super) collapsed_branches: HashSet<String>,
 }
 
 impl State {
+    fn is_collapsed(&self, tree: &DescendantTree) -> bool {
+        self.collapsed.unwrap_or_else(|| {
+            tree.counts.running == 0 && tree.counts.attention == 0 && tree.counts.error == 0
+        })
+    }
+
     fn due_for_refresh(&self, parent_busy: bool) -> bool {
         let Some(last) = self.last_fetched else {
             return true;
@@ -124,6 +133,39 @@ impl State {
             IDLE_POLL_INTERVAL
         };
         last.elapsed() >= interval
+    }
+}
+
+fn deck_inset(below_shelves: usize) -> gpui::Pixels {
+    match below_shelves {
+        0 => px(8.),
+        1 => px(20.),
+        _ => px(28.),
+    }
+}
+
+fn collapsed_preview(tree: &DescendantTree) -> Option<String> {
+    fn pick<'a>(nodes: &'a [DescendantNode], live_only: bool) -> Option<&'a DescendantNode> {
+        for node in nodes {
+            let live =
+                !node.archived && matches!(node.status.as_str(), "running" | "attention" | "error");
+            if !live_only || live {
+                return Some(node);
+            }
+            if let Some(found) = pick(&node.children, live_only) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let chosen = pick(&tree.children, true)
+        .or_else(|| tree.children.iter().find(|n| !n.archived))
+        .or_else(|| tree.children.first())?;
+    let title = chosen.title.trim();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_owned())
     }
 }
 
@@ -295,51 +337,45 @@ impl Conversation {
             return None;
         }
 
+        let below_shelves = usize::from(!self.follow_ups.state.messages.is_empty())
+            + usize::from(!self.background.tasks.is_empty())
+            + usize::from(self.changes.open && !self.is_remote())
+            + usize::from(!self.approvals.is_empty());
+        let inset = deck_inset(below_shelves);
         let root_server = tree.root.server_id.clone();
-        let mut card = div()
-            .id("paseo-descendants-shelf")
-            .debug_selector(|| "paseo-descendants-shelf".into())
-            .mb(px(6.))
+
+        let mut card = composer_shelf::frame(self.classic_layout)
             .w_full()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(content(0.1))
-            .bg(content(0.03))
+            .min_w_0()
             .overflow_hidden()
             .flex()
             .flex_col();
 
-        // Top ancestor breadcrumb (e.g. `← 返回父对话 · 频道全栈需求总控 › 队长3`).
+        // Top ancestor breadcrumb (e.g. `← 父对话 · 频道全栈需求总控 › 队长3`).
         if has_ancestors {
             // `ancestors` arrives nearest-first (`[parent, grandparent, ...]`); display root -> parent.
             let chain: Vec<&DescendantRef> = tree.ancestors.iter().rev().collect();
             let mut trail = div()
+                .min_h(px(28.))
                 .px(px(10.))
-                .py(px(6.))
-                .when(has_children, |d| {
-                    d.border_b_1().border_color(content(0.07))
-                })
+                .py(px(4.))
+                .when(has_children, |d| d.border_b_1().border_color(content(0.06)))
                 .flex()
                 .items_center()
                 .flex_wrap()
                 .gap_1()
                 .text_size(px(11.))
-                .text_color(content(0.55))
+                .text_color(content(0.5))
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_color(content(0.45))
+                        .text_color(content(0.4))
                         .child("← 父对话"),
                 );
 
             for (ix, anc) in chain.iter().enumerate() {
                 if ix > 0 {
-                    trail = trail.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(content(0.3))
-                            .child("›"),
-                    );
+                    trail = trail.child(div().flex_shrink_0().text_color(content(0.28)).child("›"));
                 }
                 let target = OpenPaseoAgent {
                     server_id: anc.server_id.clone(),
@@ -359,19 +395,28 @@ impl Conversation {
                         .px(px(6.))
                         .py(px(2.))
                         .rounded(px(5.))
-                        .bg(content(0.05))
-                        .hover(|s| s.bg(content(0.11)))
+                        .bg(content(0.04))
+                        .hover(|s| s.bg(content(0.1)))
                         .cursor(CursorStyle::PointingHand)
                         .flex()
                         .items_center()
                         .gap_1()
                         .max_w(px(260.))
-                        .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(dot_color))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(dot_color),
+                        )
                         .child(
                             div()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .truncate()
-                                .text_color(content(0.82))
+                                .text_color(content(0.8))
                                 .child(title),
                         )
                         .when(show_host, |d| {
@@ -379,7 +424,7 @@ impl Conversation {
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(10.))
-                                    .text_color(content(0.45))
+                                    .text_color(content(0.42))
                                     .child(host_badge),
                             )
                         })
@@ -392,22 +437,30 @@ impl Conversation {
         }
 
         if !has_children {
-            return Some(card.into_any_element());
+            return Some(
+                composer_shelf::shelf("paseo-descendants-shelf")
+                    .debug_selector(|| "paseo-descendants-shelf".into())
+                    .px(inset)
+                    .child(card)
+                    .into_any_element(),
+            );
         }
 
-        let collapsed = self.remote_state.descendants.collapsed;
+        let collapsed = self.remote_state.descendants.is_collapsed(tree);
         let loading = self.remote_state.descendants.loading;
         let include_archived =
             self.remote_state.descendants.show_archived || tree.counts.active == 0;
         let counts = &tree.counts;
+        let preview = collapsed.then(|| collapsed_preview(tree)).flatten();
 
-        // Card header: summary counts + archived toggle + refresh button.
+        // Compact header matching native `composer_shelf` cards (`background_shelf` / `message_queue`).
         let mut stats = div()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(6.))
             .text_size(px(11.))
-            .text_color(content(0.55));
+            .text_color(content(0.45));
         stats = stats.child(format!("{} 个", counts.total));
         if counts.running > 0 {
             stats = stats.child(
@@ -437,21 +490,28 @@ impl Conversation {
                     .child(format!("{} 已完成", counts.done)),
             );
         }
+        if counts.active == 0 && counts.archived > 0 {
+            stats = stats.child(div().text_color(content(0.38)).child("已归档"));
+        }
 
+        let next_collapsed = !collapsed;
         let header = div()
             .id("paseo-descendants-header")
             .debug_selector(|| "paseo-descendants-header".into())
             .role(Role::Button)
             .aria_expanded(!collapsed)
+            .h(px(30.))
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px(px(10.))
-            .py(px(7.))
             .cursor(CursorStyle::PointingHand)
             .hover(|s| s.bg(content(0.03)))
             .flex()
             .items_center()
-            .gap_2()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.remote_state.descendants.collapsed = !this.remote_state.descendants.collapsed;
+            .gap(px(6.))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.remote_state.descendants.collapsed = Some(next_collapsed);
                 cx.notify();
             }))
             .child(
@@ -461,26 +521,37 @@ impl Conversation {
                     } else {
                         "chevron-down"
                     },
-                    12.,
+                    11.,
                 )
-                .text_color(content(0.5)),
+                .text_color(content(0.45)),
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(content(0.86))
+                    .text_color(content(0.8))
                     .child("子对话"),
             )
             .child(stats)
-            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(content(0.35))
+                    .when_some(preview, |d, text| d.child(format!("· {text}"))),
+            )
             .when(!tree.unreachable_hosts.is_empty(), |d| {
                 d.child(
                     div()
-                        .px(px(6.))
+                        .flex_shrink_0()
+                        .px(px(5.))
                         .py(px(1.))
                         .rounded(px(4.))
-                        .bg(tint(AMBER_400, 0.1))
+                        .bg(tint(AMBER_400, 0.08))
                         .text_size(px(10.))
                         .text_color(rgb(0xf59e0b))
                         .child(format!("{} 台离线", tree.unreachable_hosts.len())),
@@ -492,17 +563,14 @@ impl Conversation {
                     div()
                         .id("paseo-descendants-archived-toggle")
                         .role(Role::Button)
-                        .px(px(6.))
+                        .flex_shrink_0()
+                        .px(px(5.))
                         .py(px(1.))
                         .rounded(px(4.))
-                        .bg(if showing {
-                            content(0.12)
-                        } else {
-                            content(0.05)
-                        })
-                        .hover(|s| s.bg(content(0.12)))
+                        .bg(if showing { content(0.1) } else { content(0.04) })
+                        .hover(|s| s.bg(content(0.1)))
                         .text_size(px(10.))
-                        .text_color(content(0.6))
+                        .text_color(content(0.5))
                         .cursor(CursorStyle::PointingHand)
                         .child(format!("已归档 {}", counts.archived))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -518,17 +586,24 @@ impl Conversation {
                     .id("paseo-descendants-refresh")
                     .role(Role::Button)
                     .aria_label("刷新子对话进度")
+                    .flex_shrink_0()
                     .size(px(20.))
                     .rounded(px(5.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(content(0.08)))
+                    .text_color(content(0.4))
+                    .hover(|s| s.bg(content(0.08)).text_color(content(0.75)))
                     .cursor(CursorStyle::PointingHand)
-                    .child(
-                        icon("refresh-cw", 11.)
-                            .text_color(if loading { accent_color() } else { content(0.5) }),
-                    )
+                    .child(if loading {
+                        crate::session_mark::spinner(
+                            "paseo-descendants-spinner",
+                            crate::pulse::Rate::Half,
+                        )
+                        .into_any_element()
+                    } else {
+                        icon("refresh-cw", 11.).into_any_element()
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.refresh_paseo_descendants(true, cx);
@@ -538,7 +613,13 @@ impl Conversation {
         card = card.child(header);
 
         if collapsed {
-            return Some(card.into_any_element());
+            return Some(
+                composer_shelf::shelf("paseo-descendants-shelf")
+                    .debug_selector(|| "paseo-descendants-shelf".into())
+                    .px(inset)
+                    .child(card)
+                    .into_any_element(),
+            );
         }
 
         let mut rows = Vec::new();
@@ -552,11 +633,12 @@ impl Conversation {
 
         let body = div()
             .id("paseo-descendants-list")
-            .max_h(px(248.))
+            .w_full()
+            .min_w_0()
+            .max_h(px(220.))
             .overflow_y_scroll()
             .border_t_1()
-            .border_color(content(0.07))
-            .py(px(4.))
+            .border_color(content(0.06))
             .flex()
             .flex_col()
             .children(rows.into_iter().enumerate().map(|(ix, flat)| {
@@ -583,19 +665,20 @@ impl Conversation {
                     Some("permission") => gpui::Hsla::from(rgb(0xf59e0b)),
                     Some("error") => gpui::Hsla::from(rgb(0xf43f5e)),
                     Some("tool") => gpui::Hsla::from(rgb(0x7dd3fc)),
-                    _ => content(0.52),
+                    _ => content(0.45),
                 };
                 let title_color = if node.archived {
-                    content(0.45)
+                    content(0.55)
                 } else {
-                    content(0.9)
+                    content(0.86)
                 };
 
                 let mut row_content = div()
                     .w_full()
                     .min_w_0()
+                    .overflow_hidden()
                     .when(depth > 0, |d| {
-                        d.pl(px(10.)).border_l_1().border_color(content(0.12))
+                        d.pl(px(10.)).border_l_1().border_color(content(0.1))
                     })
                     .flex()
                     .flex_col()
@@ -604,6 +687,7 @@ impl Conversation {
                 let mut top = div()
                     .w_full()
                     .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(6.));
@@ -631,7 +715,7 @@ impl Conversation {
                                     },
                                     10.,
                                 )
-                                .text_color(content(0.55)),
+                                .text_color(content(0.48)),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -645,11 +729,12 @@ impl Conversation {
                 }
 
                 top = top
-                    .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(dot))
+                    .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(dot))
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
+                            .overflow_hidden()
                             .truncate()
                             .text_size(px(12.))
                             .font_weight(if node.archived {
@@ -664,12 +749,12 @@ impl Conversation {
                         d.child(
                             div()
                                 .flex_shrink_0()
-                                .px(px(5.))
+                                .px(px(4.))
                                 .py(px(1.))
                                 .rounded(px(4.))
-                                .bg(content(0.06))
+                                .bg(content(0.05))
                                 .text_size(px(10.))
-                                .text_color(content(0.55))
+                                .text_color(content(0.48))
                                 .child(format!("{} 子", flat.visible_children)),
                         )
                     })
@@ -680,9 +765,9 @@ impl Conversation {
                                 .px(px(5.))
                                 .py(px(1.))
                                 .rounded(px(4.))
-                                .bg(content(0.07))
+                                .bg(content(0.05))
                                 .text_size(px(10.))
-                                .text_color(content(0.62))
+                                .text_color(content(0.5))
                                 .child(host_text),
                         )
                     })
@@ -690,12 +775,8 @@ impl Conversation {
                         d.child(
                             div()
                                 .flex_shrink_0()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(content(0.04))
                                 .text_size(px(10.))
-                                .text_color(content(0.48))
+                                .text_color(content(0.38))
                                 .child(repo_text),
                         )
                     })
@@ -711,7 +792,7 @@ impl Conversation {
                             div()
                                 .flex_shrink_0()
                                 .text_size(px(10.))
-                                .text_color(content(0.38))
+                                .text_color(content(0.34))
                                 .child(age),
                         )
                     });
@@ -723,12 +804,20 @@ impl Conversation {
                         div()
                             .w_full()
                             .min_w_0()
-                            .pl(px(if flat.visible_children > 0 { 29. } else { 13. }))
-                            .truncate()
-                            .text_size(px(11.))
-                            .line_height(px(16.))
-                            .text_color(summary_color)
-                            .child(summary),
+                            .overflow_hidden()
+                            .flex()
+                            .pl(px(if flat.visible_children > 0 { 28. } else { 12. }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .line_height(px(16.))
+                                    .text_color(summary_color)
+                                    .child(summary),
+                            ),
                     );
                 }
 
@@ -738,18 +827,27 @@ impl Conversation {
                     .role(Role::Button)
                     .flex_shrink_0()
                     .w_full()
-                    .pl(px(10. + depth as f32 * 16.))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when(ix > 0, |d| d.border_t_1().border_color(content(0.05)))
+                    .pl(px(10. + depth as f32 * 14.))
                     .pr(px(10.))
-                    .py(px(5.))
+                    .py(px(6.))
                     .cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.bg(content(0.06)))
+                    .hover(|s| s.bg(content(0.05)))
                     .child(row_content)
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(target.clone());
                     }))
             }));
 
-        Some(card.child(body).into_any_element())
+        Some(
+            composer_shelf::shelf("paseo-descendants-shelf")
+                .debug_selector(|| "paseo-descendants-shelf".into())
+                .px(inset)
+                .child(card.child(body))
+                .into_any_element(),
+        )
     }
 }
 
@@ -808,7 +906,14 @@ mod tests {
         let mut rows = Vec::new();
         flatten_visible(&tree.children, 0, false, &HashSet::new(), &mut rows);
         assert_eq!(rows.len(), 2);
-        assert_eq!((rows[0].node.agent_id.as_str(), rows[0].depth, rows[0].visible_children), ("c3", 0, 1));
+        assert_eq!(
+            (
+                rows[0].node.agent_id.as_str(),
+                rows[0].depth,
+                rows[0].visible_children
+            ),
+            ("c3", 0, 1)
+        );
         assert_eq!((rows[1].node.agent_id.as_str(), rows[1].depth), ("g3a", 1));
 
         let mut collapsed = HashSet::new();
@@ -817,5 +922,38 @@ mod tests {
         flatten_visible(&tree.children, 0, true, &collapsed, &mut rows);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].visible_children, 2);
+    }
+
+    #[test]
+    fn smart_collapse_defaults_and_stepped_deck_insets() {
+        let mut state = State::default();
+        let archived_only = parse_tree(json!({
+            "children": [{ "serverId": "mac", "agentId": "a1", "title": "旧归档任务", "status": "done", "archived": true }],
+            "counts": { "total": 1, "active": 0, "running": 0, "attention": 0, "error": 0, "done": 0, "archived": 1 }
+        })).unwrap();
+        assert!(state.is_collapsed(&archived_only));
+        assert_eq!(
+            collapsed_preview(&archived_only).as_deref(),
+            Some("旧归档任务")
+        );
+
+        let running = parse_tree(json!({
+            "children": [
+                { "serverId": "mac", "agentId": "a1", "title": "已完成", "status": "done", "archived": false },
+                { "serverId": "boe", "agentId": "a2", "title": "正在运行", "status": "running", "archived": false }
+            ],
+            "counts": { "total": 2, "active": 2, "running": 1, "done": 1 }
+        })).unwrap();
+        assert!(!state.is_collapsed(&running));
+        assert_eq!(collapsed_preview(&running).as_deref(), Some("正在运行"));
+
+        state.collapsed = Some(true);
+        assert!(state.is_collapsed(&running));
+        state.collapsed = Some(false);
+        assert!(!state.is_collapsed(&archived_only));
+
+        assert_eq!(deck_inset(0), px(8.));
+        assert_eq!(deck_inset(1), px(20.));
+        assert_eq!(deck_inset(2), px(28.));
     }
 }

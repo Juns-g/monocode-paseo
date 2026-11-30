@@ -1042,6 +1042,27 @@ test('non-image, incomplete, unsupported and steer attachments never reach the d
   await assert.rejects(send({attachments:[imageRef()],activeTurnBehavior:'steer',runId:'t'}),/仅支持纯文本/);
   assert.equal(f.events.sends,0);f.close();
 });
+test('Paseo >= 0.18.2 hosts stream image attachments via uploadFile with role=image instead of inlining base64',async()=>{
+  const f=fixture(),sent=[],uploads=[];
+  f.client.getLastServerInfoMessage=()=>({serverId:'fixture-server',version:'0.18.2',features:{nonAgentMessageQueue:true,usageReportUpdates:true}});
+  f.client.uploadFile=async input=>{
+    uploads.push({fileName:input.fileName,mimeType:input.mimeType,size:input.bytes.byteLength});
+    return {requestId:'up-1',error:null,file:{type:'uploaded_file',id:'u-img',fileName:input.fileName,mimeType:input.mimeType,size:input.bytes.byteLength,path:'/paseo/uploads/u-img/shot.png'}};
+  };
+  f.client.sendAgentMessage=async(id,text,o)=>{sent.push({id,text,...o});};
+  await f.host.directory();
+  await upload(f.host);
+  await f.host.command({type:'send',sessionId:'a',commandId:'img-chunked',text:'check this',attachments:[imageRef()]});
+  assert.deepEqual(uploads,[{fileName:'shot.png',mimeType:'image/png',size:PNG.length}]);
+  assert.deepEqual(sent,[{
+    id:'a',
+    text:'check this',
+    messageId:'img-chunked',
+    activeTurnBehavior:'queue',
+    attachments:[{type:'uploaded_file',id:'u-img',fileName:'shot.png',mimeType:'image/png',size:PNG.length,path:'/paseo/uploads/u-img/shot.png',role:'image'}],
+  }]);
+  f.close();
+});
 }
 
 // F6: Paseo worktrees discovery, creation and reuse

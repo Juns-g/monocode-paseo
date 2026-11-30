@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {normalizeUsageReports,fetchPaseoUsage,formatReportError,ALLOWED_USAGE_SOURCES} from './usage.mjs';
+import {normalizeUsageReports,fetchPaseoUsage,formatReportError,ALLOWED_USAGE_SOURCES,PaseoUsageTracker} from './usage.mjs';
 
 const T0=Date.parse('2026-05-01T00:00:00Z');
 const win=(extra={})=>({id:'five_hour',label:'Session',shortLabel:'5h',summary:true,usedPct:28,resetsAt:'2026-05-01T03:00:00Z',durationSeconds:18000,...extra});
@@ -64,4 +64,31 @@ test('unsupported hosts and daemon errors surface cleanly',async()=>{
   await assert.rejects(fetchPaseoUsage(client,{}),/Update the host/);
   const sync={listUsageReports(){throw Error('sync throw');}};
   await assert.rejects(fetchPaseoUsage(sync,{}),/sync throw/);
+});
+test('PaseoUsageTracker subscribes to status.usage_report_changed and serves pushed updates from cache',async()=>{
+  let handler=null,released=0,listCalls=0;
+  const client={
+    getLastServerInfoMessage:()=>({features:{usageReportUpdates:true}}),
+    observeEvents(events){
+      assert.deepEqual(events,['status.usage_report_changed']);
+      return {subscribe(s){handler=s.update;},release(){released++;}};
+    },
+    async listUsageReports(){
+      listCalls++;
+      return {requestId:'r',reports:[entry('codex','c',{report:{status:'available',observedAt:'2026-05-01T00:00:00Z',windows:[win({usedPct:20})]}})]};
+    },
+  };
+  const tracker=new PaseoUsageTracker();
+  const first=await tracker.get(client,{},T0);
+  assert.equal(first.live,true);assert.equal(listCalls,1);assert.equal(first.sources[0].windows[0].usedPct,20);
+  // Live push from daemon updates cached report without extra listUsageReports RPC.
+  handler({type:'status',payload:{status:'usage_report_changed',report:entry('codex','c',{report:{status:'available',observedAt:'2026-05-01T00:05:00Z',windows:[win({usedPct:35})]}})}});
+  // Stale push is ignored.
+  handler({type:'status',payload:{status:'usage_report_changed',report:entry('codex','c',{report:{status:'available',observedAt:'2026-05-01T00:01:00Z',windows:[win({usedPct:99})]}})}});
+  const second=await tracker.get(client,{},T0+30_000);
+  assert.equal(listCalls,1);assert.equal(second.live,true);assert.equal(second.sources[0].windows[0].usedPct,35);
+  // Explicit forceRefresh bypasses cache.
+  const forced=await tracker.get(client,{forceRefresh:true},T0+35_000);
+  assert.equal(listCalls,2);assert.equal(forced.sources[0].windows[0].usedPct,20);
+  tracker.close();assert.equal(released,1);
 });

@@ -7,7 +7,7 @@ import {Controller,boundedEntries,joinEntries} from './controller.mjs';
 import {parseQuestionFormQuestions} from 'paseo-source/packages/app/src/components/question-form-card-core.ts';
 import {fullAccessMode,nativeModel,nativeSettings,configuration} from './configuration.mjs';
 import {SyncTransfers} from '../../../host/sync-transfer.ts';
-import {fetchPaseoUsage} from './usage.mjs';
+import {PaseoUsageTracker} from './usage.mjs';
 import {AttachmentStore} from './attachments.mjs';
 import {normalizePosixPath,validateWorktreeSpec,listProjectWorktrees,verifyExistingWorktreeCwd} from './worktrees.mjs';
 import {supportedRewindModes,extractUserMessageId,rewindPaseoAgent} from './rewind.mjs';
@@ -191,6 +191,7 @@ export class PaseoHost {
     try{for(const [id,at] of JSON.parse(readFileSync(this.seenPath,'utf8')))if(typeof id==='string'&&Number.isFinite(at))this.seen.set(id,at);}catch{}
     this.transfers=new SyncTransfers();
     this.attachments=new AttachmentStore(directory);
+    this.usage=new PaseoUsageTracker();
     this.directoryAt=0;this.directoryRequests=0;this.directoryGeneration=0;this.connected=false;this.revision=Date.now();this.catalogs=new Map();this.icons=new Map();
     this.pathCache=new Map();this.repoRootCache=new Map();this.imageCache=new Map();
   }
@@ -666,8 +667,25 @@ export class PaseoHost {
         const {refs,images}=this.attachments.prepareSend(c.attachments);
         // Bound before dispatch: the canonical timeline can echo the message before the send call returns.
         this.attachments.bindToMessage(agent.id,c.commandId,refs);
-        const result=await control.dispatch({...base,op:'send',messageId:c.commandId,text:c.text??'',images,acknowledgeRace:true,
-          activeTurnBehavior:c.activeTurnBehavior,turnId:c.runId});
+        const features=this.client.getLastServerInfoMessage()?.features;
+        const useChunkedImageUpload=refs.length>0
+          &&typeof this.client.uploadFile==='function'
+          &&(features?.nonAgentMessageQueue===true||features?.usageReportUpdates===true);
+        const uploadedAttachments=useChunkedImageUpload
+          ?await this.attachments.uploadToPaseo(this.client,refs)
+          :[];
+        if(useChunkedImageUpload)this.identity();
+        const result=await control.dispatch({
+          ...base,
+          op:'send',
+          messageId:c.commandId,
+          text:c.text??'',
+          images:useChunkedImageUpload?[]:images,
+          attachments:uploadedAttachments,
+          acknowledgeRace:true,
+          activeTurnBehavior:c.activeTurnBehavior,
+          turnId:c.runId,
+        });
         if(result.deferred)return {commandId:c.commandId,sessionId:agent.id,revision:this.revision,deferred:true};
       }else if(c.type==='cancel'){
         await control.dispatch({...base,op:'cancel',turnId:c.runId});
@@ -753,7 +771,7 @@ export class PaseoHost {
       return {result:this.workspaceChoices(p.projectId).slice(0,WORKSPACE_CHOICE_LIMIT)};
     }
     if(method==='paseo.worktrees')return {result:await listProjectWorktrees(this,p)};
-    if(method==='paseo.usage')return {result:await fetchPaseoUsage(this.client,p)};
+    if(method==='paseo.usage')return {result:await this.usage.get(this.client,p)};
     if(method==='paseo.rewind')return {result:await rewindPaseoAgent(this,p)};
     if(method==='paseo.hosts.list'){
       if(this.isRemoteHost||!this.hostRegistry)return {result:{supported:false,self:{serverId:this.serverId??'',label:'Paseo'},hosts:[]}};
@@ -948,5 +966,5 @@ export class PaseoHost {
     if(['files.read','files.list','files.index','files.search','files.searchContent','git.diff','git.branches','git.worktrees','git.index','git.fileDiff'].includes(method)){this.prepareFiles(p);return null;}
     throw Error('此操作暂不支持，请在 Paseo 完成。');
   }
-  close(){this.imageCache.clear();for(const h of this.histories.values())h.subscription?.();this.client.close();}
+  close(){this.usage.close();this.imageCache.clear();for(const h of this.histories.values())h.subscription?.();this.client.close();}
 }
