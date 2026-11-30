@@ -8,6 +8,7 @@ const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 512 * 1024;
 const MAX_REMOTE_IMAGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_HTTP_IMAGE_REDIRECTS: usize = 5;
 
 fn encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
@@ -148,7 +149,7 @@ fn download(
     Ok(bytes)
 }
 
-fn percent_decode_path(input: &str) -> String {
+pub fn percent_decode_path(input: &str) -> String {
     fn hex(byte: u8) -> Option<u8> {
         match byte {
             b'0'..=b'9' => Some(byte - b'0'),
@@ -202,10 +203,7 @@ pub fn decode_file_url_or_path(raw: &str) -> Option<String> {
                 return (!decoded.is_empty()).then_some(decoded);
             }
         }
-        let rest = trimmed
-            .get(5..)
-            .unwrap_or("")
-            .trim_start_matches("//");
+        let rest = trimmed.get(5..).unwrap_or("").trim_start_matches("//");
         let rest = if rest
             .get(..10)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
@@ -412,52 +410,80 @@ pub fn read_http_image(url: &str) -> Result<(Vec<u8>, String), String> {
     if trimmed.is_empty() || trimmed.len() > 8192 {
         return Err("Invalid image URL".into());
     }
-    let parsed = url::Url::parse(trimmed).map_err(|_| "Invalid image URL".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") {
+    let mut current = url::Url::parse(trimmed).map_err(|_| "Invalid image URL".to_string())?;
+    if !matches!(current.scheme(), "http" | "https") {
         return Err("Unsupported image URL scheme".into());
     }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
-        .redirects(5)
+        .redirects(0)
         .build();
-    let response = agent
-        .get(trimmed)
-        .set("Accept", "image/*,*/*;q=0.1")
-        .set("User-Agent", "MonoCode")
-        .call()
-        .map_err(|e| format!("Failed to fetch image: {e}"))?;
-    let hinted = response.header("Content-Type").map(str::to_owned);
-    if let Some(ref ct) = hinted {
-        let lower = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        if lower.starts_with("text/html")
-            || lower.starts_with("text/javascript")
-            || lower == "application/javascript"
-            || lower == "application/xhtml+xml"
+    for _ in 0..=MAX_HTTP_IMAGE_REDIRECTS {
+        let response = match agent
+            .get(current.as_str())
+            .set("Accept", "image/*,*/*;q=0.1")
+            .set("User-Agent", "MonoCode")
+            .call()
         {
-            return Err("URL did not return an image".into());
+            Ok(response) => response,
+            Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, response)) => response,
+            Err(ureq::Error::Status(status, _)) => {
+                return Err(format!("Image request failed ({status})"));
+            }
+            Err(e) => return Err(format!("Failed to fetch image: {e}")),
+        };
+        if matches!(response.status(), 301 | 302 | 303 | 307 | 308) {
+            let location = response
+                .header("Location")
+                .ok_or_else(|| "Image redirect is missing a Location header".to_string())?;
+            let next = current
+                .join(location)
+                .map_err(|_| "Invalid redirect URL".to_string())?;
+            if !matches!(next.scheme(), "http" | "https") {
+                return Err("Unsupported redirect URL scheme".into());
+            }
+            current = next;
+            continue;
         }
-    }
-    if let Some(len) = response
-        .header("Content-Length")
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        if len > MAX_HTTP_IMAGE_BYTES {
+        let hinted = response.header("Content-Type").map(str::to_owned);
+        if let Some(ref ct) = hinted {
+            let lower = ct
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if lower.starts_with("text/html")
+                || lower.starts_with("text/javascript")
+                || lower == "application/javascript"
+                || lower == "application/xhtml+xml"
+            {
+                return Err("URL did not return an image".into());
+            }
+        }
+        if let Some(len) = response
+            .header("Content-Length")
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            if len > MAX_HTTP_IMAGE_BYTES {
+                return Err("Image is larger than 10 MB.".into());
+            }
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(MAX_HTTP_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed to read image: {e}"))?;
+        if bytes.len() as u64 > MAX_HTTP_IMAGE_BYTES {
             return Err("Image is larger than 10 MB.".into());
         }
+        let mime = detect_image_mime(&bytes, hinted.as_deref(), current.as_str())
+            .ok_or_else(|| "URL did not return a supported image".to_string())?;
+        return Ok((bytes, mime));
     }
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(MAX_HTTP_IMAGE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to read image: {e}"))?;
-    if bytes.len() as u64 > MAX_HTTP_IMAGE_BYTES {
-        return Err("Image is larger than 10 MB.".into());
-    }
-    let mime = detect_image_mime(&bytes, hinted.as_deref(), trimmed)
-        .ok_or_else(|| "URL did not return a supported image".to_string())?;
-    Ok((bytes, mime))
+    Err("Too many image redirects".into())
 }
 
 #[cfg(test)]
@@ -546,6 +572,10 @@ mod tests {
         assert_eq!(
             decode_file_url_or_path("./relative/pic.webp").as_deref(),
             Some("./relative/pic.webp")
+        );
+        assert_eq!(
+            decode_file_url_or_path("file://[ééééé]/shot.png").as_deref(),
+            Some("[ééééé]/shot.png")
         );
     }
 
