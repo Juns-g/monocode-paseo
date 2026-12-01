@@ -1591,4 +1591,337 @@ test('models.list resolves known cwd without rescanning directory, returns provi
     assert.equal(historyCalls,0);
   }finally{f.close();}
 });
+test('timeline circuit breaker trips after 2 disconnect crashes, persists across restart, and self-heals on update or send',async()=>{
+  const f=fixture();
+  try{
+    let timelineCalls=0,subCalls=0,unsubs=0;
+    const origTimeline=f.client.fetchAgentTimeline;
+    f.client.subscribeAgentTimeline=(_,cb)=>{subCalls++;return Object.assign(()=>{unsubs++;},{ready:Promise.resolve()});};
+    f.client.fetchAgentTimeline=async()=>{
+      timelineCalls++;
+      const err=new Error('Transport closed (code 1006)');
+      err.name='DaemonConnectionError';
+      throw err;
+    };
+    await f.host.directory();
+    // Concurrent overlapping syncs during 1 crash must only count as 1 failure (single-flight).
+    const firstPair=await Promise.allSettled([
+      f.host.request('sessions.sync',{sessionId:'a'}),
+      f.host.request('sessions.sync',{sessionId:'a'}),
+    ]);
+    assert.equal(firstPair.filter(r=>r.status==='rejected').length,2);
+    assert.equal(timelineCalls,1);
+    assert.equal(f.host.isTimelineTripped('a',f.a.updatedAt),false);
+    assert.equal(unsubs,1);
+
+    // Second consecutive disconnect trips and persists the breaker.
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'a'}),/Transport closed/);
+    assert.equal(timelineCalls,2);
+    assert.equal(f.host.isTimelineTripped('a',f.a.updatedAt),true);
+
+    // Third sync short-circuits without calling subscribeAgentTimeline or fetchAgentTimeline.
+    const subBefore=subCalls;
+    const degraded=(await f.host.request('sessions.sync',{sessionId:'a'})).result;
+    assert.equal(timelineCalls,2);
+    assert.equal(subCalls,subBefore);
+    assert.equal(degraded.kind,'snapshot');
+    assert.equal(degraded.value.session.blocks.at(-1).role,'error');
+    assert.match(degraded.value.session.blocks.at(-1).text,/已暂停自动加载该会话历史/);
+    const unchanged=(await f.host.request('sessions.sync',{sessionId:'a',revision:degraded.value.revision})).result;
+    assert.equal(unchanged.kind,'unchanged');
+
+    // sessions.historyBefore also short-circuits when tripped.
+    await assert.rejects(()=>f.host.request('sessions.historyBefore',{sessionId:'a',epoch:'e',before:10}),/已暂停自动加载该会话历史/);
+    assert.equal(timelineCalls,2);
+
+    // Persisted quarantine survives a PaseoHost restart on the same state directory.
+    const restarted=new PaseoHost(f.client,f.directory);
+    restarted.connected=true;
+    try{
+      await restarted.directory();
+      const degradedAfterRestart=(await restarted.request('sessions.sync',{sessionId:'a'})).result;
+      assert.equal(timelineCalls,2);
+      assert.equal(degradedAfterRestart.value.session.blocks.at(-1).role,'error');
+
+      // Advancing updatedAt auto-clears the tripped state and resumes normal timeline sync.
+      f.a.updatedAt='2026-10-25T00:05:00Z';
+      f.client.fetchAgentTimeline=origTimeline;
+      const recovered=(await restarted.request('sessions.sync',{sessionId:'a'})).result;
+      assert.equal(recovered.kind,'snapshot');
+      assert.equal(restarted.isTimelineTripped('a',f.a.updatedAt),false);
+      assert.equal(recovered.value.session.blocks.some(b=>b.role==='error'),false);
+      assert.ok(recovered.value.session.blocks.some(b=>b.text==='Synthetic reply'));
+    }finally{restarted.close();}
+  }finally{f.close();}
+});
+test('timeline circuit breaker ignores non-disconnect errors, resets after success, and clears on send or prune',async()=>{
+  const f=fixture();
+  try{
+    let failMode='app';
+    const origTimeline=f.client.fetchAgentTimeline;
+    f.client.fetchAgentTimeline=async(...args)=>{
+      if(failMode==='app')throw new Error('Session not found: abc');
+      if(failMode==='disconnect')throw new Error('Host channel closed');
+      return origTimeline(...args);
+    };
+    await f.host.directory();
+    // Non-disconnect errors never trip.
+    for(let i=0;i<3;i++)await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'a'}),/Session not found/);
+    assert.equal(f.host.isTimelineTripped('a',f.a.updatedAt),false);
+
+    // One disconnect followed by a success resets the counter.
+    failMode='disconnect';
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'a'}),/Host channel closed/);
+    failMode='ok';
+    await f.host.request('sessions.sync',{sessionId:'a'});
+    f.host.invalidate();
+    failMode='disconnect';
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'a'}),/Host channel closed/);
+    assert.equal(f.host.isTimelineTripped('a',f.a.updatedAt),false);
+
+    // A second consecutive disconnect trips; sending a user command clears it.
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'a'}),/Host channel closed/);
+    assert.equal(f.host.isTimelineTripped('a',f.a.updatedAt),true);
+    await f.host.request('commands.dispatch',{sessionId:'a',commandId:'cmd-1',type:'send',text:'retry'});
+    assert.equal(f.host.isTimelineTripped('a',f.a.updatedAt),false);
+
+    // Prune drops records for agents removed from directory.
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'a'}),/Host channel closed/);
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'a'}),/Host channel closed/);
+    assert.equal(f.host.isTimelineTripped('a',f.a.updatedAt),true);
+    f.client.fetchAgentHistory=async()=>({entries:[],pageInfo:{nextCursor:null}});
+    await f.host.directory(true);
+    assert.equal(f.host.isTimelineTripped('a',f.a.updatedAt),false);
+  }finally{f.close();}
+});
+test('paseo.descendants skips timeline summary fetch for tripped child agents',async()=>{
+  const f=fixture();
+  try{
+    const root={...f.a,id:'root',title:'Root'};
+    const poisoned={...f.a,id:'poisoned',title:'Poisoned child',labels:{'paseo.parent-agent-id':'root'}};
+    const healthy={...f.a,id:'healthy',title:'Healthy child',labels:{'paseo.parent-agent-id':'root'}};
+    const agents=[root,poisoned,healthy];
+    f.client.fetchAgentHistory=async()=>({entries:agents.map(agent=>({...f.e,agent})),pageInfo:{nextCursor:null}});
+    f.client.fetchAgent=async id=>({agent:agents.find(a=>a.id===id)});
+    const fetched=[];
+    f.client.fetchAgentTimeline=async id=>{
+      fetched.push(id);
+      if(id==='poisoned')throw new Error('Transport closed (code 1006)');
+      return {agent:agents.find(a=>a.id===id),epoch:'e',hasOlder:false,entries:[
+        {seqStart:1,seqEnd:1,timestamp:'2026-10-25T00:00:01Z',item:{type:'assistant_message',text:'Done'}},
+      ]};
+    };
+    await f.host.directory();
+    // Trip poisoned child's summary breaker via two disconnect errors; tail remains unblocked until sync itself fails.
+    await f.host.request('paseo.descendants',{sessionId:'root',includeSummaries:true});
+    await f.host.request('paseo.descendants',{sessionId:'root',includeSummaries:true});
+    assert.equal(f.host.isTimelineTripped('poisoned',poisoned.updatedAt,'summary'),true);
+    assert.equal(f.host.isTimelineTripped('poisoned',poisoned.updatedAt,'tail'),false);
+    fetched.length=0;
+    const res=(await f.host.request('paseo.descendants',{sessionId:'root',includeSummaries:true})).result;
+    assert.equal(fetched.includes('poisoned'),false);
+    assert.equal(res.counts.total,2);
+    // Tripping 'tail' also causes descendants to skip the child.
+    f.host.timelineBreaker.clear('poisoned');
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'poisoned'}),/Transport closed/);
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'poisoned'}),/Transport closed/);
+    assert.equal(f.host.isTimelineTripped('poisoned',poisoned.updatedAt,'tail'),true);
+    fetched.length=0;
+    await f.host.request('paseo.descendants',{sessionId:'root',includeSummaries:true});
+    assert.equal(fetched.includes('poisoned'),false);
+  }finally{f.close();}
+});
+test('timeline circuit breaker regression: timeouts do not trip, overlapping drop counts once, historyBefore strike survives healthy tail, evicted sub releases, and close does not record strikes',async()=>{
+  const f=fixture();
+  try{
+    const agents=Array.from({length:18},(_,i)=>({...f.a,id:`a${i}`,title:`Agent ${i}`,...(i===1?{labels:{'paseo.parent-agent-id':'a0'}}:{})}));
+    f.client.fetchAgentHistory=async()=>({entries:agents.map(agent=>({...f.e,agent})),pageInfo:{nextCursor:null}});
+    f.client.fetchAgent=async id=>({agent:agents.find(a=>a.id===id)});
+    await f.host.directory();
+
+    // 1. DaemonConnectionError with DAEMON_REQUEST_TIMEOUT must NOT trip while connected.
+    f.client.fetchAgentTimeline=async()=>{
+      const err=new Error('Timed out waiting for connection to send message');
+      err.name='DaemonConnectionError';
+      err.code='DAEMON_REQUEST_TIMEOUT';
+      throw err;
+    };
+    for(let i=0;i<3;i++)await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'a0'}),/Timed out/);
+    assert.equal(f.host.isTimelineTripped('a0',f.a.updatedAt,'tail'),false);
+
+    // 2. Overlapping sync + descendants + historyBefore on one drop must count once per scope (never double-trip tail or before).
+    let releaseDrop;
+    const dropGate=new Promise(r=>{releaseDrop=r;});
+    f.client.fetchAgentTimeline=async()=>{
+      await dropGate;
+      throw new Error('Transport closed (code 1006)');
+    };
+    const overlap=Promise.allSettled([
+      f.host.request('sessions.sync',{sessionId:'a1'}),
+      f.host.request('paseo.descendants',{sessionId:'a0',includeSummaries:true}),
+      f.host.request('sessions.historyBefore',{sessionId:'a1',epoch:'e',before:5}),
+      f.host.request('sessions.historyBefore',{sessionId:'a1',epoch:'e',before:4}),
+    ]);
+    await new Promise(r=>setTimeout(r,5));
+    releaseDrop();
+    const results=await overlap;
+    assert.equal(results[0].status,'rejected');
+    assert.equal(results[1].status,'fulfilled'); // descendants catches per-child errors
+    assert.equal(results[2].status,'rejected');
+    assert.equal(results[3].status,'rejected');
+    assert.equal(f.host.isTimelineTripped('a1',f.a.updatedAt,'tail'),false);
+    assert.equal(f.host.isTimelineTripped('a1',f.a.updatedAt,'before'),false);
+
+    // 3. A historyBefore strike survives a healthy tail sync; second before disconnect trips before-scope only.
+    let beforeCalls=0;
+    f.client.fetchAgentTimeline=async(id,opts)=>{
+      if(opts?.direction==='before'){
+        beforeCalls++;
+        throw new Error('Transport closed (code 1006)');
+      }
+      return {agent:agents.find(a=>a.id===id),epoch:'e',hasOlder:false,entries:[
+        {seqStart:10,seqEnd:10,timestamp:'2026-10-25T00:00:00Z',item:{type:'assistant_message',text:'Healthy tail'}},
+      ]};
+    };
+    await f.host.request('sessions.sync',{sessionId:'a1'}); // Clears tail strike, must keep before strike (count=1).
+    await assert.rejects(()=>f.host.request('sessions.historyBefore',{sessionId:'a1',epoch:'e',before:10}),/Transport closed/);
+    assert.equal(f.host.isTimelineTripped('a1',f.a.updatedAt,'before'),true);
+    assert.equal(f.host.isTimelineTripped('a1',f.a.updatedAt,'tail'),false);
+    const beforeSnapshot=beforeCalls;
+    await assert.rejects(()=>f.host.request('sessions.historyBefore',{sessionId:'a1',epoch:'e',before:10}),/已暂停自动加载该会话历史/);
+    assert.equal(beforeCalls,beforeSnapshot);
+    // Healthy tail sync continues working cleanly even while scrollback is tripped.
+    const tailOk=(await f.host.request('sessions.sync',{sessionId:'a1'})).result;
+    assert.equal(tailOk.value.session.blocks.some(b=>b.text==='Healthy tail'),true);
+
+    // 4. Eviction while awaiting sub.ready must release the pending subscription IMMEDIATELY (before sub.ready resolves).
+    let resolveA2Sub,a2UnsubCount=0;
+    f.client.subscribeAgentTimeline=(id)=>{
+      if(id==='a2'){
+        return Object.assign(()=>{a2UnsubCount++;},{ready:new Promise(r=>{resolveA2Sub=r;})});
+      }
+      return Object.assign(()=>{},{ready:Promise.resolve()});
+    };
+    f.client.fetchAgentTimeline=async id=>({agent:agents.find(a=>a.id===id),epoch:'e',hasOlder:false,entries:[]});
+    const pendingA2=f.host.request('sessions.sync',{sessionId:'a2'});
+    await new Promise(r=>setTimeout(r,5));
+    // Fill 16 other histories to evict a2 while a2's sub.ready is still pending.
+    for(let i=3;i<18;i++)await f.host.request('sessions.sync',{sessionId:`a${i}`});
+    await f.host.request('sessions.sync',{sessionId:'a0'});
+    assert.equal(f.host.histories.has('a2'),false);
+    assert.equal(a2UnsubCount,1);
+    resolveA2Sub();
+    await pendingA2;
+    assert.equal(a2UnsubCount,1);
+
+    // 5. Intentional host.close() during an in-flight timeline load must not record a breaker strike.
+    let rejectOnClose;
+    f.client.fetchAgentTimeline=()=>new Promise((_,reject)=>{rejectOnClose=reject;});
+    f.host.invalidate();
+    const inflightBeforeClose=f.host.request('sessions.sync',{sessionId:'a3'});
+    await new Promise(r=>setTimeout(r,5));
+    f.host.close();
+    rejectOnClose(new Error('Transport closed (code 1006)'));
+    await assert.rejects(()=>inflightBeforeClose,/Transport closed/);
+    assert.equal(f.host.timelineBreaker.records.has('a3'),false);
+  }finally{f.close();}
+});
+test('timeline circuit breaker round-2 regressions: offline unsent guard, late descendant disconnect, summary/tail isolation, and tripped pendingQuestion',async t=>{
+  const f=fixture();
+  try{
+    const root={...f.a,id:'root',title:'Root'};
+    const children=Array.from({length:6},(_,i)=>({...f.a,id:`c${i}`,title:`Child ${i}`,labels:{'paseo.parent-agent-id':'root'}}));
+    const questionAgent={
+      ...f.a,id:'q1',title:'Question Agent',
+      pendingPermissions:[{
+        id:'perm-q1',kind:'question',name:'AskUserQuestion',title:'Need input',
+        input:{questions:[{question:'Pick one',header:'Choice',options:[{label:'Alpha',description:'First'},{label:'Beta',description:'Second'}]}]},
+      }],
+    };
+    const all=[root,...children,questionAgent];
+    f.client.fetchAgentHistory=async()=>({entries:all.map(agent=>({...f.e,agent})),pageInfo:{nextCursor:null}});
+    f.client.fetchAgent=async id=>({agent:all.find(a=>a.id===id)});
+    await f.host.directory();
+
+    // 1. Offline guard: timeout & unsent errors never count even when connected=false, and descendants skips unsent children after drop.
+    const sentChildren=[];
+    f.client.fetchAgentTimeline=async(id)=>{
+      sentChildren.push(id);
+      if(id==='c0'){
+        f.host.connected=false;
+        throw Object.assign(new Error('Transport closed (code 1006)'),{code:'DAEMON_CONNECTION_LOST',outcome:'unknown'});
+      }
+      throw Object.assign(new Error('Transport not connected'),{code:'DAEMON_CONNECTION_LOST'});
+    };
+    await f.host.request('paseo.descendants',{sessionId:'root',includeSummaries:true});
+    // c4 and c5 were queued behind the 4 workers and must not be sent or struck while offline.
+    assert.equal(sentChildren.includes('c4'),false);
+    assert.equal(sentChildren.includes('c5'),false);
+    assert.equal(f.host.timelineBreaker.records.has('c4\0summary'),false);
+    assert.equal(f.host.timelineBreaker.records.has('c5\0summary'),false);
+    // Timeout while offline also must never record a strike.
+    const timeoutErr=Object.assign(new Error('Timed out waiting for connection'),{name:'DaemonConnectionError',code:'DAEMON_REQUEST_TIMEOUT'});
+    assert.equal(f.host.recordTimelineError('c4',f.a.updatedAt,timeoutErr,{scope:'tail'}),null);
+    assert.equal(f.host.timelineBreaker.records.has('c4'),false);
+    f.host.connected=true;
+
+    // 2. Short projected summary success must NOT erase a full canonical sync ('tail') strike.
+    let syncFails=0;
+    f.client.fetchAgentTimeline=async(id,opts)=>{
+      if(opts?.projection==='projected'){
+        return {agent:all.find(a=>a.id===id),epoch:'e',hasOlder:false,entries:[
+          {seqStart:1,seqEnd:1,timestamp:'2026-10-25T00:00:01Z',item:{type:'assistant_message',text:'Short ok'}},
+        ]};
+      }
+      syncFails++;
+      throw new Error('Transport closed (code 1006)');
+    };
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'c5'}),/Transport closed/);
+    assert.equal(f.host.isTimelineTripped('c5',f.a.updatedAt,'tail'),false);
+    await f.host.request('paseo.descendants',{sessionId:'root',includeSummaries:true});
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'c5'}),/Transport closed/);
+    assert.equal(syncFails,2);
+    assert.equal(f.host.isTimelineTripped('c5',f.a.updatedAt,'tail'),true);
+
+    // 3. Late transport disconnect AFTER the 4s descendant summary timeout still records strikes and trips 'summary'.
+    f.host.timelineBreaker.clear('c3');
+    f.host.descendantSummaryCache.clear();
+    let onC3Start=null;
+    const lateRejectors=[];
+    f.client.fetchAgentTimeline=(id)=>{
+      if(id==='c3'){
+        onC3Start?.();
+        return new Promise((_,reject)=>{lateRejectors.push(reject);});
+      }
+      return Promise.resolve({agent:all.find(a=>a.id===id),epoch:'e',hasOlder:false,entries:[]});
+    };
+    t.mock.timers.enable({apis:['setTimeout']});
+    try{
+      for(let round=0;round<2;round++){
+        const c3Started=new Promise(r=>{onC3Start=r;});
+        const req=f.host.request('paseo.descendants',{sessionId:'root',includeSummaries:true});
+        await c3Started;
+        t.mock.timers.tick(4100);
+        await req;
+        // Now the daemon OOM-crashes after the 4s UI timeout already returned.
+        lateRejectors.shift()(new Error('Transport closed (code 1006)'));
+        await Promise.resolve();await Promise.resolve();
+      }
+    }finally{
+      t.mock.timers.reset();
+    }
+    assert.equal(f.host.isTimelineTripped('c3',f.a.updatedAt,'summary'),true);
+
+    // 4. Quarantined ('tail' tripped) degraded snapshot still preserves pendingQuestion form so user can answer it.
+    f.client.fetchAgentTimeline=async()=>{throw new Error('Transport closed (code 1006)');};
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'q1'}),/Transport closed/);
+    await assert.rejects(()=>f.host.request('sessions.sync',{sessionId:'q1'}),/Transport closed/);
+    assert.equal(f.host.isTimelineTripped('q1',questionAgent.updatedAt,'tail'),true);
+    const degradedQ=(await f.host.request('sessions.sync',{sessionId:'q1'})).result;
+    assert.equal(degradedQ.value.needsInput,true);
+    assert.ok(degradedQ.value.session.pendingQuestion);
+    assert.equal(degradedQ.value.session.pendingQuestion.questions[0].prompt,'Pick one');
+    assert.ok(degradedQ.value.session.blocks.some(b=>b.role==='error'&&/已暂停自动加载该会话历史/.test(b.text)));
+  }finally{f.close();}
+});
 }

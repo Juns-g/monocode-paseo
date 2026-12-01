@@ -443,13 +443,29 @@ export async function queryDescendants({
     const workers = Array.from({length: Math.min(SUMMARY_CONCURRENCY, toFetch.length)}, async () => {
       while (cursorIdx < toFetch.length) {
         const node = toFetch[cursorIdx++];
-        if (typeof node.host.client?.fetchAgentTimeline !== 'function') continue;
+        if (!node.host.connected || typeof node.host.client?.fetchAgentTimeline !== 'function') continue;
+        const updatedAt = node.entry?.agent?.updatedAt ?? null;
+        if (node.host.isTimelineTripped?.(node.agentId, updatedAt, 'summary')) continue;
+        const attemptEpoch = node.host.beginTimelineAttempt?.(node.agentId) ?? null;
+        const rpc = Promise.resolve().then(() =>
+          node.host.client.fetchAgentTimeline(node.agentId, {direction: 'tail', limit: 12, projection: 'projected'}),
+        );
+        const tracked = rpc.then(
+          page => {
+            node.host.recordTimelineSuccess?.(node.agentId, 'summary');
+            return page;
+          },
+          error => {
+            node.host.recordTimelineError?.(node.agentId, updatedAt, error, {scope: 'summary', epoch: attemptEpoch});
+            throw error;
+          },
+        );
+        tracked.then(
+          () => { if (attemptEpoch != null) node.host.endTimelineAttempt?.(node.agentId, attemptEpoch); },
+          () => { if (attemptEpoch != null) node.host.endTimelineAttempt?.(node.agentId, attemptEpoch); },
+        );
         try {
-          const page = await withTimeout(
-            node.host.client.fetchAgentTimeline(node.agentId, {direction: 'tail', limit: 12, projection: 'projected'}),
-            SUMMARY_TIMEOUT_MS,
-            `timeline ${node.agentId}`,
-          );
+          const page = await withTimeout(tracked, SUMMARY_TIMEOUT_MS, `timeline ${node.agentId}`);
           const entries = page?.entries ?? [];
           const result = summarizeTailEntries(entries, node.entry.agent);
           node.summary = result.summary;
