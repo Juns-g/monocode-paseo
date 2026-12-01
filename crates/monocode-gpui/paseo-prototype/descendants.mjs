@@ -5,6 +5,7 @@
 // `parent_agent`, and same-workspace sibling anchors, plus cached latest-progress
 // summaries fetched from tail timelines.
 import {basename} from 'node:path';
+import {isTimelineAnsweredError} from './timeline-breaker.mjs';
 
 const MAX_TREE_DEPTH = 8;
 const MAX_TREE_NODES = 64;
@@ -14,9 +15,9 @@ const SUMMARY_TIMEOUT_MS = 4000;
 const RUNNING_SUMMARY_TTL_MS = 12000;
 const SUMMARY_CACHE_MAX = 256;
 const SUMMARY_FAILURE_RETRY_MS = 10 * 60 * 1000;
-// What the daemon answers when the child's agent record or provider session is gone.
-const LOST_SESSION_PATTERN = /^(?:Agent|Session) not found: /;
-// Newest summary request per node key: only its answer may set the lost-session backoff.
+// Consecutive error answers for an unchanged child before its summary fetch backs off.
+const SUMMARY_FAILURE_STRIKES = 2;
+// Newest summary request per node key: only its answer may set the error backoff.
 const latestSummaryRequest = new Map();
 let summaryRequestSeq = 0;
 const HOST_CONNECT_TIMEOUT_MS = 8000;
@@ -443,9 +444,11 @@ export async function queryDescendants({
         latestSummaryRequest.delete(node.key);
         continue;
       }
-      // A child whose session is gone is refetched at most every SUMMARY_FAILURE_RETRY_MS until it changes.
+      // After SUMMARY_FAILURE_STRIKES error answers from the daemon (session gone, archived provider session, provider
+      // failure), an unchanged child is refetched at most every SUMMARY_FAILURE_RETRY_MS.
       const failure = cached?.failure;
-      if (failure && node.status !== 'running' && failure.updatedAt === node.updatedAt && failure.status === node.status
+      if (failure && failure.count >= SUMMARY_FAILURE_STRIKES && node.status !== 'running'
+        && failure.updatedAt === node.updatedAt && failure.status === node.status
         && now - failure.at < SUMMARY_FAILURE_RETRY_MS) {
         node.summary = cached.summary ?? null;
         node.summaryKind = cached.summaryKind ?? null;
@@ -472,15 +475,22 @@ export async function queryDescendants({
         const tracked = rpc.then(
           page => {
             node.host.recordTimelineSuccess?.(node.agentId, 'summary');
-            settleLatest();
+            const current = summaryCache.get(node.key);
+            if (settleLatest() && current?.failure) {
+              const cleared = {...current};
+              delete cleared.failure;
+              summaryCache.set(node.key, cleared);
+            }
             return page;
           },
           error => {
             node.host.recordTimelineError?.(node.agentId, updatedAt, error, {scope: 'summary', epoch: attemptEpoch});
-            if (settleLatest() && node.status !== 'running' && LOST_SESSION_PATTERN.test(String(error?.message ?? error))) {
+            if (settleLatest() && node.status !== 'running' && isTimelineAnsweredError(error, node.host.connected)) {
               const current = summaryCache.get(node.key);
+              const prev = current?.failure;
+              const count = prev && prev.updatedAt === node.updatedAt && prev.status === node.status ? prev.count + 1 : 1;
               summaryCache.delete(node.key);
-              summaryCache.set(node.key, {...current, failure: {updatedAt: node.updatedAt, status: node.status, at: Date.now()}});
+              summaryCache.set(node.key, {...current, failure: {updatedAt: node.updatedAt, status: node.status, at: Date.now(), count}});
               while (summaryCache.size > SUMMARY_CACHE_MAX) summaryCache.delete(summaryCache.keys().next().value);
             }
             throw error;

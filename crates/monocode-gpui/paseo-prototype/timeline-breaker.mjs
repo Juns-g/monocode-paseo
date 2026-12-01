@@ -7,6 +7,8 @@ export const TIMELINE_BREAKER_WINDOW_MS=2*60*1000;
 const UNSENT_PATTERN=/Transport not connected|Connection lost before message could be sent/i;
 const TIMEOUT_PATTERN=/timed out|timeout/i;
 const DISCONNECT_PATTERN=/Transport closed|Connection lost|Host channel closed|ECONNRESET|socket hang up|connection closed|DAEMON_UNREACHABLE/i;
+// Raised by the SDK client or its transport while it closes; the daemon never answered.
+const CLIENT_GONE_PATTERN=/WebSocket not open|WebSocket closed while draining|Daemon client (?:closed|is disposed)|Host route failed|Logical output queue exceeded/i;
 
 function recordKey(agentId,scope='tail'){
   return scope==='tail'?agentId:`${agentId}\0${scope}`;
@@ -25,6 +27,16 @@ export function isTimelineDisconnectError(error,connected=true){
   if(error.code==='DAEMON_CONNECTION_LOST'||error.code==='DAEMON_UNREACHABLE')return true;
   if(DISCONNECT_PATTERN.test(message))return true;
   return !connected;
+}
+
+/** True when the request reached the daemon and it answered with an error (agent or session gone, provider failure),
+ *  as opposed to a disconnect, an unsent request, a closing client or a timeout. */
+export function isTimelineAnsweredError(error,connected=true){
+  if(!error||!connected)return false;
+  if(error.name==='DaemonConnectionError'||error.code==='host_offline'||String(error.code??'').startsWith('DAEMON_'))return false;
+  const message=String(error.message??error);
+  return !(UNSENT_PATTERN.test(message)||TIMEOUT_PATTERN.test(message)||DISCONNECT_PATTERN.test(message)
+    ||CLIENT_GONE_PATTERN.test(message));
 }
 
 export class TimelineBreaker {

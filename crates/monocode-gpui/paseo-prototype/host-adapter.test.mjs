@@ -1731,7 +1731,7 @@ test('paseo.descendants skips timeline summary fetch for tripped child agents',a
     assert.equal(fetched.includes('poisoned'),false);
   }finally{f.close();}
 });
-test('paseo.descendants backs off summary fetch for a child whose session is gone, including answers after the timeout',async t=>{
+test('paseo.descendants backs off summary fetch for a child whose timeline the daemon keeps answering with an error',async t=>{
   const f=fixture();
   const realNow=Date.now;
   let clock=realNow();
@@ -1745,37 +1745,54 @@ test('paseo.descendants backs off summary fetch for a child whose session is gon
     const fetched=[];
     let failWith=null;
     const done={agent:lost,epoch:'e',hasOlder:false,entries:[{seqStart:1,seqEnd:1,timestamp:'2026-10-25T00:00:01Z',item:{type:'assistant_message',text:'Done'}}]};
-    f.client.fetchAgentTimeline=async id=>{fetched.push(id);if(failWith)throw new Error(failWith);return done;};
+    f.client.fetchAgentTimeline=async id=>{fetched.push(id);if(failWith)throw typeof failWith==='string'?new Error(failWith):failWith;return done;};
     const lostFetches=()=>fetched.filter(id=>id==='lost').length;
     const poll=async()=>(await f.host.request('paseo.descendants',{sessionId:'root',includeSummaries:true})).result.children.find(n=>n.agentId==='lost');
-    const update=async stamp=>{agents[1]={...agents[1],updatedAt:stamp};await f.host.directory(true);};
+    let minute=0;
+    const update=async()=>{agents[1]={...agents[1],updatedAt:new Date(Date.UTC(2026,9,25,1,++minute)).toISOString()};await f.host.directory(true);};
     await f.host.directory();
     assert.equal((await poll()).summary,'Done');
-    // The child changes and its session is gone: one fetch, then the old summary is kept without refetching.
+    // The child changes and its session is gone: after two error answers the old summary is kept without refetching.
     failWith='Session not found: lost-session';
-    await update('2026-10-25T00:05:00Z');
+    await update();
     assert.equal((await poll()).summary,'Done');
     assert.equal((await poll()).summary,'Done');
-    assert.equal(lostFetches(),2);
+    assert.equal((await poll()).summary,'Done');
+    assert.equal(lostFetches(),3);
     assert.equal(f.host.isTimelineTripped('lost',agents[1].updatedAt,'summary'),false);
     clock+=599999;
     await poll();
-    assert.equal(lostFetches(),2);
-    clock+=1;
-    await poll();
     assert.equal(lostFetches(),3);
-    // Requests that never reached the daemon, and other "not found" errors such as a provider binary missing during an
-    // upgrade, keep retrying every poll.
-    failWith='Transport not connected (status: disconnected)';
-    await update('2026-10-25T00:10:00Z');
+    clock+=1;
     await poll();await poll();
-    assert.equal(lostFetches(),5);
-    failWith='Codex binary not found. Install the Codex CLI and ensure it is available in your shell PATH.';
-    await update('2026-10-25T00:12:00Z');
-    await poll();await poll();
-    assert.equal(lostFetches(),7);
-    // A "not found" answer that arrives after the 4s summary timeout still backs off.
-    await update('2026-10-25T00:15:00Z');
+    assert.equal(lostFetches(),4);
+    // A single error answer does not back off: the next poll fetches again and shows the summary.
+    await update();
+    failWith='Internal error: Internal error';
+    await poll();
+    failWith=null;
+    assert.equal((await poll()).summary,'Done');
+    assert.equal(lostFetches(),6);
+    // Failures without the daemon's answer keep retrying every poll.
+    for(const error of ['Transport not connected (status: disconnected)','WebSocket not open (readyState=2)','Daemon client closed',
+      'Logical output queue exceeded its byte limit',
+      Object.assign(new Error('fetch_agent_timeline_request failed'),{code:'DAEMON_REQUEST_TIMEOUT'}),
+      Object.assign(new Error('Host srv_remote is offline'),{code:'host_offline'})]){
+      failWith=error;
+      await update();
+      const before=lostFetches();
+      await poll();await poll();await poll();
+      assert.equal(lostFetches(),before+3,String(error.message??error));
+    }
+    // Any other error the daemon answers backs off too, e.g. an archived provider session.
+    failWith='session lost-session is archived. Run `codex unarchive lost-session` to unarchive it first.';
+    await update();
+    let before=lostFetches();
+    await poll();await poll();await poll();
+    assert.equal(lostFetches(),before+2);
+    // An answer that arrives after the 4s summary timeout counts as well.
+    await update();
+    before=lostFetches();
     let rejectLate=null,started=null;
     f.client.fetchAgentTimeline=id=>{fetched.push(id);started?.();return new Promise((_,reject)=>{rejectLate=reject;});};
     t.mock.timers.enable({apis:['setTimeout']});
@@ -1789,11 +1806,11 @@ test('paseo.descendants backs off summary fetch for a child whose session is gon
     rejectLate(new Error('Session not found: lost-session'));
     await new Promise(r=>setImmediate(r));
     f.client.fetchAgentTimeline=async id=>{fetched.push(id);throw new Error('Session not found: lost-session');};
-    await poll();
-    assert.equal(lostFetches(),8);
+    await poll();await poll();
+    assert.equal(lostFetches(),before+2);
   }finally{Date.now=realNow;f.close();}
 });
-test('paseo.descendants ignores lost-session answers from superseded summary requests',async t=>{
+test('paseo.descendants only counts error answers from the newest summary request',async t=>{
   const f=fixture();
   try{
     const root={...f.a,id:'root',title:'Root'};
@@ -1802,12 +1819,13 @@ test('paseo.descendants ignores lost-session answers from superseded summary req
     f.client.fetchAgentHistory=async()=>({entries:agents.map(agent=>({...f.e,agent})),pageInfo:{nextCursor:null}});
     f.client.fetchAgent=async id=>({agent:agents.find(a=>a.id===id)});
     const done={agent:lost,epoch:'e',hasOlder:false,entries:[{seqStart:1,seqEnd:1,timestamp:'2026-10-25T00:00:01Z',item:{type:'assistant_message',text:'Done'}}]};
-    const fetched=[],pending=[];
-    let hang=false,started=null;
+    const pending=[];
+    let mode='ok',started=null;
     f.client.fetchAgentTimeline=id=>{
       if(id!=='lost')return Promise.resolve({...done,agent:agents.find(a=>a.id===id)});
-      fetched.push(id);started?.();
-      return hang?new Promise((resolve,reject)=>{pending.push({resolve,reject});}):Promise.resolve(done);
+      started?.();
+      if(mode==='hang')return new Promise((resolve,reject)=>{pending.push({resolve,reject});});
+      return mode==='fail'?Promise.reject(new Error('Internal error: Internal error')):Promise.resolve(done);
     };
     const poll=()=>f.host.request('paseo.descendants',{sessionId:'root',includeSummaries:true});
     const timedOutPoll=async()=>{
@@ -1822,44 +1840,49 @@ test('paseo.descendants ignores lost-session answers from superseded summary req
     };
     const flush=()=>new Promise(r=>setImmediate(r));
     const update=async stamp=>{agents[1]={...agents[1],updatedAt:stamp};await f.host.directory(true);};
+    const lostFailure=()=>[...f.host.descendantSummaryCache.entries()].find(([key])=>key.includes('lost'))?.[1]?.failure;
     await f.host.directory();
-    // A and B both time out; A's late "not found" arrives after B was sent, then B succeeds.
+    // A and B both time out; B succeeds late, then A's late error answer arrives.
     await update('2026-10-25T00:05:00Z');
-    hang=true;
+    mode='hang';
     await timedOutPoll();
     await timedOutPoll();
-    pending[0].reject(new Error('Session not found: lost-session'));
     pending[1].resolve(done);
     await flush();
-    hang=false;
-    await poll();
-    assert.equal(fetched.length,3);
-    // A starts with no cached summary and times out, B succeeds and its entry is evicted, then A's late "not found" arrives.
+    pending[0].reject(new Error('Session not found: lost-session'));
+    await flush();
+    assert.equal(lostFailure(),undefined);
+    // A starts with no cached summary and times out, B succeeds and its entry is evicted, then A's late answer arrives.
     await update('2026-10-25T00:10:00Z');
     f.host.descendantSummaryCache.clear();
-    hang=true;
     await timedOutPoll();
-    hang=false;
+    mode='ok';
     await poll();
     f.host.descendantSummaryCache.clear();
     pending[2].reject(new Error('Session not found: lost-session'));
     await flush();
-    await poll();
-    assert.equal(fetched.length,6);
-    // A times out, a pending-permission summary replaces the entry, the permission is answered, then A's late "not found" arrives.
+    assert.equal(lostFailure(),undefined);
+    // A times out, a pending-permission summary replaces the entry, then A's late answer arrives.
     await update('2026-10-25T00:15:00Z');
-    hang=true;
+    mode='hang';
     await timedOutPoll();
-    hang=false;
     agents[1]={...agents[1],pendingPermissions:[{id:'p1',title:'Run tool'}]};
     await f.host.directory(true);
     await poll();
-    agents[1]={...agents[1],pendingPermissions:[]};
-    await f.host.directory(true);
     pending[3].reject(new Error('Session not found: lost-session'));
     await flush();
+    assert.equal(lostFailure(),undefined);
+    // A late success of the newest request clears an earlier error answer.
+    agents[1]={...agents[1],pendingPermissions:[]};
+    await update('2026-10-25T00:20:00Z');
+    mode='fail';
     await poll();
-    assert.equal(fetched.length,8);
+    assert.equal(lostFailure()?.count,1);
+    mode='hang';
+    await timedOutPoll();
+    pending[4].resolve(done);
+    await flush();
+    assert.equal(lostFailure(),undefined);
   }finally{f.close();}
 });
 test('timeline circuit breaker regression: timeouts do not trip, overlapping drop counts once, historyBefore strike survives healthy tail, evicted sub releases, and close does not record strikes',async()=>{
