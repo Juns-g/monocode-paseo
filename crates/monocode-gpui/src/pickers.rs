@@ -360,6 +360,52 @@ mod model_label_tests {
     }
 
     #[gpui::test]
+    fn filtered_remote_catalog_refresh_keeps_pick_and_clamps_removed_rows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, picks, _events) = rendered_picker(
+            cx,
+            Kind::Codex,
+            "remote://env/work",
+            &["model-b", "model-c"],
+        );
+        window
+            .update(cx, |list, _, cx| {
+                list.search
+                    .update(cx, |field, _| field.content = "model-".into());
+                list.highlighted = 1;
+                for ids in [&["model-a", "model-b", "model-c"][..], &["model-b"], &[]] {
+                    let models = ids
+                        .iter()
+                        .map(|&id| Model {
+                            id: id.into(),
+                            name: id.into(),
+                            ..Default::default()
+                        })
+                        .collect();
+                    list.apply_remote_catalog(
+                        catalog::RemoteCatalog {
+                            providers: vec![Kind::Codex],
+                            models: [(Kind::Codex, models)].into(),
+                            errors: Default::default(),
+                        },
+                        cx,
+                    );
+                    list.pick(list.highlighted, cx);
+                }
+                assert_eq!(list.highlighted, 0);
+            })
+            .unwrap();
+        assert_eq!(
+            *picks.borrow(),
+            vec![
+                ("codex", Some("model-c".into())),
+                ("codex", Some("model-b".into()))
+            ]
+        );
+    }
+
+    #[gpui::test]
     fn every_favorite_row_has_a_star(cx: &mut gpui::TestAppContext) {
         let prefs = crate::settings::Preferences {
             favorite_models: vec![
@@ -539,11 +585,12 @@ impl ModelList {
                 monocode_core::catalog::cached_full_remote_catalog(&project)
         {
             let has_errors = !catalog.errors.is_empty();
-            list.apply_remote_catalog(catalog);
+            list.apply_remote_catalog(catalog, cx);
             should_discover = false;
             silent_refresh = stale || has_errors;
+        } else {
+            list.highlighted = list.current_index(cx);
         }
-        list.highlighted = list.current_index(cx);
         list.probe_installed(cx);
         if should_discover {
             list.discover(
@@ -668,7 +715,11 @@ impl ModelList {
         })
         .detach();
     }
-    fn apply_remote_catalog(&mut self, catalog: monocode_core::catalog::RemoteCatalog) {
+    fn apply_remote_catalog(&mut self, catalog: catalog::RemoteCatalog, cx: &gpui::App) {
+        let filtered = !self.query(cx).is_empty();
+        let previous = filtered
+            .then(|| self.entries(cx).into_iter().nth(self.highlighted))
+            .flatten();
         self.missing = Kind::ALL
             .into_iter()
             .filter(|kind| !catalog.providers.contains(kind))
@@ -682,6 +733,18 @@ impl ModelList {
         {
             self.tab = ModelTab::Harness(self.provider);
         }
+        self.highlighted = if filtered {
+            let entries = self.entries(cx);
+            previous
+                .and_then(|old| {
+                    entries.iter().position(|entry| {
+                        entry.kind == old.kind && entry.id == old.id && entry.preset == old.preset
+                    })
+                })
+                .unwrap_or_else(|| self.highlighted.min(entries.len().saturating_sub(1)))
+        } else {
+            self.current_index(cx)
+        };
     }
     fn refresh_remote_catalog_silent(&mut self, cx: &mut Context<Self>) {
         if cfg!(test) {
@@ -696,10 +759,7 @@ impl ModelList {
         cx.spawn(async move |this, cx| {
             if let Ok(catalog) = work.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.apply_remote_catalog(catalog);
-                    if this.query(cx).is_empty() {
-                        this.highlighted = this.current_index(cx);
-                    }
+                    this.apply_remote_catalog(catalog, cx);
                     cx.notify();
                 });
             }
@@ -720,15 +780,15 @@ impl ModelList {
                 let _ = this.update(cx, |this, cx| {
                     this.loading.clear();
                     match result {
-                        Ok(catalog) => this.apply_remote_catalog(catalog),
+                        Ok(catalog) => this.apply_remote_catalog(catalog, cx),
                         Err(error) => {
                             this.errors = Kind::ALL
                                 .into_iter()
                                 .map(|kind| (kind, error.clone()))
                                 .collect();
+                            this.highlighted = this.current_index(cx);
                         }
                     }
-                    this.highlighted = this.current_index(cx);
                     cx.notify();
                 });
             })
