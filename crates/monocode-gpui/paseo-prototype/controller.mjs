@@ -158,7 +158,7 @@ export class Controller {
       const found=await this.client.fetchAgent(c.agentId);this.target(c);
       if(found?.agent.id!==c.agentId)throw Error('Exact agent ID required');
       const supportsQueue=this.client.getLastServerInfoMessage()?.features?.nonAgentMessageQueue===true;
-      const behavior=c.activeTurnBehavior??(supportsQueue?'queue':'interrupt');
+      const behavior=c.activeTurnBehavior??'interrupt';
       if(!['interrupt','steer','queue'].includes(behavior))throw Error('Unsupported send behavior');
       if(behavior==='steer'){
         if(!c.turnId)throw Error('Steer requires an observed turn');

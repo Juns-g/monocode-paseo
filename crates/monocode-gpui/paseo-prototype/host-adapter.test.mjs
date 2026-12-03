@@ -1058,10 +1058,171 @@ test('Paseo >= 0.18.2 hosts stream image attachments via uploadFile with role=im
     id:'a',
     text:'check this',
     messageId:'img-chunked',
-    activeTurnBehavior:'queue',
+    activeTurnBehavior:'interrupt',
     attachments:[{type:'uploaded_file',id:'u-img',fileName:'shot.png',mimeType:'image/png',size:PNG.length,path:'/paseo/uploads/u-img/shot.png',role:'image'}],
   }]);
   f.close();
+});
+test('Paseo 0.18.1 normal send and new-chat create+send immediately observe running status and user_message without vanishing',async()=>{
+  const f=fixture();
+  try{
+    const dir=f.directory;
+    f.a.cwd=dir;f.e.project.checkout.cwd=dir;
+    const agents=new Map([['a',{...f.a}]]);
+    const timelines=new Map([['a',[
+      {seqStart:1,seqEnd:1,timestamp:'2026-10-25T00:00:00Z',item:{type:'user_message',text:'Earlier question'}},
+      {seqStart:2,seqEnd:2,timestamp:'2026-10-25T00:00:03Z',item:{type:'assistant_message',text:'Earlier reply'}},
+    ]]]);
+    f.client.getLastServerInfoMessage=()=>({serverId:SERVER,version:'0.18.1',features:{nonAgentMessageQueue:true,usageReportUpdates:true}});
+    f.client.listAvailableProviders=async()=>({providers:[{provider:'claude',available:true}]});
+    f.client.listProviderModels=async()=>({models:[{provider:'claude',id:'opus',label:'Opus'}]});
+    f.client.listProviderFeatures=async()=>({features:[]});
+    f.client.listProviderModes=async()=>({modes:[{id:'bypassPermissions',label:'Full'}]});
+    f.client.createWorkspace=async()=>({workspace:{id:'w-new',name:'New chat',title:'New chat',workspaceKind:'directory',workspaceDirectory:dir}});
+    f.client.createAgent=async({agentId,workspaceId,config})=>{
+      const created={id:agentId,provider:config.provider,cwd:config.cwd,workspaceId,status:'idle',model:config.model,updatedAt:'2026-12-02T07:57:59Z',createdAt:'2026-12-02T07:57:59Z',pendingPermissions:[],activeTurn:null};
+      agents.set(agentId,created);timelines.set(agentId,[]);
+      return created;
+    };
+    f.client.fetchAgent=async id=>agents.has(id)?{agent:structuredClone(agents.get(id))}:null;
+    f.client.fetchAgentTimeline=async id=>({agent:structuredClone(agents.get(id)),epoch:'e',hasOlder:false,entries:structuredClone(timelines.get(id)??[])});
+    // Faithful Paseo 0.18.1 semantics: activeTurnBehavior==='queue' returns immediately before turn start/timeline write;
+    // 'interrupt' awaits turn start so lifecycle==='running' and user_message are visible before returning.
+    f.client.sendAgentMessage=async(id,text,o)=>{
+      if(o.activeTurnBehavior==='queue')return {deliveryStatus:'queued',activeTurnBehavior:'queue'};
+      const ag=agents.get(id);
+      ag.status='running';ag.activeTurn={turnId:`turn-${o.messageId}`};ag.updatedAt='2026-12-02T07:58:00Z';
+      const list=timelines.get(id)??[];
+      const seq=(list.at(-1)?.seqEnd??0)+1;
+      list.push({seqStart:seq,seqEnd:seq,timestamp:'2026-12-02T07:58:00Z',item:{type:'user_message',text,clientMessageId:o.messageId}});
+      timelines.set(id,list);
+      return {};
+    };
+    await f.host.directory(true);
+    // 1. Existing conversation normal send -> immediate sessions.sync must see running + user_message.
+    await f.host.command({type:'send',sessionId:'a',commandId:'send-existing',text:'Hello existing'});
+    const existingSync=(await f.host.request('sessions.sync',{sessionId:'a'})).result;
+    assert.equal(existingSync.kind,'snapshot');
+    assert.equal(existingSync.value.status,'running');
+    assert.equal(existingSync.value.session.blocks.at(-1).role,'user');
+    assert.equal(existingSync.value.session.blocks.at(-1).text,'Hello existing');
+    // 2. New conversation create + send -> immediate sessions.sync must see running + first user_message (not empty []).
+    const created=await f.host.command({type:'create',commandId:'create-new',projectId:`paseo:${dir}`,harness:'claude',model:'claude:opus',firstAgentContext:{prompt:'Hello new chat',attachments:[]}});
+    await f.host.command({type:'send',sessionId:created.sessionId,commandId:'send-new',text:'Hello new chat'});
+    const newSync=(await f.host.request('sessions.sync',{sessionId:created.sessionId})).result;
+    assert.equal(newSync.kind,'snapshot');
+    assert.equal(newSync.value.status,'running');
+    assert.equal(newSync.value.session.blocks.length,1);
+    assert.equal(newSync.value.session.blocks[0].role,'user');
+    assert.equal(newSync.value.session.blocks[0].text,'Hello new chat');
+  }finally{f.close();}
+});
+test('create bumps directoryGeneration and refreshes status so an in-flight pre-create directory refresh cannot erase the newly created agent',async()=>{
+  const f=fixture();
+  try{
+    const dir=f.directory;
+    f.a.cwd=dir;f.e.project.checkout.cwd=dir;f.a.requiresAttention=true;f.a.attentionReason='finished';
+    await f.host.directory(true);
+    assert.equal(f.host.entries.get('a').paseoBucket,'attention');
+    f.client.listAvailableProviders=async()=>({providers:[{provider:'claude',available:true}]});
+    f.client.listProviderModels=async()=>({models:[{provider:'claude',id:'opus',label:'Opus'}]});
+    f.client.listProviderFeatures=async()=>({features:[]});
+    f.client.listProviderModes=async()=>({modes:[{id:'bypassPermissions',label:'Full'}]});
+    let createdAgent=null;
+    f.client.createAgent=async({agentId,workspaceId,config})=>{
+      createdAgent={id:agentId,provider:config.provider,cwd:config.cwd,workspaceId,status:'idle',model:config.model,updatedAt:'2026-12-02T07:58:00Z',createdAt:'2026-12-02T07:58:00Z',pendingPermissions:[],activeTurn:null};
+      return createdAgent;
+    };
+    // Interleave: create() passes its pre-flight directory(), then a stale directory() starts during createWorkspace
+    // and finishes AFTER create() inserts the new agent into this.entries.
+    let releaseWork,workEnteredResolve;
+    const workGate=new Promise(r=>{releaseWork=r;});
+    const workEntered=new Promise(r=>{workEnteredResolve=r;});
+    let inFlightStale=null;
+    let historyCalls=0;
+    f.client.fetchAgentHistory=async()=>{
+      historyCalls++;
+      if(historyCalls===1){
+        workEnteredResolve();
+        await workGate;
+        return {entries:[f.e],pageInfo:{nextCursor:null}};
+      }
+      return {entries:[f.e,{agent:createdAgent,project:{projectKey:'p',projectName:'Synthetic',workspaceName:'Race chat',checkout:{cwd:dir,currentBranch:'main'}}}],pageInfo:{nextCursor:null}};
+    };
+    f.client.createWorkspace=async()=>{
+      f.host.directoryAt=0;
+      inFlightStale=f.host.directory(false);
+      await workEntered;
+      return {workspace:{id:'w-race',name:'Race chat',title:'Race chat',workspaceKind:'directory',workspaceDirectory:dir}};
+    };
+    const receipt=await f.host.command({type:'create',commandId:'create-race',projectId:`paseo:${dir}`,harness:'claude',model:'claude:opus'});
+    assert.ok(f.host.entries.has(receipt.sessionId),'created agent present right after create()');
+    assert.notEqual(f.host.entries.get(receipt.sessionId).paseoBucket,'attention','created agent must compute its own bucket instead of inheriting template attention');
+    // Stale pre-create directory completes after create() returned: MUST NOT wipe out the new agent!
+    releaseWork();
+    await inFlightStale;
+    assert.ok(f.host.entries.has(receipt.sessionId),'stale pre-create directory must not erase created agent');
+    const list=(await f.host.request('sessions.list',{projectId:`paseo:${dir}`})).result;
+    assert.ok(list.some(item=>item.id===receipt.sessionId),'sessions.list must include newly created agent');
+    // Same-workspace create immediately links paseoParentAgentId to workspace anchor (matching full directory()).
+    const sibling=await f.host.command({type:'create',commandId:'create-sibling',projectId:`paseo:${dir}`,workspaceId:'w',harness:'claude',model:'claude:opus'});
+    assert.equal(f.host.entries.get(sibling.sessionId).paseoWorkspaceAnchorId,'a');
+    assert.equal(f.host.entries.get(sibling.sessionId).paseoParentAgentId,'a');
+  }finally{f.close();}
+});
+test('pre-send in-flight sessions.sync on a cold cache cannot overwrite a post-send message with a higher-revision stale snapshot',async()=>{
+  const f=fixture();
+  try{
+    const dir=f.directory;
+    f.a.cwd=dir;f.e.project.checkout.cwd=dir;
+    const agent={...f.a,status:'idle',activeTurn:null};
+    const entries=[];
+    f.client.fetchAgent=async()=>({agent:structuredClone(agent)});
+    let releasePreSend,preSendStarted;
+    const preSendGate=new Promise(r=>{releasePreSend=r;});
+    const preSendEntered=new Promise(r=>{preSendStarted=r;});
+    let timelineCalls=0;
+    f.client.fetchAgentTimeline=async()=>{
+      timelineCalls++;
+      if(timelineCalls===1){
+        preSendStarted();
+        await preSendGate;
+        // Pre-send stale timeline has 0 messages.
+        return {agent:{...agent,status:'idle',activeTurn:null},epoch:'e',hasOlder:false,entries:[]};
+      }
+      return {agent:structuredClone(agent),epoch:'e',hasOlder:false,entries:structuredClone(entries)};
+    };
+    f.client.sendAgentMessage=async(id,text,o)=>{
+      agent.status='running';agent.activeTurn={turnId:`t-${o.messageId}`};
+      entries.push({seqStart:1,seqEnd:1,timestamp:'2026-12-02T07:58:00Z',item:{type:'user_message',text,clientMessageId:o.messageId}});
+      return {};
+    };
+    await f.host.directory(true);
+    // Cold history cache: start pre-send sessions.sync and pause inside fetchAgentTimeline.
+    const preSendSync=f.host.request('sessions.sync',{sessionId:'a'});
+    await preSendEntered;
+    // User sends message while pre-send sync is still in flight; then post-send sync runs.
+    await f.host.command({type:'send',sessionId:'a',commandId:'msg-race',text:'Do not vanish'});
+    const postSendSync=f.host.request('sessions.sync',{sessionId:'a'});
+    releasePreSend();
+    const [r1,r2]=await Promise.all([preSendSync,postSendSync]);
+    assert.equal(r1.result.value.status,'running');
+    assert.equal(r1.result.value.session.blocks.length,1);
+    assert.equal(r1.result.value.session.blocks[0].text,'Do not vanish');
+    assert.equal(r2.result.value.status,'running');
+    assert.equal(r2.result.value.session.blocks.length,1);
+    assert.equal(r2.result.value.session.blocks[0].text,'Do not vanish');
+    // If mutations keep landing across all 3 retry attempts, reject instead of committing stale idle rows.
+    const revBefore=r2.result.value.revision;
+    f.host.invalidate();
+    f.client.fetchAgentTimeline=async()=>{
+      f.host.invalidate();
+      return {agent:{...agent,status:'idle',activeTurn:null},epoch:'e',hasOlder:false,entries:[]};
+    };
+    await assert.rejects(f.host.request('sessions.sync',{sessionId:'a'}),/History changed while syncing/);
+    assert.equal(f.host.histories.get('a').snapshot.revision,revBefore);
+    assert.equal(f.host.histories.get('a').snapshot.session.blocks.length,1);
+  }finally{f.close();}
 });
 }
 
