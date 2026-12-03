@@ -258,19 +258,16 @@ fn decode_target(
 ) -> Result<DecodedImage, String> {
     let (bytes, mime) = load_target_bytes(target)?;
     if mime != "image/svg+xml" {
-        monocode_core::composer::validate_image_dimensions(&bytes)?;
-        if let Ok(pixels) = monocode_core::composer::fit_bgra(&bytes, MAX_DECODE_SIDE) {
-            let (width, height) = pixels.dimensions();
-            let render = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
-            return Ok(DecodedImage {
-                render,
-                width,
-                height,
-            });
-        }
+        let pixels = monocode_core::composer::fit_bgra(&bytes, MAX_DECODE_SIDE)?;
+        let (width, height) = pixels.dimensions();
+        let render = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+        return Ok(DecodedImage {
+            render,
+            width,
+            height,
+        });
     }
-    let format = ImageFormat::from_mime_type(&mime).unwrap_or(ImageFormat::Png);
-    let render = Image::from_bytes(format, bytes)
+    let render = Image::from_bytes(ImageFormat::Svg, bytes)
         .to_image_data(renderer.clone())
         .map_err(|error| error.to_string())?;
     let size = render.size(0);
@@ -669,5 +666,44 @@ mod tests {
         assert_eq!(display_size(2612, 1002), (560., 215.));
         assert_eq!(display_size(1170, 2532), (166., 360.));
         assert_eq!(display_size(32, 32), (32., 32.));
+    }
+
+    #[test]
+    fn fit_bgra_rejects_high_bit_depth_png_exceeding_alloc_limit() {
+        // 8000x7500 = 60M pixels (under MAX_DECODE_PIXELS=64M), but 16-bit RGBA
+        // needs 480 MB > max_alloc (256 MB). Start from a valid 1x1 16-bit RGBA
+        // PNG and patch IHDR width/height + CRC32.
+        let mut png = Vec::new();
+        image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_pixel(
+            1,
+            1,
+            image::Rgba([0, 0, 0, u16::MAX]),
+        )
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+        png[16..20].copy_from_slice(&8000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&7500u32.to_be_bytes());
+        let mut crc: u32 = 0xffff_ffff;
+        for &byte in &png[12..29] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc ^= 0xffff_ffff;
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(
+            monocode_core::composer::validate_image_dimensions(&png).unwrap(),
+            Some((8000, 7500))
+        );
+        let err = monocode_core::composer::fit_bgra(&png, MAX_DECODE_SIDE).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("memory") || err.to_ascii_lowercase().contains("limit"),
+            "expected allocation limit error, got: {err}"
+        );
     }
 }

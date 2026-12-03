@@ -239,12 +239,26 @@ pub fn decode_image_data(data: &str) -> Result<Vec<u8>, String> {
             }
             return Ok(bytes);
         }
-        if payload.len() as u64 > MAX_EMBED_BYTES.div_ceil(3) * 4 {
-            return Err("Image is larger than 20 MB.".into());
-        }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(payload)
-            .map_err(|error| error.to_string())?;
+        let max_b64 = MAX_EMBED_BYTES.div_ceil(3) * 4;
+        let bytes = if payload.contains('%') {
+            if payload.len() as u64 > max_b64.saturating_mul(3) {
+                return Err("Image is larger than 20 MB.".into());
+            }
+            let unescaped = percent_decode_bytes(payload);
+            if unescaped.len() as u64 > max_b64 {
+                return Err("Image is larger than 20 MB.".into());
+            }
+            base64::engine::general_purpose::STANDARD
+                .decode(&unescaped)
+                .map_err(|error| error.to_string())?
+        } else {
+            if payload.len() as u64 > max_b64 {
+                return Err("Image is larger than 20 MB.".into());
+            }
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .map_err(|error| error.to_string())?
+        };
         if bytes.len() as u64 > MAX_EMBED_BYTES {
             return Err("Image is larger than 20 MB.".into());
         }
@@ -520,6 +534,10 @@ mod tests {
         assert_eq!(
             decode_image_data("data:image/png;base64,YWJj").unwrap(),
             b"abc"
+        );
+        assert_eq!(
+            decode_image_data("data:image/png;base64,YWI%3D").unwrap(),
+            b"ab"
         );
         assert_eq!(decode_image_data("YWJj").unwrap(), b"abc");
     }

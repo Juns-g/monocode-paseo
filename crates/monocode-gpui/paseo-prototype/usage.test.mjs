@@ -138,3 +138,17 @@ test('a slower earlier fetch cannot roll back the newer usage snapshot',async()=
   assert.deepEqual(await older,latest);
   assert.deepEqual((await tracker.get(client,{},T0+2)).sources,latest.sources);
 });
+
+test('forceRefresh never rolls back a newer live pushed report to an older fetchedAt',async()=>{
+  const tracker=new PaseoUsageTracker();
+  const older={...entry('codex','c'),fetchedAt:new Date(T0-10_000).toISOString(),windows:[{id:'5h',label:'5h',percentUsed:20,resetAt:null}]};
+  const newer={...entry('codex','c'),fetchedAt:new Date(T0).toISOString(),windows:[{id:'5h',label:'5h',percentUsed:35,resetAt:null}]};
+  const client={
+    getLastServerInfoMessage:()=>({features:{usageReportUpdates:true}}),
+    observeEvents:()=>({subscribe(){}}),
+    listUsageReports:async()=>({reports:[older]}),
+  };
+  tracker.applyPushed(newer);
+  const {sources}=await tracker.get(client,{forceRefresh:true},T0+1);
+  assert.equal(sources[0].windows[0].percentUsed,35);
+});

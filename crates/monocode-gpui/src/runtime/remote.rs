@@ -149,23 +149,11 @@ pub(crate) fn host_model(provider: &str, model: Option<&str>) -> Result<String, 
 fn model_settings(provider: &str, settings: &Settings) -> HashMap<String, String> {
     monocode_core::remote::protocol::wire_model_settings(provider, settings)
 }
-/// Serializes command preparation with idle setting updates for this desktop
-/// session, while observation itself never holds an operation lock.
+/// Serializes command preparation with idle setting updates, draft renames,
+/// and deletion for this desktop session, while observation itself never holds
+/// an operation lock.
 fn operation_lock(store: &Database, id: i64) -> Arc<Mutex<()>> {
-    type Locks = Mutex<HashMap<(usize, i64), std::sync::Weak<Mutex<()>>>>;
-    static LOCKS: std::sync::OnceLock<Locks> = std::sync::OnceLock::new();
-    let mut locks = LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    locks.retain(|_, lock| lock.strong_count() > 0);
-    let key = (Arc::as_ptr(store) as usize, id);
-    if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
-        return lock;
-    }
-    let lock = Arc::new(Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    lock
+    monocode_core::store::Store::remote_mutation_lock(store, id)
 }
 fn configure_command(
     provider: &str,

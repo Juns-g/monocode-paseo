@@ -197,7 +197,7 @@ export class PaseoHost {
     this.timelineEpochSeq=0;
     this.closed=false;
     this.usage=new PaseoUsageTracker();
-    this.directoryAt=0;this.directoryRequests=0;this.directoryGeneration=0;this.mutationSeq=0;this.historyWork=new Map();this.connected=false;this.revision=Date.now();this.catalogs=new Map();this.icons=new Map();
+    this.directoryAt=0;this.directoryRequests=0;this.directoryGeneration=0;this.mutationSeq=0;this.agentMutations=new Map();this.historyWork=new Map();this.connected=false;this.revision=Date.now();this.catalogs=new Map();this.icons=new Map();
     this.pathCache=new Map();this.repoRootCache=new Map();this.imageCache=new Map();
   }
   capabilities(){return this.isRemoteHost?BASE_CAPABILITIES:CAPABILITIES;}
@@ -244,7 +244,15 @@ export class PaseoHost {
     this.clearing.set(agent.id,work);work.then(()=>{this.clearing.delete(agent.id);});
     let timer;try{await Promise.race([work,new Promise(done=>{timer=setTimeout(done,this.clearTimeoutMs);})]);}finally{clearTimeout(timer);}
   }
-  invalidate(){this.mutationSeq++;for(const h of this.histories.values()){h.dirty=true;h.generation=(h.generation??0)+1;}this.directoryAt=0;}
+  agentMutationSeq(id){return this.mutationSeq+(this.agentMutations.get(id)??0);}
+  bumpAgentMutation(id,invalidateDir=true){
+    this.agentMutations.set(id,(this.agentMutations.get(id)??0)+1);
+    const h=this.histories.get(id);
+    if(h){h.dirty=true;h.generation=(h.generation??0)+1;}
+    if(invalidateDir)this.directoryAt=0;
+    this.directoryGeneration++;
+  }
+  invalidate(){this.mutationSeq++;this.directoryGeneration++;for(const h of this.histories.values()){h.dirty=true;h.generation=(h.generation??0)+1;}this.directoryAt=0;}
   /** O(1) incremental handler for daemon `agent_status` broadcasts so active agent streaming
    *  never forces a 26-page full `fetchAgentHistory` directory rescan. */
   applyAgentStatus(message){
@@ -255,6 +263,9 @@ export class PaseoHost {
     if(!entry||entry.agent.workspaceId!==info.workspaceId){this.invalidate();return;}
     const archivedChanged=Boolean(entry.agent.archivedAt)!==Boolean(info.archivedAt);
     const titleChanged=entry.agent.title!==info.title;
+    const statusChanged=entry.agent.status!==info.status
+      ||(entry.agent.activeTurn?.turnId??null)!==(info.activeTurn?.turnId??null)
+      ||(entry.agent.pendingPermissions?.length??0)!==(info.pendingPermissions?.length??0);
     entry.agent=info;
     this.refreshEntryStatus(entry);
     if(archivedChanged){
@@ -265,7 +276,7 @@ export class PaseoHost {
     }
     const h=this.histories.get(id);
     if(h){h.dirty=true;h.generation=(h.generation??0)+1;}
-    if(archivedChanged||titleChanged)this.directoryGeneration++;
+    if(archivedChanged||titleChanged||statusChanged)this.directoryGeneration++;
   }
   async directory(force=false){
     this.identity();if(!force && Date.now()-this.directoryAt<2500)return;
@@ -411,7 +422,7 @@ export class PaseoHost {
     return null;
   }
   async history(id){
-    const minSeq=this.mutationSeq;
+    const minSeq=this.agentMutationSeq(id);
     while(true){
       const inflight=this.historyWork.get(id);
       if(!inflight)break;
@@ -419,7 +430,7 @@ export class PaseoHost {
       await inflight.catch(()=>{});
     }
     const work=this.loadHistory(id);
-    work.mutationSeq=this.mutationSeq;
+    work.mutationSeq=this.agentMutationSeq(id);
     this.historyWork.set(id,work);
     try{return await work;}finally{if(this.historyWork.get(id)===work)this.historyWork.delete(id);}
   }
@@ -450,7 +461,7 @@ export class PaseoHost {
   }
   async loadHistory(id){
     for(let attempt=0;attempt<3;attempt++){
-      const mutationSeq=this.mutationSeq;
+      const mutationSeq=this.agentMutationSeq(id);
       const entry=await this.target(id);let h=this.histories.get(id);
       if(!h){
         while(this.histories.size>=16){const [key,old]=this.histories.entries().next().value;old.subscription?.();old.subscription=null;this.histories.delete(key);}
@@ -461,7 +472,7 @@ export class PaseoHost {
       const tripped=this.timelineBreaker.state(id,updatedAt,'tail');
       const agentChanged=JSON.stringify(h.agent)!==JSON.stringify(entry.agent)||h.snapshot?.session.title!==summary(entry,entry.projectId).title;
       if(tripped){
-        if(this.mutationSeq!==mutationSeq){
+        if(this.agentMutationSeq(id)!==mutationSeq){
           h.dirty=true;
           if(attempt<2)continue;
           throw Error('History changed while syncing; retry');
@@ -515,7 +526,7 @@ export class PaseoHost {
       }
       // If a mutation (e.g. send/create/update) ran while this fetch was in flight,
       // never commit the pre-mutation agent/rows into a higher revision snapshot.
-      if(this.mutationSeq!==mutationSeq){
+      if(this.agentMutationSeq(id)!==mutationSeq){
         h.dirty=true;
         if(attempt<2)continue;
         throw Error('History changed while syncing; retry');
@@ -708,8 +719,7 @@ export class PaseoHost {
       this.entries.set(agent.id,createdEntry);
       this.recomputeWorkspaceLinks(agent.workspaceId??agent.id);
       this.refreshEntryStatus(createdEntry);
-      this.directoryGeneration++;
-      this.invalidate();
+      this.bumpAgentMutation(agent.id);
       return {commandId:c.commandId,sessionId:agent.id,revision:++this.revision,paseoCreated:true};
     });
   }
@@ -763,7 +773,7 @@ export class PaseoHost {
         const features=this.client.getLastServerInfoMessage()?.features;
         const useChunkedImageUpload=refs.length>0
           &&typeof this.client.uploadFile==='function'
-          &&(features?.nonAgentMessageQueue===true||features?.usageReportUpdates===true);
+          &&features?.uploadedImageAttachments===true;
         const uploadedAttachments=useChunkedImageUpload
           ?await this.attachments.uploadToPaseo(this.client,refs)
           :[];
@@ -810,7 +820,7 @@ export class PaseoHost {
         this.identity();await this.client.respondToPermissionAndWait(agent.id,request.id,response);
       }else throw Error('此操作暂不支持，请在 Paseo 完成。');
       this.timelineBreaker.clear(agent.id);
-      this.invalidate();return {commandId:c.commandId,sessionId:agent.id,revision:this.revision};
+      this.bumpAgentMutation(agent.id);return {commandId:c.commandId,sessionId:agent.id,revision:this.revision};
     });
   }
   async readImage(p){
@@ -1046,9 +1056,9 @@ export class PaseoHost {
       }
       else throw Error('请在 Paseo 中修改此设置');
       for(const key of touchedWorkspaces)this.recomputeWorkspaceLinks(key);
-      this.mutationSeq++;
-      for(const h of this.histories.values()){h.dirty=true;h.generation=(h.generation??0)+1;}
-      this.directoryGeneration++;
+      for(const row of this.entries.values()){
+        if(touchedWorkspaces.has(row.agent.workspaceId??row.agent.id))this.bumpAgentMutation(row.agent.id,false);
+      }
       this.directoryAt=Date.now();
       return {result:summary(e,e.projectId)};
     }
@@ -1059,7 +1069,7 @@ export class PaseoHost {
       const entry=await this.target(p.sessionId);this.identity();
       if(entry.agent.activeTurn||entry.agent.status==='running'||entry.agent.pendingPermissions?.length)throw Error('Cleanup refuses busy agent');
       // Only this freshly-created agent, NEVER its reused workspace or siblings.
-      const result=await this.client.archiveAgent(entry.agent.id);this.invalidate();return {result};
+      const result=await this.client.archiveAgent(entry.agent.id);this.bumpAgentMutation(entry.agent.id);return {result};
     }
     if(method==='sessions.delete')throw Error('删除远程会话不受支持；请在 Paseo 处理。');
     if(this.isRemoteHost&&(method==='workspace.run'||['files.read','files.list','files.index','files.search','files.searchContent','git.diff','git.branches','git.worktrees','git.index','git.fileDiff','projects.browse','git.switch','git.createBranch','git.worktreeCreate','files.create','files.write','git.action'].includes(method))){

@@ -70,7 +70,11 @@ export async function rewindPaseoAgent(host, params) {
         cached.dirty = true;
         cached.generation = (cached.generation ?? 0) + 1;
       }
-      host.invalidate();
+      if (typeof host.bumpAgentMutation === 'function') {
+        host.bumpAgentMutation(agent.id);
+      } else {
+        host.invalidate();
+      }
       return {
         ok: true,
         commandId,

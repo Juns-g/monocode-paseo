@@ -909,6 +909,7 @@ impl Store {
             sessions.remove(&id);
             guard.hide_legacy_remote_sessions([id])?;
             guard.commit_remote_sessions(&sessions, Vec::new())?;
+            guard.bump_remote_mutations();
             Ok(dir)
         };
         let remote_call = {
@@ -919,6 +920,7 @@ impl Store {
             if let Some(session_id) = &remote.session_id {
                 let client = crate::remote::default_connections()?;
                 let machine = remote.machine(&client)?;
+                guard.bump_remote_mutations();
                 (
                     client,
                     machine.id,
@@ -992,6 +994,15 @@ impl Store {
         sessions.remove(&id);
         self.hide_legacy_remote_sessions([id])?;
         self.commit_remote_sessions(&sessions, Vec::new())
+    }
+    /// Per-(store, session) lock that serializes remote mutations (draft edits,
+    /// deletion, idle configuration, and first-send create journaling) across
+    /// unlocked RPCs without blocking unrelated sessions or UI reads.
+    pub fn remote_mutation_lock(
+        store: &std::sync::Mutex<Store>,
+        id: i64,
+    ) -> std::sync::Arc<std::sync::Mutex<()>> {
+        remote_mutation_lock(store, id)
     }
 }
 
@@ -1848,5 +1859,25 @@ mod refresh_write_tests {
         binding.running = true;
         store.save_remote_session(&binding).unwrap();
         assert_eq!(store.remote_mutations(), after_bind);
+    }
+    #[test]
+    fn delete_shared_bumps_remote_mutations_and_shares_session_lock() {
+        let store = std::sync::Mutex::new(Store::open_monocode(Path::new(":memory:")).unwrap());
+        let blank_id = {
+            let guard = store.lock().unwrap();
+            let p = guard
+                .remember_remote_project("fixture", &json!({"id":"p","cwd":"/fixture"}))
+                .unwrap();
+            guard.create("claude", &p.key).unwrap().id
+        };
+        let lock_a = Store::remote_mutation_lock(&store, blank_id);
+        let lock_b = Store::remote_mutation_lock(&store, blank_id);
+        assert!(std::sync::Arc::ptr_eq(&lock_a, &lock_b));
+        let before = store.lock().unwrap().remote_mutations();
+        Store::delete_shared(&store, blank_id).unwrap();
+        assert!(
+            store.lock().unwrap().remote_mutations() > before,
+            "deleting a remote session must bump remote_mutations so delayed directory polls cannot resurrect it"
+        );
     }
 }
