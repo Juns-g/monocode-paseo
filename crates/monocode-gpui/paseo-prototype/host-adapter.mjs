@@ -211,13 +211,12 @@ export class PaseoHost {
     try{for(const [id,at] of JSON.parse(readFileSync(this.seenPath,'utf8')))if(typeof id==='string'&&Number.isFinite(at))this.seen.set(id,at);}catch{}
     this.transfers=new SyncTransfers();
     this.attachments=new AttachmentStore(directory);
-    this.usage=new PaseoUsageTracker();
     this.timelineBreaker=new TimelineBreaker(directory,options.timelineBreaker);
     this.timelineAttempts=new Map();
     this.timelineEpochSeq=0;
     this.closed=false;
     this.usage=new PaseoUsageTracker();
-    this.directoryAt=0;this.directoryRequests=0;this.directoryGeneration=0;this.mutationSeq=0;this.agentMutations=new Map();this.historyWork=new Map();this.connected=false;this.revision=Date.now();this.catalogs=new Map();this.icons=new Map();
+    this.directoryAt=0;this.directoryRequests=0;this.directoryGeneration=0;this.statusSeq=0;this.mutationSeq=0;this.agentMutations=new Map();this.historyWork=new Map();this.connected=false;this.revision=Date.now();this.catalogs=new Map();this.icons=new Map();
     this.pathCache=new Map();this.repoRootCache=new Map();this.imageCache=new Map();
   }
   capabilities(){return this.isRemoteHost?BASE_CAPABILITIES:CAPABILITIES;}
@@ -301,7 +300,9 @@ export class PaseoHost {
     }
     const h=this.histories.get(id);
     if(h){h.dirty=true;h.generation=(h.generation??0)+1;}
-    if(archivedChanged||titleChanged||statusChanged)this.directoryGeneration++;
+    // Status-only patches survive an in-flight directory snapshot (merged on commit) instead of discarding it.
+    if(archivedChanged||titleChanged)this.directoryGeneration++;
+    else if(statusChanged)entry.statusSeq=++this.statusSeq;
   }
   // Stale directory while disconnected: in-memory snapshot, else (once) the persisted one for the same serverId.
   offlineDirectory(){
@@ -332,7 +333,7 @@ export class PaseoHost {
       await this.directoryWork.catch(()=>{});
     }
     const started=++this.directoryRequests;
-    const generation=this.directoryGeneration;
+    const generation=this.directoryGeneration,statusStart=this.statusSeq;
     this.directoryWork=(async()=>{
       const entries=new Map(),projects=new Map();let cursor;const seen=new Set();
       const cutoff=this.recentDays?Date.now()-this.recentDays*DAY_MS:null;
@@ -412,6 +413,7 @@ export class PaseoHost {
       // Discard snapshots that started before a local mutation so stale rows
       // never mutate statuses/seen or overwrite confirmed in-memory patches.
       if(this.directoryGeneration!==generation){this.directoryAt=0;return;}
+      for(const e of entries.values()){const live=this.entries.get(e.agent.id);if(live?.statusSeq>statusStart){e.agent=live.agent;e.statusSeq=live.statusSeq;}}
       for(const id of entries.keys())this.missing.delete(id);
       for(const e of entries.values()){
         const bucket=deriveAgentStateBucket({...e.agent,status:e.agent.status==='error'?'error':e.agent.activeTurn?'running':e.agent.status,pendingPermissionCount:e.agent.pendingPermissions?.length??0});

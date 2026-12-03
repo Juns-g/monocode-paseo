@@ -87,9 +87,9 @@ test('PaseoUsageTracker subscribes to status.usage_report_changed and serves pus
   handler({type:'status',payload:{status:'usage_report_changed',report:entry('codex','c',{report:{status:'available',observedAt:'2026-05-01T00:01:00Z',windows:[win({usedPct:99})]}})}});
   const second=await tracker.get(client,{},T0+30_000);
   assert.equal(listCalls,1);assert.equal(second.live,true);assert.equal(second.sources[0].windows[0].usedPct,35);
-  // Explicit forceRefresh bypasses cache.
+  // Explicit forceRefresh bypasses cache but never rolls the newer pushed report back to the older fetch.
   const forced=await tracker.get(client,{forceRefresh:true},T0+35_000);
-  assert.equal(listCalls,2);assert.equal(forced.sources[0].windows[0].usedPct,20);
+  assert.equal(listCalls,2);assert.equal(forced.sources[0].windows[0].usedPct,35);
   tracker.close();assert.equal(released,1);
 });
 
@@ -153,4 +153,17 @@ test('forceRefresh never rolls back a live report pushed during the fetch to an 
   tracker.applyPushed(report('2026-05-01T00:05:00Z',35));
   pending.resolve({reports:[report('2026-05-01T00:00:00Z',20)]});
   assert.equal((await result).sources[0].windows[0].usedPct,35);
+});
+
+test('forceRefresh never rolls back a newer live pushed report to an older fetch',async()=>{
+  const tracker=new PaseoUsageTracker();
+  const report=(at,usedPct)=>entry('codex','c',{report:{status:'available',observedAt:at,windows:[win({usedPct})]}});
+  const client={
+    getLastServerInfoMessage:()=>({features:{usageReportUpdates:true}}),
+    observeEvents:()=>({subscribe(){}}),
+    listUsageReports:async()=>({reports:[report('2026-05-01T00:00:00Z',20)]}),
+  };
+  await tracker.get(client,{},T0);
+  tracker.applyPushed(report('2026-05-01T00:05:00Z',35));
+  assert.equal((await tracker.get(client,{forceRefresh:true},T0+1)).sources[0].windows[0].usedPct,35);
 });

@@ -180,7 +180,7 @@ export class PaseoUsageTracker {
         else if(current)this.lastPush.delete(id);
       }else{
         const age=reportTimestamp(existing)-reportTimestamp(fetched);
-        if((pushed&&age>=0)||(!force&&age>0))next.set(id,existing);
+        if((pushed&&age>=0)||age>0)next.set(id,existing);
       }
     }
     if(current){

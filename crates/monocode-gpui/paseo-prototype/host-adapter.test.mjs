@@ -2506,3 +2506,21 @@ test('pre-send directory scan cannot roll a running session back to idle and sen
   }finally{f.close();}
 });
 }
+
+test('a status-only agent_status during an in-flight directory refresh keeps the snapshot and merges the newer status',async()=>{
+  const f=fixture();
+  try{
+    await f.host.directory(true);
+    let release,entered;const gate=new Promise(r=>{release=r;}),started=new Promise(r=>{entered=r;});
+    const stale={...f.e,agent:{...f.e.agent,status:'idle',activeTurn:null}};
+    f.client.fetchAgentHistory=async()=>{entered();await gate;return {entries:[stale],pageInfo:{nextCursor:null}};};
+    const loadedAt=f.host.directoryAt;
+    const refresh=f.host.directory(true);
+    await started;
+    f.host.applyAgentStatus({payload:{agentId:'a',info:{...f.e.agent,status:'running',activeTurn:{turnId:'t-live'}}}});
+    release();await refresh;
+    assert.ok(f.host.directoryAt>=loadedAt&&f.host.directoryAt!==0,'snapshot is committed, not discarded');
+    assert.equal(f.host.entries.get('a').agent.status,'running');
+    assert.equal(f.host.entries.get('a').agent.activeTurn?.turnId,'t-live');
+  }finally{f.close();}
+});
