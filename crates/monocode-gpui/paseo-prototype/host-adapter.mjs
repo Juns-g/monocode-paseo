@@ -213,7 +213,7 @@ export class PaseoHost {
     this.attachments=new AttachmentStore(directory);
     this.usage=new PaseoUsageTracker();
     this.timelineBreaker=new TimelineBreaker(directory,options.timelineBreaker);
-    this.timelineWork=new Map();
+    this.historyWork=new Map();this.mutationSeq=0;
     this.timelineAttempts=new Map();
     this.timelineEpochSeq=0;
     this.closed=false;
@@ -264,7 +264,7 @@ export class PaseoHost {
     this.clearing.set(agent.id,work);work.then(()=>{this.clearing.delete(agent.id);});
     let timer;try{await Promise.race([work,new Promise(done=>{timer=setTimeout(done,this.clearTimeoutMs);})]);}finally{clearTimeout(timer);}
   }
-  invalidate(){for(const h of this.histories.values()){h.dirty=true;h.generation=(h.generation??0)+1;}this.directoryAt=0;}
+  invalidate(){this.mutationSeq++;for(const h of this.histories.values()){h.dirty=true;h.generation=(h.generation??0)+1;}this.directoryAt=0;}
   /** O(1) incremental handler for daemon `agent_status` broadcasts so active agent streaming
    *  never forces a 26-page full `fetchAgentHistory` directory rescan. */
   applyAgentStatus(message){
@@ -341,7 +341,6 @@ export class PaseoHost {
         seen.add(JSON.stringify(cursor));
       }while(cursor);
       for(const [id,pin] of this.outside)if(!entries.has(id))place({...pin,agent:this.entries.get(id)?.agent??pin.agent});
-      for(const id of entries.keys())this.missing.delete(id);
       const ids=new Set([...entries.values()].map(e=>e.agent.workspaceId).filter(Boolean));
       // Windowed remote: workspace lookup scans every remote workspace (~24 s on Byte), so publish with the prior snapshot's objects and attach later.
       const deferWorkspaces=this.isRemoteHost&&this.recentDays>0;
@@ -399,6 +398,10 @@ export class PaseoHost {
       }
       const liveProjects=new Set([...entries.values()].map(e=>e.projectId));
       for(const id of projects.keys())if(!liveProjects.has(id))projects.delete(id);
+      // Discard snapshots that started before a local mutation so stale rows
+      // never mutate statuses/seen or overwrite confirmed in-memory patches.
+      if(this.directoryGeneration!==generation){this.directoryAt=0;return;}
+      for(const id of entries.keys())this.missing.delete(id);
       for(const e of entries.values()){
         const bucket=deriveAgentStateBucket({...e.agent,status:e.agent.status==='error'?'error':e.agent.activeTurn?'running':e.agent.status,pendingPermissionCount:e.agent.pendingPermissions?.length??0});
         const old=this.statuses.get(e.agent.id);const entered=old?.bucket===bucket?old.entered:stamp(e.agent.updatedAt)||Date.now();
@@ -411,9 +414,6 @@ export class PaseoHost {
       for(const id of [...this.seen.keys()])if(this.statuses.get(id)?.bucket!=='attention'||!entries.has(id)){this.seen.delete(id);pruned=true;}
       if(pruned)this.saveSeen();
       if(!this.recentDays)this.timelineBreaker.prune(new Set(entries.keys()));
-      // Discard snapshots that started before a local sessions.update mutation so
-      // stale pre-archive / pre-rename rows never overwrite confirmed in-memory patches.
-      if(this.directoryGeneration!==generation){this.directoryAt=0;return;}
       this.entries=entries;this.projects=projects;this.directoryAt=Date.now();this.directoryLoaded=true;this.saveDirectorySnapshot();
       if(deferWorkspaces&&ids.size)this.attachWorkspaces(entries,ids);
     })();
@@ -496,25 +496,30 @@ export class PaseoHost {
       for(let i=0;i<25;i++){
         const next=await fetch({direction:'after',cursor:{epoch:h.page.epoch,seq:end},limit:REMOTE_HISTORY_AFTER});
         if(next.epoch!==h.page.epoch||next.reset||next.staleCursor||next.gap){ok=false;break;}
-        rows=joinEntries(rows,next.entries);last=next;if(next.endCursor)end=next.endCursor.seq;
+        if(next.entries.length)rows=joinEntries(rows,next.entries);
+        last=next;if(next.endCursor)end=next.endCursor.seq;
         if(!next.hasNewer||!next.entries.length)break;
       }
       if(ok){
-        const kept=rows.slice(-1000);
-        h.page={...h.page,...(last?{window:last.window}:{}),endCursor:{epoch:h.page.epoch,seq:end},hasOlder:h.page.hasOlder||kept.length<rows.length};
-        if(kept.length!==h.entries.length||last?.entries.length)h.entries=kept;return;
+        const kept=rows===h.entries?rows:rows.slice(-1000);
+        return {entries:kept,page:{...h.page,...(last?{window:last.window}:{}),endCursor:{epoch:h.page.epoch,seq:end},hasOlder:h.page.hasOlder||kept.length<rows.length}};
       }
     }
-    h.reload=false;
     const page=await fetch({direction:'tail',limit:REMOTE_HISTORY_TAIL});
-    h.entries=page.entries.slice(-1000);h.page=page;
+    return {entries:page.entries.slice(-1000),page};
   }
   async history(id){
-    const inflight=this.timelineWork.get(id);
-    if(inflight)return inflight;
+    const minSeq=this.mutationSeq;
+    while(true){
+      const inflight=this.historyWork.get(id);
+      if(!inflight)break;
+      if(inflight.mutationSeq>=minSeq)return inflight;
+      await inflight.catch(()=>{});
+    }
     const work=this.loadHistory(id);
-    this.timelineWork.set(id,work);
-    try{return await work;}finally{if(this.timelineWork.get(id)===work)this.timelineWork.delete(id);}
+    work.mutationSeq=this.mutationSeq;
+    this.historyWork.set(id,work);
+    try{return await work;}finally{if(this.historyWork.get(id)===work)this.historyWork.delete(id);}
   }
   buildHistorySnapshot(id,entry,h,tripped=null){
     const s=summary(entry,entry.projectId);
@@ -542,78 +547,89 @@ export class PaseoHost {
     h.agent=structuredClone(entry.agent);h.changedRows=h.entries;h.trippedNotice=tripped?tripped.trippedAt:null;
   }
   async loadHistory(id){
-    const entry=await this.target(id);let h=this.histories.get(id);
-    if(!h){
-      while(this.histories.size>=16){const [key,old]=this.histories.entries().next().value;old.subscription?.();old.subscription=null;this.histories.delete(key);}
-      h={dirty:true,entries:[],generation:0};this.histories.set(id,h);
-    }
-    this.histories.delete(id);this.histories.set(id,h);
-    const updatedAt=entry.agent.updatedAt??null;
-    const tripped=this.timelineBreaker.state(id,updatedAt,'tail');
-    const agentChanged=JSON.stringify(h.agent)!==JSON.stringify(entry.agent)||h.snapshot?.session.title!==summary(entry,entry.projectId).title;
-    if(tripped){
-      if(h.subscription){h.subscription();h.subscription=null;}
-      h.dirty=true;
-      if(agentChanged||!h.snapshot||h.changedRows!==h.entries||h.trippedNotice!==tripped.trippedAt){
-        this.buildHistorySnapshot(id,entry,h,tripped);
+    for(let attempt=0;attempt<3;attempt++){
+      const mutationSeq=this.mutationSeq;
+      const entry=await this.target(id);
+      if(this.mutationSeq!==mutationSeq)continue;
+      let h=this.histories.get(id);
+      if(!h){
+        while(this.histories.size>=16){const [key,old]=this.histories.entries().next().value;old.subscription?.();old.subscription=null;this.histories.delete(key);}
+        h={dirty:true,entries:[],generation:0};this.histories.set(id,h);
+      }
+      this.histories.delete(id);this.histories.set(id,h);
+      const updatedAt=entry.agent.updatedAt??null;
+      const tripped=this.timelineBreaker.state(id,updatedAt,'tail');
+      const agentChanged=JSON.stringify(h.agent)!==JSON.stringify(entry.agent)||h.snapshot?.session.title!==summary(entry,entry.projectId).title;
+      if(tripped){
+        if(h.subscription){h.subscription();h.subscription=null;}
+        h.dirty=true;
+        if(agentChanged||!h.snapshot||h.changedRows!==h.entries||h.trippedNotice!==tripped.trippedAt){
+          this.buildHistorySnapshot(id,entry,h,tripped);
+        }
+        return h;
+      }
+      const attemptEpoch=this.beginTimelineAttempt(id);
+      try{
+        if(!h.subscription){
+          const sub=this.client.subscribeAgentTimeline(id,message=>{h.dirty=true;h.generation++;if(this.isRemoteHost&&message?.type!=='agent_stream')h.reload=true;});
+          h.subscription=sub;
+          // A remote tail can open before the subscription is ready. Catch up once it is live.
+          if(this.isRemoteHost)sub.ready.then(()=>{
+            if(h.subscription===sub){h.dirty=true;h.generation++;}
+          },error=>{
+            if(h.subscription!==sub)return;
+            h.subscription=null;sub();h.dirty=true;h.generation++;
+            this.recordTimelineError(id,updatedAt,error,{scope:'tail',epoch:attemptEpoch});
+          });
+          else try{await sub.ready;}catch(err){if(h.subscription===sub){h.subscription=null;sub?.();}throw err;}
+          if(this.closed){if(h.subscription===sub){h.subscription=null;sub?.();}throw Error('Paseo host closed');}
+          if(this.histories.get(id)!==h){if(h.subscription===sub){h.subscription=null;sub?.();}}
+        }
+        const generation=h.generation;
+        let next;
+        if(this.isRemoteHost&&(h.dirty||!h.page)){
+          next=await this.remoteHistory(id,h);
+        }else if(h.dirty||!h.page){
+          // Re-fetch explicitly after reconnect: SDK subscription restoration misses gaps.
+          let page=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'tail',limit:100});
+          if(page.agent?.id!==id)throw Error('Timeline agent identity mismatch');
+          let rows=page.entries,cursor=page.startCursor,hasOlder=page.hasOlder;
+          if(h.page?.epoch===page.epoch && h.entries.length && !page.reset && !page.staleCursor && (h.entries.at(-1)?.seqEnd??0)+1>=(rows[0]?.seqStart??0)){
+            rows=joinEntries(h.entries,rows).slice(-1000);hasOlder=h.page.hasOlder||rows.length===1000;
+          }else{
+            while(hasOlder && rows.length<1000){
+              const older=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'before',cursor,limit:100});
+              if(older.agent?.id!==id||older.epoch!==page.epoch||older.reset||older.staleCursor)throw Error('History changed while paging; retry');
+              rows=joinEntries(older.entries,rows);cursor=older.startCursor;hasOlder=older.hasOlder;
+            }
+            // Do not lose changes that arrived while older pages were loading.
+            const tail=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'tail',limit:100});
+            if(tail.agent?.id!==id||tail.epoch!==page.epoch)throw Error('History epoch changed; retry');
+            rows=joinEntries(rows,tail.entries).slice(-1000);page=tail;
+          }
+          next={entries:rows,page:{...page,hasOlder}};
+        }
+        // Publish neither rows nor cursors from a read that raced a send, create or update.
+        if(this.mutationSeq!==mutationSeq){h.dirty=true;continue;}
+        if(next){
+          h.entries=next.entries;h.page=next.page;h.dirty=h.generation!==generation;
+          if(!h.dirty)h.reload=false;
+        }
+        this.timelineBreaker.recordSuccess(id,'tail');
+      }catch(error){
+        if(this.recordTimelineError(id,updatedAt,error,{scope:'tail',epoch:attemptEpoch})){
+          if(h.subscription){h.subscription();h.subscription=null;}
+        }
+        throw error;
+      }finally{
+        this.endTimelineAttempt(id,attemptEpoch);
+      }
+      if(agentChanged||!h.snapshot||h.changedRows!==h.entries||h.trippedNotice!=null){
+        this.buildHistorySnapshot(id,entry,h,null);
       }
       return h;
     }
-    const attemptEpoch=this.beginTimelineAttempt(id);
-    try{
-      if(!h.subscription){
-        const sub=this.client.subscribeAgentTimeline(id,message=>{h.dirty=true;h.generation++;if(this.isRemoteHost&&message?.type!=='agent_stream')h.reload=true;});
-        h.subscription=sub;
-        // A remote tail can open before the subscription is ready. Catch up once it is live.
-        if(this.isRemoteHost)sub.ready.then(()=>{
-          if(h.subscription===sub){h.dirty=true;h.generation++;}
-        },error=>{
-          if(h.subscription!==sub)return;
-          h.subscription=null;sub();h.dirty=true;h.generation++;
-          this.recordTimelineError(id,updatedAt,error,{scope:'tail',epoch:attemptEpoch});
-        });
-        else try{await sub.ready;}catch(err){if(h.subscription===sub){h.subscription=null;sub?.();}throw err;}
-        if(this.closed){if(h.subscription===sub){h.subscription=null;sub?.();}throw Error('Paseo host closed');}
-        if(this.histories.get(id)!==h){if(h.subscription===sub){h.subscription=null;sub?.();}}
-      }
-      if(this.isRemoteHost&&(h.dirty||!h.page)){
-        const generation=h.generation;
-        await this.remoteHistory(id,h);
-        h.dirty=h.generation!==generation;
-      }else if(h.dirty||!h.page){
-        const generation=h.generation;
-        // Re-fetch explicitly after reconnect: SDK subscription restoration misses gaps.
-        let page=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'tail',limit:100});
-        if(page.agent?.id!==id)throw Error('Timeline agent identity mismatch');
-        let rows=page.entries,cursor=page.startCursor,hasOlder=page.hasOlder;
-        if(h.page?.epoch===page.epoch && h.entries.length && !page.reset && !page.staleCursor && (h.entries.at(-1)?.seqEnd??0)+1>=(rows[0]?.seqStart??0)){
-          rows=joinEntries(h.entries,rows).slice(-1000);hasOlder=h.page.hasOlder||rows.length===1000;
-        }else{
-          while(hasOlder && rows.length<1000){
-            const older=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'before',cursor,limit:100});
-            if(older.agent?.id!==id||older.epoch!==page.epoch||older.reset||older.staleCursor)throw Error('History changed while paging; retry');
-            rows=joinEntries(older.entries,rows);cursor=older.startCursor;hasOlder=older.hasOlder;
-          }
-          // Do not lose changes that arrived while older pages were loading.
-          const tail=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'tail',limit:100});
-          if(tail.agent?.id!==id||tail.epoch!==page.epoch)throw Error('History epoch changed; retry');
-          rows=joinEntries(rows,tail.entries).slice(-1000);page=tail;
-        }
-        h.entries=rows;h.page={...page,hasOlder};h.dirty=h.generation!==generation;
-      }
-      this.timelineBreaker.recordSuccess(id,'tail');
-    }catch(error){
-      if(this.recordTimelineError(id,updatedAt,error,{scope:'tail',epoch:attemptEpoch})){
-        if(h.subscription){h.subscription();h.subscription=null;}
-      }
-      throw error;
-    }finally{
-      this.endTimelineAttempt(id,attemptEpoch);
-    }
-    if(agentChanged||!h.snapshot||h.changedRows!==h.entries||h.trippedNotice!=null){
-      this.buildHistorySnapshot(id,entry,h,null);
-    }
-    return h;
+    throw Error('History changed while syncing; retry');
   }
   workspaceChoices(projectId){
     if(!this.projects.has(projectId))throw Error('Unknown Paseo project');
@@ -791,8 +807,12 @@ export class PaseoHost {
       this.identity();
       if(agent.id!==agentId||!workspace?.id||agent.workspaceId!==workspace.id||this.comparePath(agent.cwd)!==this.comparePath(cwd)||agent.labels?.['paseo.parent-agent-id'])throw Error('Create acknowledgement identity mismatch; do not replay');
       const template=[...this.entries.values()].find(e=>e.projectId===project.id&&(!selected||e.agent.workspaceId===selected.id));
-      this.entries.set(agent.id,{...template,project:{...template?.project,workspaceName:workspace.title||workspace.name,checkout:{...template?.project.checkout,cwd}},
-        projectId:project.id,agent,workspace,paseoWorkspaceAnchorId:selected?template?.paseoWorkspaceAnchorId:agent.id,paseoParentAgentId:null});
+      const createdEntry={...template,project:{...template?.project,workspaceName:workspace.title||workspace.name,checkout:{...template?.project.checkout,cwd}},
+        projectId:project.id,agent,workspace,paseoWorkspaceAnchorId:selected?template?.paseoWorkspaceAnchorId:agent.id,paseoParentAgentId:null};
+      this.entries.set(agent.id,createdEntry);
+      this.recomputeWorkspaceLinks(agent.workspaceId??agent.id);
+      this.refreshEntryStatus(createdEntry);
+      this.directoryGeneration++;
       this.invalidate();
       return {commandId:c.commandId,sessionId:agent.id,revision:++this.revision,paseoCreated:true};
     });
@@ -1032,7 +1052,7 @@ export class PaseoHost {
     if(method==='sessions.historyBefore') {
       if(!Number.isSafeInteger(p.before)||p.before<0)throw Error('Invalid history cursor');
       if(typeof p.epoch!=='string'||!p.epoch)throw Error('Invalid history epoch');
-      const limit=Math.min(100,Math.max(1,Number.isFinite(p.limit)?Math.trunc(p.limit):100)),entry=await this.target(p.sessionId),id=entry.agent.id;
+      const limit=Math.min(this.isRemoteHost?REMOTE_HISTORY_BEFORE:100,Math.max(1,Number.isFinite(p.limit)?Math.trunc(p.limit):100)),entry=await this.target(p.sessionId),id=entry.agent.id;
       const updatedAt=entry.agent.updatedAt??null;
       const tripped=this.timelineBreaker.state(id,updatedAt,'before');
       if(tripped)throw Error(this.timelineBreaker.noticeText(tripped));
@@ -1130,6 +1150,7 @@ export class PaseoHost {
       }
       else throw Error('请在 Paseo 中修改此设置');
       for(const key of touchedWorkspaces)this.recomputeWorkspaceLinks(key);
+      this.mutationSeq++;
       for(const h of this.histories.values()){h.dirty=true;h.generation=(h.generation??0)+1;}
       this.directoryGeneration++;
       this.directoryAt=Date.now();

@@ -92,3 +92,49 @@ test('PaseoUsageTracker subscribes to status.usage_report_changed and serves pus
   assert.equal(listCalls,2);assert.equal(forced.sources[0].windows[0].usedPct,20);
   tracker.close();assert.equal(released,1);
 });
+
+test('in-flight pushes survive a complete snapshot, while omitted older sources expire',async()=>{
+  const tracker=new PaseoUsageTracker();
+  const started=Promise.withResolvers(),pending=Promise.withResolvers();
+  const codex=entry('codex','c');
+  const client={
+    getLastServerInfoMessage:()=>({features:{usageReportUpdates:true}}),
+    observeEvents:()=>({subscribe(){}}),
+    listUsageReports:async()=>({reports:[entry('antigravity','gone')]}),
+  };
+  await tracker.get(client,{},T0);
+  client.listUsageReports=()=>{started.resolve();return pending.promise;};
+  const result=tracker.get(client,{forceRefresh:true},T0+1);
+  await started.promise;
+  tracker.applyPushed(entry('antigravity','new'));
+  tracker.applyPushed({...codex,account:{label:'just pushed'}});
+  pending.resolve({reports:[codex]});
+  const {sources}=await result;
+  assert.deepEqual(sources.map(s=>[s.id,s.accountLabel]),[['c','just pushed'],['new',null]]);
+  assert.deepEqual((await tracker.get(client,{},T0+2)).sources,sources);
+
+  tracker.timeoutMs=10;
+  client.listUsageReports=(_,stream)=>{stream(codex);return new Promise(()=>{});};
+  assert.deepEqual((await tracker.get(client,{forceRefresh:true})).sources.map(s=>s.id),['c','new']);
+  client.listUsageReports=async()=>({reports:[codex]});
+  assert.deepEqual((await tracker.get(client,{forceRefresh:true})).sources.map(s=>s.id),['c']);
+});
+
+test('a slower earlier fetch cannot roll back the newer usage snapshot',async()=>{
+  const first=Promise.withResolvers(),second=Promise.withResolvers();
+  const responses=[first,second];
+  const client={
+    getLastServerInfoMessage:()=>({features:{usageReportUpdates:true}}),
+    observeEvents:()=>({subscribe(){}}),
+    listUsageReports:()=>responses.shift().promise,
+  };
+  const tracker=new PaseoUsageTracker();
+  const older=tracker.get(client,{},T0);
+  const newer=tracker.get(client,{forceRefresh:true},T0+1);
+  second.resolve({reports:[entry('antigravity','new')]});
+  const latest=await newer;
+  assert.deepEqual(latest.sources.map(s=>s.id),['new']);
+  first.resolve({reports:[entry('codex','old')]});
+  assert.deepEqual(await older,latest);
+  assert.deepEqual((await tracker.get(client,{},T0+2)).sources,latest.sources);
+});

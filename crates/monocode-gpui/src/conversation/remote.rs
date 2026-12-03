@@ -18,6 +18,7 @@ pub(super) struct State {
     pub(super) client: Option<Arc<monocode_core::remote::Connections>>,
     clock: Option<gpui::Task<()>>,
     pub(super) refreshing: bool,
+    refresh_seq: u64,
     /// A `view` acknowledgement is in flight; `viewed_at` throttles repeats.
     viewing: bool,
     viewed_at: Option<std::time::Instant>,
@@ -686,7 +687,10 @@ impl Conversation {
             return;
         }
         self.remote_state.refreshing = true;
+        self.remote_state.refresh_seq = self.remote_state.refresh_seq.wrapping_add(1);
+        let refresh_seq = self.remote_state.refresh_seq;
         let initial = !self.loaded || self.history_unloaded;
+        let generation = self.submission_generation;
         self.loading = initial;
         let store = self.store.clone();
         let id = self.summary.id;
@@ -724,8 +728,18 @@ impl Conversation {
             });
             let notified = notification.is_some();
             let installed = this.update(cx, |this, cx| {
-                this.remote_state.refreshing = false;
-                this.loading = false;
+                let current_refresh = this.remote_state.refresh_seq == refresh_seq;
+                if current_refresh {
+                    this.remote_state.refreshing = false;
+                    this.loading = false;
+                }
+                if !current_refresh
+                    || this.busy
+                    || this.stopping
+                    || this.submission_generation != generation
+                {
+                    return false;
+                }
                 if notified {
                     this.remote_state.viewed_at = Some(std::time::Instant::now());
                 }
@@ -887,8 +901,9 @@ impl Conversation {
                 }
                 cx.emit(SessionChanged);
                 cx.notify();
+                true
             });
-            if installed.is_ok() && let Some((client, machine, session)) = notification {
+            if installed.is_ok_and(|ok| ok) && let Some((client, machine, session)) = notification {
                 cx.background_executor().spawn(async move {
                     dispatch_remote_view(&client, &machine, &session, id);
                 }).detach();
@@ -2293,5 +2308,174 @@ mod rewind_tests {
             assert_eq!(v.transcript.read(cx).source_rows().len(), 0);
         });
         assert_eq!(rewinds.lock().unwrap().len(), 3);
+    }
+
+    #[gpui::test]
+    fn stale_refresh_started_before_turn_cannot_truncate_optimistic_prompt(
+        cx: &mut TestAppContext,
+    ) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sync_count = Arc::new(AtomicU64::new(0));
+        let sync_ref = sync_count.clone();
+        let started_tx = Mutex::new(Some(started_tx));
+        let release_rx = Mutex::new(release_rx);
+
+        let host = crate::runtime::remote::TestHost::with_capabilities(
+            vec![
+                "paseo.configure",
+                "paseo.preserve-prose",
+                "paseo.history-pages",
+                "sessions.sync",
+            ],
+            move |request| match request["method"].as_str().unwrap() {
+                "sessions.sync" => {
+                    let n = sync_ref.fetch_add(1, Ordering::Relaxed);
+                    if n == 1 {
+                        if let Some(tx) = started_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = release_rx.lock().unwrap().recv();
+                    }
+                    Some(json!({
+                        "kind": "snapshot",
+                        "value": {
+                            "projectId": "paseo:/repo",
+                            "revision": 10 + n,
+                            "status": "idle",
+                            "runId": null,
+                            "updatedAt": 100 + n,
+                            "session": {
+                                "id": "paseo-session",
+                                "title": "Race test",
+                                "harness": "claude",
+                                "model": "claude:sonnet",
+                                "runtimeMode": "full-access",
+                                "modelSettings": {},
+                                "historyWindow": {"epoch": "e1", "before": null},
+                                "blocks": [
+                                    {
+                                        "id": "e1:1",
+                                        "role": "user",
+                                        "text": "Earlier prompt",
+                                        "sentAt": 1000,
+                                        "startedAt": 1000
+                                    }
+                                ]
+                            }
+                        }
+                    }))
+                }
+                "commands.dispatch" if request["params"]["type"] == "view" => Some(json!({
+                    "commandId": request["params"]["commandId"],
+                    "sessionId": "paseo-session",
+                    "revision": 10
+                })),
+                "models.list" => Some(json!({"models": {}, "errors": {}})),
+                "git.branches" | "git.worktrees" | "git.index" | "git.diff" => None,
+                other => panic!("unexpected method: {other}"),
+            },
+        );
+
+        let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+        let project = store
+            .remember_remote_project("env", &json!({"id": "paseo:/repo", "cwd": "/repo"}))
+            .unwrap();
+        let summary = store
+            .register_remote_summary(
+                &project,
+                &json!({
+                    "projectId": "paseo:/repo",
+                    "revision": 1,
+                    "status": "idle",
+                    "updatedAt": 100,
+                    "session": {
+                        "id": "paseo-session",
+                        "title": "Race test",
+                        "harness": "claude",
+                        "model": "claude:sonnet",
+                        "runtimeMode": "full-access",
+                        "modelSettings": {},
+                        "blocks": []
+                    }
+                }),
+            )
+            .unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let view = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut view = Conversation::new(summary, store.clone(), cx);
+                view.remote_state.client = Some(host.client.clone());
+                view.load_remote(cx);
+                view
+            })
+        });
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if cx.update(|cx| {
+                let v = view.read(cx);
+                v.loaded && !v.remote_state.refreshing
+            }) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // Start a background idle refresh, pause it inside sessions.sync, then simulate
+        // a user submitting an optimistic prompt while that stale refresh is in flight.
+        cx.update(|cx| view.update(cx, |v, cx| v.refresh_remote_snapshot(cx)));
+        let mut started = false;
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if started_rx.try_recv().is_ok() {
+                started = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(started, "second sessions.sync should start");
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.begin_turn(cx);
+                let settings = v.settings.clone();
+                v.transcript
+                    .update(cx, |t, cx| t.submit_prompt("Fresh optimistic prompt", &settings, cx));
+            });
+        });
+        let rows_before_release = cx.update(|cx| {
+            view.read(cx)
+                .transcript
+                .read(cx)
+                .source_rows()
+                .iter()
+                .map(|r| r.text.clone())
+                .collect::<Vec<_>>()
+        });
+        assert!(rows_before_release.iter().any(|t| t == "Fresh optimistic prompt"));
+
+        // Release the stale pre-send refresh and verify it does NOT truncate the optimistic prompt.
+        let _ = release_tx.send(());
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if cx.update(|cx| !view.read(cx).remote_state.refreshing) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert!(v.busy, "stale refresh must not disturb active turn");
+            let texts: Vec<String> = v
+                .transcript
+                .read(cx)
+                .source_rows()
+                .iter()
+                .map(|r| r.text.clone())
+                .collect();
+            assert!(
+                texts.iter().any(|t| t == "Fresh optimistic prompt"),
+                "stale pre-send refresh must not truncate optimistic prompt; got {texts:?}"
+            );
+        });
     }
 }

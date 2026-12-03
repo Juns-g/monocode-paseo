@@ -12,7 +12,7 @@ fn starts_with_drive(path: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn windows_path(path: &str) -> bool {
+pub(crate) fn windows_path(path: &str) -> bool {
     (starts_with_drive(path) && matches!(path.as_bytes().get(2), Some(b'\\' | b'/')))
         || path.starts_with("\\\\")
         || path.starts_with("//")

@@ -423,6 +423,11 @@ impl Store {
     pub fn save_remote_session(&self, session: &RemoteSession) -> Result<(), String> {
         self.claim_legacy_remote_commands(session)?;
         let mut sessions = self.stored_remote_sessions()?;
+        let bound_new_host_id = session.session_id.is_some()
+            && sessions
+                .get(&session.summary.id)
+                .and_then(|existing| existing.session_id.as_ref())
+                != session.session_id.as_ref();
         if session.summary.id >= 0 && session.session_id.is_some() {
             sessions.retain(|id, existing| {
                 *id == session.summary.id
@@ -431,7 +436,11 @@ impl Store {
             });
         }
         sessions.insert(session.summary.id, session.clone());
-        self.commit_remote_sessions(&sessions, Vec::new())
+        self.commit_remote_sessions(&sessions, Vec::new())?;
+        if bound_new_host_id {
+            self.bump_remote_mutations();
+        }
+        Ok(())
     }
     pub fn sessions(&self) -> Result<Vec<Session>, String> {
         let hidden = self.hidden_legacy_remote_sessions()?;
@@ -1771,5 +1780,27 @@ mod refresh_write_tests {
         store.save_remote_session(&alias).unwrap();
         let result = store.register_remote_summaries(&p, &[value]).unwrap();
         assert_eq!(result[0].summary.id, alias.summary.id);
+    }
+    #[test]
+    fn binding_created_host_session_id_bumps_remote_mutations() {
+        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let p = store
+            .remember_remote_project("fixture", &json!({"id":"p","cwd":"/fixture"}))
+            .unwrap();
+        let blank = store.create("claude", &p.key).unwrap();
+        let before = store.remote_mutations();
+        let mut binding = store.remote_session(blank.id).unwrap().unwrap();
+        binding.session_id = Some("host-agent-1".into());
+        store.save_remote_session(&binding).unwrap();
+        let after_bind = store.remote_mutations();
+        assert_eq!(
+            after_bind,
+            before + 1,
+            "binding a newly created host session ID must bump remote_mutations so pre-create directory polls do not prune it"
+        );
+        // Subsequent metadata-only save on the same bound ID does not bump again.
+        binding.running = true;
+        store.save_remote_session(&binding).unwrap();
+        assert_eq!(store.remote_mutations(), after_bind);
     }
 }

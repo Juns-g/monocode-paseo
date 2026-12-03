@@ -85,7 +85,7 @@ export function normalizeUsageReports(reports,now=Date.now()){
 
 export async function fetchPaseoUsage(client,params={},timeoutMs=USAGE_FETCH_TIMEOUT_MS){
   const raw=await fetchRawPaseoUsage(client,params,timeoutMs);
-  return normalizeUsageReports(raw);
+  return normalizeUsageReports(raw.reports);
 }
 
 async function fetchRawPaseoUsage(client,params={},timeoutMs=USAGE_FETCH_TIMEOUT_MS){
@@ -104,7 +104,7 @@ async function fetchRawPaseoUsage(client,params={},timeoutMs=USAGE_FETCH_TIMEOUT
     }else{
       for(const report of outcome.payload?.reports??[])keep(report);
     }
-    return [...collected.values()];
+    return {reports:[...collected.values()],complete:!outcome.timedOut};
   }finally{clearTimeout(timer);}
 }
 
@@ -119,6 +119,9 @@ export class PaseoUsageTracker {
   constructor(timeoutMs=USAGE_FETCH_TIMEOUT_MS){
     this.timeoutMs=timeoutMs;
     this.reports=new Map();
+    this.pushVersion=0;
+    this.fetchGeneration=0;
+    this.lastPush=new Map();
     this.hasBaseline=false;
     this.lastFetchAt=0;
     this.feed=null;
@@ -151,6 +154,7 @@ export class PaseoUsageTracker {
     const prev=this.reports.get(report.id);
     if(prev&&reportTimestamp(report)<reportTimestamp(prev))return false;
     this.reports.set(report.id,report);
+    this.lastPush.set(report.id,++this.pushVersion);
     return true;
   }
 
@@ -160,20 +164,31 @@ export class PaseoUsageTracker {
     if(!force&&this.subscribed&&this.hasBaseline&&now-this.lastFetchAt<LIVE_CACHE_TTL_MS){
       return {...normalizeUsageReports([...this.reports.values()],now),live:true};
     }
-    const raw=await fetchRawPaseoUsage(client,params,this.timeoutMs);
-    const next=new Map();
-    for(const entry of raw){
-      const existing=this.reports.get(entry.id);
-      if(existing&&!force&&reportTimestamp(existing)>reportTimestamp(entry)){
-        next.set(entry.id,existing);
+    const generation=++this.fetchGeneration;
+    const version=this.pushVersion;
+    const {reports,complete}=await fetchRawPaseoUsage(client,params,this.timeoutMs);
+    const current=generation===this.fetchGeneration;
+    if(!current&&this.hasBaseline){
+      return {...normalizeUsageReports([...this.reports.values()],this.lastFetchAt),live:this.subscribed};
+    }
+    const next=new Map(reports.map(entry=>[entry.id,entry]));
+    for(const [id,existing] of this.reports){
+      const fetched=next.get(id);
+      const pushed=(this.lastPush.get(id)??0)>version;
+      if(!fetched){
+        if(pushed||!complete)next.set(id,existing);
+        else if(current)this.lastPush.delete(id);
       }else{
-        next.set(entry.id,entry);
+        const age=reportTimestamp(existing)-reportTimestamp(fetched);
+        if((pushed&&age>=0)||(!force&&age>0))next.set(id,existing);
       }
     }
-    this.reports=next;
-    this.hasBaseline=true;
-    this.lastFetchAt=now;
-    return {...normalizeUsageReports([...this.reports.values()],now),live:this.subscribed};
+    if(current){
+      this.reports=next;
+      this.hasBaseline=true;
+      this.lastFetchAt=now;
+    }
+    return {...normalizeUsageReports([...next.values()],now),live:this.subscribed};
   }
 
   close(){
