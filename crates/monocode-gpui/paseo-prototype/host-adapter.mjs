@@ -502,7 +502,7 @@ export class PaseoHost {
       }
       if(ok){
         const kept=rows===h.entries?rows:rows.slice(-1000);
-        return {entries:kept,page:{...h.page,...(last?{window:last.window}:{}),endCursor:{epoch:h.page.epoch,seq:end},hasOlder:h.page.hasOlder||kept.length<rows.length}};
+        return {entries:kept,hasMore:last?.hasNewer===true&&last.entries.length>0,page:{...h.page,...(last?{window:last.window}:{}),endCursor:{epoch:h.page.epoch,seq:end},hasOlder:h.page.hasOlder||kept.length<rows.length}};
       }
     }
     const page=await fetch({direction:'tail',limit:REMOTE_HISTORY_TAIL});
@@ -612,7 +612,7 @@ export class PaseoHost {
         // Publish neither rows nor cursors from a read that raced a send, create or update.
         if(this.mutationSeq!==mutationSeq){h.dirty=true;continue;}
         if(next){
-          h.entries=next.entries;h.page=next.page;h.dirty=h.generation!==generation;
+          h.entries=next.entries;h.page=next.page;h.dirty=h.generation!==generation||next.hasMore===true;
           if(!h.dirty)h.reload=false;
         }
         this.timelineBreaker.recordSuccess(id,'tail');

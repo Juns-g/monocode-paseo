@@ -475,12 +475,6 @@ export async function queryDescendants({
         const tracked = rpc.then(
           page => {
             node.host.recordTimelineSuccess?.(node.agentId, 'summary');
-            const current = summaryCache.get(node.key);
-            if (settleLatest() && current?.failure) {
-              const cleared = {...current};
-              delete cleared.failure;
-              summaryCache.set(node.key, cleared);
-            }
             return page;
           },
           error => {
@@ -506,10 +500,20 @@ export async function queryDescendants({
           const result = summarizeTailEntries(entries, node.entry.agent);
           node.summary = result.summary;
           node.summaryKind = result.summaryKind;
+          if (!settleLatest()) continue;
           summaryCache.delete(node.key);
           summaryCache.set(node.key, {updatedAt: node.updatedAt, status: node.status, ...result, fetchedAt: Date.now()});
           while (summaryCache.size > SUMMARY_CACHE_MAX) summaryCache.delete(summaryCache.keys().next().value);
         } catch {
+          // A success after the UI timeout can still clear this request's earlier strikes.
+          tracked.then(() => {
+            const current = summaryCache.get(node.key);
+            if (settleLatest() && current?.failure) {
+              const cleared = {...current};
+              delete cleared.failure;
+              summaryCache.set(node.key, cleared);
+            }
+          }, () => {});
           const fallback = summaryCache.get(node.key);
           if (fallback) {
             node.summary = fallback.summary ?? null;

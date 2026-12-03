@@ -2065,6 +2065,15 @@ test('paseo.descendants only counts error answers from the newest summary reques
     pending[4].resolve(done);
     await flush();
     assert.equal(lostFailure(),undefined);
+    // A finishes within the UI timeout, but only after B has recorded a newer failure.
+    await update('2026-10-25T00:25:00Z');
+    const began=new Promise(resolve=>{started=resolve;});
+    const earlier=poll();
+    await began;
+    mode='fail';await poll();
+    assert.equal(lostFailure()?.count,1);
+    pending.at(-1).resolve(done);await earlier;
+    assert.equal(lostFailure()?.count,1,'the older success must preserve the newer failure');
   }finally{f.close();}
 });
 test('timeline circuit breaker regression: timeouts do not trip, overlapping drop counts once, historyBefore strike survives healthy tail, evicted sub releases, and close does not record strikes',async()=>{
@@ -2390,6 +2399,10 @@ test('remote contiguous history refresh pulls only rows after the last seq, loop
     h=await rf.host.history(rf.a.id);
     assert.deepEqual(calls.slice(-2),[['after',150,40],['after',150,40]]);
     assert.equal(h.entries.at(-1).seqEnd,151);assert.equal(h.page.endCursor.seq,151);
+    head=1200;onMessage({type:'agent_stream'});
+    h=await rf.host.history(rf.a.id);assert.equal(h.page.endCursor.seq,1151);
+    // No new stream event: the next sync still catches the rest of the known backlog.
+    h=await rf.host.history(rf.a.id);assert.equal(h.page.endCursor.seq,head);
   }finally{rf.close();}
 });
 }
