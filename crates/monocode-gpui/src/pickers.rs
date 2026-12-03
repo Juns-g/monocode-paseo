@@ -584,9 +584,16 @@ impl ModelList {
             && let Some((catalog, stale)) =
                 monocode_core::catalog::cached_full_remote_catalog(&project)
         {
+            let has_incomplete = !catalog.errors.is_empty()
+                || catalog.providers.iter().any(|kind| {
+                    catalog
+                        .models
+                        .get(kind)
+                        .is_none_or(|models| models.is_empty())
+                });
             list.apply_remote_catalog(catalog, cx);
             should_discover = false;
-            silent_refresh = stale;
+            silent_refresh = stale || has_incomplete;
         } else {
             list.highlighted = list.current_index(cx);
         }

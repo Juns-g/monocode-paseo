@@ -318,6 +318,7 @@ pub(crate) struct OpenHistory {
     workspace_choices: Option<Vec<Value>>,
     pub(crate) timings: Value,
     machine_id: String,
+    pending_registration: bool,
 }
 struct PagedWindow {
     layout: crate::transcript::WindowLayout,
@@ -411,10 +412,12 @@ pub(crate) fn prepare_remote_open(
     client: Option<Arc<monocode_core::remote::Connections>>,
     initial: bool,
 ) -> Result<OpenHistory, String> {
-    prepare_remote_open_with(store, id, known, client, initial, false)
+    prepare_remote_open_with(store, id, known, client, initial, false, true)
 }
 /// `paged`: the host is already known to advertise `paseo.history-pages`; an
 /// initial open reads that from its own descriptor instead.
+/// `register_summary`: when `false`, callers fence registration on their own
+/// refresh generation before mutating the Store.
 pub(crate) fn prepare_remote_open_with(
     store: &Database,
     id: i64,
@@ -422,6 +425,7 @@ pub(crate) fn prepare_remote_open_with(
     client: Option<Arc<monocode_core::remote::Connections>>,
     initial: bool,
     paged: bool,
+    register_summary: bool,
 ) -> Result<OpenHistory, String> {
     let mut timings = OpenTimings::new();
     let (mut remote, mut settings, follow_ups) = {
@@ -484,14 +488,19 @@ pub(crate) fn prepare_remote_open_with(
     timings.mark("syncMs");
     let changed = initial
         || known.as_ref().map(|s| &s["revision"]) != snapshot.as_ref().map(|s| &s["revision"]);
+    let mut pending_registration = false;
     if let Some(snapshot) = snapshot.as_ref().filter(|_| changed) {
-        let store = locked(store)?;
-        timings.mark("registerLockWaitMs");
-        let summary = store.register_remote_summary(&remote.project, snapshot)?;
-        remote = store
-            .remote_session(summary.id)?
-            .ok_or("Remote session identity is missing")?;
-        settings = store.agent_settings(summary.id)?.unwrap_or_default();
+        if register_summary {
+            let store = locked(store)?;
+            timings.mark("registerLockWaitMs");
+            let summary = store.register_remote_summary(&remote.project, snapshot)?;
+            remote = store
+                .remote_session(summary.id)?
+                .ok_or("Remote session identity is missing")?;
+            settings = store.agent_settings(summary.id)?.unwrap_or_default();
+        } else {
+            pending_registration = true;
+        }
     }
     timings.mark("registerMs");
     let mut window = None;
@@ -541,6 +550,7 @@ pub(crate) fn prepare_remote_open_with(
         workspace_choices,
         timings,
         machine_id: machine.id,
+        pending_registration,
     })
 }
 
@@ -706,7 +716,7 @@ impl Conversation {
             .capabilities
             .contains("paseo.history-pages");
         let work = cx.background_executor().spawn(async move {
-            prepare_remote_open_with(&store, id, known, client, initial, paged)
+            prepare_remote_open_with(&store, id, known, client, initial, paged, false)
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -745,8 +755,8 @@ impl Conversation {
                 }
                 match result {
                     Ok(OpenHistory {
-                        remote,
-                        settings,
+                        mut remote,
+                        mut settings,
                         follow_ups,
                         snapshot,
                         history,
@@ -755,7 +765,30 @@ impl Conversation {
                         workspace_choices,
                         timings,
                         machine_id,
+                        pending_registration,
                     }) => {
+                        if pending_registration && let Some(snap) = snapshot.as_ref() {
+                            match locked(&this.store).and_then(|store| {
+                                let summary = store.register_remote_summary(&remote.project, snap)?;
+                                let updated_remote = store
+                                    .remote_session(summary.id)?
+                                    .ok_or("Remote session identity is missing")?;
+                                let updated_settings =
+                                    store.agent_settings(summary.id)?.unwrap_or_default();
+                                Ok((updated_remote, updated_settings))
+                            }) {
+                                Ok((updated_remote, updated_settings)) => {
+                                    remote = updated_remote;
+                                    settings = updated_settings;
+                                }
+                                Err(error) => {
+                                    this.remote_connection_error(&error, cx);
+                                    cx.emit(SessionChanged);
+                                    cx.notify();
+                                    return false;
+                                }
+                            }
+                        }
                         let install_started = std::time::Instant::now();
                         if initial && std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
                             this.remote_state.first_content_trace = Some(started);
@@ -2401,6 +2434,7 @@ mod rewind_tests {
                 }),
             )
             .unwrap();
+        let summary_id = summary.id;
         let store = Arc::new(Mutex::new(store));
         let view = cx.update(|cx| {
             cx.new(|cx| {
@@ -2442,6 +2476,14 @@ mod rewind_tests {
                     .update(cx, |t, cx| t.submit_prompt("Fresh optimistic prompt", &settings, cx));
             });
         });
+        // Update stored metadata while the stale refresh is paused; the discarded refresh
+        // must not overwrite this newer title in the Store either.
+        {
+            let guard = store.lock().unwrap();
+            let mut latest = guard.remote_session(summary_id).unwrap().unwrap();
+            latest.summary.title = "Fresh title after send".into();
+            guard.save_remote_session(&latest).unwrap();
+        }
         let rows_before_release = cx.update(|cx| {
             view.read(cx)
                 .transcript
@@ -2477,5 +2519,17 @@ mod rewind_tests {
                 "stale pre-send refresh must not truncate optimistic prompt; got {texts:?}"
             );
         });
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .remote_session(summary_id)
+                .unwrap()
+                .unwrap()
+                .summary
+                .title,
+            "Fresh title after send",
+            "discarded stale refresh must not overwrite newer saved metadata in the Store"
+        );
     }
 }

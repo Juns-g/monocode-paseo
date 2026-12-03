@@ -1042,9 +1042,9 @@ test('non-image, incomplete, unsupported and steer attachments never reach the d
   await assert.rejects(send({attachments:[imageRef()],activeTurnBehavior:'steer',runId:'t'}),/仅支持纯文本/);
   assert.equal(f.events.sends,0);f.close();
 });
-test('Paseo >= 0.18.2 hosts stream image attachments via uploadFile with role=image instead of inlining base64',async()=>{
+test('Paseo >= 0.18.2 hosts stream image attachments via uploadFile only when uploadedImageAttachments is advertised',async()=>{
   const f=fixture(),sent=[],uploads=[];
-  f.client.getLastServerInfoMessage=()=>({serverId:'fixture-server',version:'0.18.2',features:{nonAgentMessageQueue:true,usageReportUpdates:true}});
+  f.client.getLastServerInfoMessage=()=>({serverId:'fixture-server',version:'0.18.2',features:{nonAgentMessageQueue:true,usageReportUpdates:true,uploadedImageAttachments:true}});
   f.client.uploadFile=async input=>{
     uploads.push({fileName:input.fileName,mimeType:input.mimeType,size:input.bytes.byteLength});
     return {requestId:'up-1',error:null,file:{type:'uploaded_file',id:'u-img',fileName:input.fileName,mimeType:input.mimeType,size:input.bytes.byteLength,path:'/paseo/uploads/u-img/shot.png'}};
@@ -1061,6 +1061,14 @@ test('Paseo >= 0.18.2 hosts stream image attachments via uploadFile with role=im
     activeTurnBehavior:'interrupt',
     attachments:[{type:'uploaded_file',id:'u-img',fileName:'shot.png',mimeType:'image/png',size:PNG.length,path:'/paseo/uploads/u-img/shot.png',role:'image'}],
   }]);
+  // Without uploadedImageAttachments, fall back to inline base64 images even when usageReportUpdates is true.
+  uploads.length=0;sent.length=0;
+  f.client.getLastServerInfoMessage=()=>({serverId:'fixture-server',version:'0.18.1',features:{nonAgentMessageQueue:true,usageReportUpdates:true}});
+  await f.host.command({type:'send',sessionId:'a',commandId:'img-inline-fallback',text:'inline check',attachments:[imageRef()]});
+  assert.equal(uploads.length,0);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].images?.length,1);
+  assert.equal(sent[0].attachments,undefined);
   f.close();
 });
 test('Paseo 0.18.1 normal send and new-chat create+send immediately observe running status and user_message without vanishing',async()=>{
@@ -2436,5 +2444,65 @@ test('remote after-refresh advances past filtered empty pages and oversized tail
     assert.equal(h.entries.at(-1).item.text,'after-filtered');
     assert.equal(h.dirty,false);
   }finally{rf.close();}
+});
+
+test('pre-send directory scan cannot roll a running session back to idle and sends in other chats never disrupt history(a)',async()=>{
+  const f=fixture();
+  try{
+    const dir=f.directory;
+    f.a.cwd=dir;f.e.project.checkout.cwd=dir;
+    const mkAgent=(id,ws)=>({...f.a,id,workspaceId:ws,title:`Chat ${id}`,status:'idle',activeTurn:null,updatedAt:'2026-10-25T00:00:05Z'});
+    const agents=new Map([['a',{...f.a,status:'idle',activeTurn:null}],['b',mkAgent('b','wb')],['c',mkAgent('c','wc')],['d',mkAgent('d','wd')]]);
+    const entryFor=a=>({...f.e,agent:{...a},project:{...f.e.project,checkout:{...f.e.project.checkout,cwd:dir}}});
+    let pauseWorkspaces=null,workspacesPaused=null;
+    f.client.fetchAgentHistory=async()=>({entries:[...agents.values()].map(entryFor),pageInfo:{}});
+    f.client.fetchWorkspaces=async()=>{
+      if(pauseWorkspaces){workspacesPaused?.();await pauseWorkspaces;}
+      return {entries:[{id:'w',title:'Main',workspaceDirectory:dir},{id:'wb',title:'B',workspaceDirectory:dir},{id:'wc',title:'C',workspaceDirectory:dir},{id:'wd',title:'D',workspaceDirectory:dir}],pageInfo:{}};
+    };
+    f.client.fetchAgent=async id=>agents.has(id)?{agent:{...agents.get(id)}}:null;
+    f.client.sendAgentMessage=async id=>{
+      const cur=agents.get(id);
+      agents.set(id,{...cur,status:'running',activeTurn:{turnId:`turn-${id}`},updatedAt:'2026-10-25T00:01:00Z'});
+      return {accepted:true};
+    };
+    await f.host.directory(true);
+
+    // 1. Blocker 4: directory scan starts while 'a' is idle, pauses during workspace fetch;
+    // 'a' receives a send + running status event; stale directory scan must NOT roll 'a' back to idle.
+    const wsGate=Promise.withResolvers(),wsHit=Promise.withResolvers();
+    pauseWorkspaces=wsGate.promise;workspacesPaused=wsHit.resolve;
+    const staleScan=f.host.directory(true);
+    await wsHit.promise;
+    await f.host.command({type:'send',sessionId:'a',commandId:'send-a-1',text:'go'});
+    f.host.applyAgentStatus({payload:{agentId:'a',info:{...agents.get('a')}}});
+    assert.equal(f.host.entries.get('a').paseoBucket,'running');
+    pauseWorkspaces=null;workspacesPaused=null;wsGate.resolve();
+    await staleScan;
+    assert.equal(f.host.entries.get('a').agent.status,'running');
+    assert.equal(f.host.entries.get('a').paseoBucket,'running');
+
+    // 2. Blocker 5: three sends in unrelated chats b, c, d while history('a') is fetching
+    // must NOT invalidate or fail history('a'). Warm once so incremental fetch uses 1 call.
+    f.client.fetchAgentTimeline=async id=>({agent:{...agents.get(id)},epoch:'e1',entries:[{seqStart:1,seqEnd:1,timestamp:'2026-10-25T00:00:01Z',item:{type:'user_message',text:'hi'}}],startCursor:null,hasOlder:false});
+    await f.host.history('a');
+    f.host.histories.get('a').dirty=true;
+    const tlGate=Promise.withResolvers(),tlHit=Promise.withResolvers();
+    let tlCalls=0;
+    f.client.fetchAgentTimeline=async id=>{
+      tlCalls++;
+      if(id==='a'&&tlCalls===1){tlHit.resolve();await tlGate.promise;}
+      return {agent:{...agents.get(id)},epoch:'e1',entries:[{seqStart:1,seqEnd:1,timestamp:'2026-10-25T00:00:01Z',item:{type:'user_message',text:'hi'}},{seqStart:2,seqEnd:2,timestamp:'2026-10-25T00:00:02Z',item:{type:'assistant_message',text:'working'}}],startCursor:null,hasOlder:false};
+    };
+    const histPromise=f.host.history('a');
+    await tlHit.promise;
+    await f.host.command({type:'send',sessionId:'b',commandId:'send-b-1',text:'b'});
+    await f.host.command({type:'send',sessionId:'c',commandId:'send-c-1',text:'c'});
+    await f.host.command({type:'send',sessionId:'d',commandId:'send-d-1',text:'d'});
+    tlGate.resolve();
+    const h=await histPromise;
+    assert.equal(tlCalls,1,'unrelated sends in b/c/d must not force retries of history(a)');
+    assert.equal(h.snapshot.session.id,'a');
+  }finally{f.close();}
 });
 }

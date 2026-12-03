@@ -215,10 +215,19 @@ pub fn cached_full_remote_catalog(cwd: &str) -> Option<(RemoteCatalog, bool)> {
         .map(|(catalog, _)| (catalog.clone(), true))
 }
 
+fn remote_provider_cached_ok(catalog: &RemoteCatalog, kind: Kind) -> bool {
+    !catalog.errors.contains_key(&kind)
+        && (!catalog.providers.contains(&kind)
+            || catalog
+                .models
+                .get(&kind)
+                .is_some_and(|models| !models.is_empty()))
+}
+
 pub fn remote_models(cwd: &str, provider: &str) -> Result<Vec<Model>, String> {
     let kind = Kind::parse(provider).ok_or("Unknown remote provider")?;
     let mut catalog = match cached_full_remote_catalog(cwd) {
-        Some((cached, false)) => cached,
+        Some((cached, false)) if remote_provider_cached_ok(&cached, kind) => cached,
         _ => remote_catalog(cwd)?,
     };
     if !catalog.providers.contains(&kind) {
@@ -1093,6 +1102,22 @@ mod tests {
             cached_full_remote_catalog("remote://catalog-memory-test/other").unwrap();
         assert!(fallback_stale);
         assert_eq!(fallback.providers, [Kind::Hermes]);
+    }
+    #[test]
+    fn remote_provider_cached_ok_requires_no_error_and_non_empty_models() {
+        let catalog = RemoteCatalog {
+            providers: vec![Kind::Codex, Kind::Claude, Kind::Devin],
+            models: std::collections::HashMap::from([
+                (Kind::Codex, vec![model("codex:gpt-test", "Test")]),
+                (Kind::Claude, vec![model("claude:opus", "Opus")]),
+                (Kind::Devin, vec![]),
+            ]),
+            errors: std::collections::HashMap::from([(Kind::Claude, "Sign in on the host".into())]),
+        };
+        assert!(remote_provider_cached_ok(&catalog, Kind::Codex));
+        assert!(!remote_provider_cached_ok(&catalog, Kind::Claude));
+        assert!(!remote_provider_cached_ok(&catalog, Kind::Devin));
+        assert!(remote_provider_cached_ok(&catalog, Kind::Cursor));
     }
     #[test]
     fn acp_catalogs_accept_grouped_options_and_legacy_models() {
