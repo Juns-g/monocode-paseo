@@ -373,3 +373,75 @@ test('direct transport: connect errors that quote the saved connection are redac
     rmSync(dir, {recursive: true, force: true});
   }
 });
+
+test('routed disable tears down cached endpoint, openHostRoute cancel closes route without client, and cancelled direct error stays redacted', async () => {
+  const {writeFileSync} = await import('node:fs');
+  const {savedHostsReader} = await import('./hosts.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'paseo-hosts-disable-race-'));
+  try {
+    // 1. Routed mode: disabling a connected host rejects repeat connect and closes cached endpoint.
+    const hosts = [{registrationId: 'reg-r', serverId: 'srv-r', label: 'Routed', enabled: true, status: 'online'}];
+    let closedCount = 0;
+    const origin = makeOrigin({hosts});
+    const routedReg = new HostRegistry({
+      originClient: origin, baseDirectory: dir, token: TOKEN, transport: 'routed',
+      createRoutedClient: ({serverId}) => ({
+        connect: async () => {}, close: () => { closedCount++; }, setReconnectEnabled: () => {},
+        getLastServerInfoMessage: () => ({serverId, version: '0.19.0-beta.1'}),
+        subscribeConnectionStatus: () => () => {}, subscribeRawMessages: () => () => {},
+      }),
+      createAdapter: (client, _d, o) => ({serverId: o.expectedServerId, isRemoteHost: true, connected: false, invalidate() {}, async directory() {}, close() { client.close(); }}),
+      createServer: makeFakeHttpServer,
+    });
+    const linked = await routedReg.connect('srv-r');
+    assert.match(linked.endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
+    hosts[0].enabled = false;
+    await assert.rejects(routedReg.connect('srv-r'), /已停用/);
+    assert.equal(closedCount, 1);
+    assert.equal(routedReg.routed.has('srv-r'), false);
+    routedReg.close();
+
+    // 2. openHostRoute cancellation closes route without creating routed client.
+    let resolveRoute, routedClients = 0;
+    const raceOrigin = makeOrigin({hosts: [{registrationId: 'reg-c', serverId: 'srv-c', label: 'Race', enabled: true, status: 'online'}]});
+    raceOrigin.openHostRoute = () => new Promise(r => { resolveRoute = () => r('route-race-1'); });
+    const raceReg = new HostRegistry({
+      originClient: raceOrigin, baseDirectory: dir, token: TOKEN, transport: 'routed',
+      createRoutedClient: () => { routedClients++; throw Error('should not be called'); },
+      createAdapter: () => ({}), createServer: makeFakeHttpServer,
+    });
+    const pendingRoute = raceReg.connect('srv-c');
+    await new Promise(r => setTimeout(r, 10));
+    raceReg.close();
+    resolveRoute();
+    await assert.rejects(pendingRoute, /连接已取消/);
+    assert.equal(routedClients, 0);
+    assert.deepEqual(raceOrigin.closedRoutes, ['route-race-1']);
+
+    // 3. Cancelled direct connect still redacts saved connection from thrown error.
+    const connection = 'https://app.paseo.sh/#offer=CANCELSECRET';
+    const hostsPath = join(dir, 'hosts.json');
+    writeFileSync(hostsPath, JSON.stringify([{registrationId: 'hst-d', serverId: 'srv-d', label: 'Direct', enabled: true, status: 'online', connection}]));
+    let rejectConnect;
+    const directReg = new HostRegistry({
+      originClient: {getLastServerInfoMessage: () => null, listHosts: async () => { throw Error('down'); }},
+      baseDirectory: dir, token: TOKEN, localServerId: 'srv-local', readSavedHosts: savedHostsReader(hostsPath),
+      createDirectClient: () => ({connect: () => new Promise((_, rej) => { rejectConnect = rej; }), close() {}, getLastServerInfoMessage: () => null}),
+      createRoutedClient: () => { throw Error('unexpected'); },
+      createAdapter: (client) => ({serverId: 'srv-d', isRemoteHost: true, invalidate() {}, async directory() {}, close() { client.close(); }}),
+      createServer: makeFakeHttpServer,
+    });
+    const pendingDirect = directReg.connect('srv-d');
+    await new Promise(r => setTimeout(r, 10));
+    writeFileSync(hostsPath, JSON.stringify([{registrationId: 'hst-d', serverId: 'srv-d', label: 'Direct', enabled: false, status: 'online', connection}]));
+    await directReg.list();
+    rejectConnect(Error(`Socket failed for ${connection}`));
+    const err = await pendingDirect.catch(e => e);
+    assert.equal(err.message.includes('CANCELSECRET'), false);
+    assert.equal(String(err.stack).includes('CANCELSECRET'), false);
+    assert.equal(directReg.failures.has('srv-d'), false);
+    directReg.close();
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});

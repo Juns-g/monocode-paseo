@@ -240,8 +240,16 @@ export class HostRegistry {
       if (existing.connecting) {
         return existing.connecting;
       }
+      if (!saved && !existing.direct && this.origin.getLastServerInfoMessage?.()?.features?.connectedHosts === true) {
+        const dir = await this.originDirectory(true);
+        const summary = dir?.hosts?.find(h => h.serverId === serverId);
+        if (!summary || !summary.enabled) {
+          this.disposeRecord(serverId, existing);
+          throw Error(`远程宿主机 ${summary?.label || existing.label || serverId} 已停用`);
+        }
+      }
       // A direct link reconnects by itself: keep its endpoint instead of tearing it down.
-      if (existing.endpoint && (existing.host?.connected || existing.direct)) {
+      if (this.routed.get(serverId) === existing && existing.endpoint && (existing.host?.connected || existing.direct)) {
         return {
           serverId,
           label: existing.label,
@@ -291,6 +299,9 @@ export class HostRegistry {
           }
           record.label = summary.label;
         }
+        if (this.routed.get(serverId) !== record) {
+          throw Error(`远程宿主机 ${record.label} 连接已取消`);
+        }
 
         const hostDir = hostStateDirectory(this.baseDirectory, serverId);
         mkdirSync(hostDir, {recursive: true, mode: 0o700});
@@ -300,6 +311,9 @@ export class HostRegistry {
         } else {
           const scopeId = `monocode-paseo-routed-${randomUUID()}`;
           openedRouteId = await this.origin.openHostRoute(serverId, scopeId);
+          if (this.routed.get(serverId) !== record) {
+            throw Error(`远程宿主机 ${record.label} 连接已取消`);
+          }
           client = this.createRoutedClient({
             origin: this.origin,
             serverId,
@@ -384,9 +398,11 @@ export class HostRegistry {
           transport: direct ? 'direct' : 'routed',
         };
       } catch (error) {
-        if (direct && this.routed.get(serverId) === record) {
+        if (direct) {
           const message = redactConnection(error?.message || 'Direct host connection failed', row.connection);
-          this.failures.set(serverId, {at: Date.now(), error: {code: 'host_offline', message}});
+          if (this.routed.get(serverId) === record) {
+            this.failures.set(serverId, {at: Date.now(), error: {code: 'host_offline', message}});
+          }
           if (error && typeof error === 'object' && error.message !== message) {
             try { error.message = message; } catch {}
             if (typeof error.stack === 'string') try { error.stack = redactConnection(error.stack, row.connection); } catch {}
