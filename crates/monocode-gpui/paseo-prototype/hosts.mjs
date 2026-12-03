@@ -115,6 +115,18 @@ export class HostRegistry {
     return {active, connected};
   }
 
+  reconcileSavedHosts(saved) {
+    if (!saved) return;
+    const byId = new Map();
+    for (const h of saved) if (h.serverId) byId.set(h.serverId, h);
+    for (const [serverId, record] of [...this.routed.entries()]) {
+      const row = byId.get(serverId);
+      if ((row && !row.enabled) || (record.direct && !row)) {
+        this.disposeRecord(serverId, record);
+      }
+    }
+  }
+
   verifyToken(value) {
     return typeof value === 'string'
       && typeof this.token === 'string'
@@ -132,6 +144,7 @@ export class HostRegistry {
     const originUp = info?.features?.connectedHosts === true;
     const saved = this.savedHosts();
     if (saved) {
+      this.reconcileSavedHosts(saved);
       // Works with the origin daemon down: our own live link decides; the origin's view only fills unlinked hosts.
       const originRows = new Map();
       if (originUp) {
@@ -180,6 +193,10 @@ export class HostRegistry {
       supported: true,
       self,
       hosts: (dir?.hosts ?? []).map(h => {
+        if (h.serverId && !h.enabled) {
+          const disabled = this.routed.get(h.serverId);
+          if (disabled) this.disposeRecord(h.serverId, disabled);
+        }
         const active = h.serverId ? this.routed.get(h.serverId) : null;
         const connected = Boolean(active?.endpoint && active.host?.connected);
         return {
@@ -213,6 +230,11 @@ export class HostRegistry {
       throw Error('Local host is already connected as primary');
     }
 
+    const saved = this.savedHosts();
+    this.reconcileSavedHosts(saved);
+    const row = saved?.find(h => h.serverId === serverId) ?? null;
+    if (row && !row.enabled) throw Error(`远程宿主机 ${row.label || serverId} 已停用`);
+
     const existing = this.routed.get(serverId);
     if (existing) {
       if (existing.connecting) {
@@ -232,8 +254,6 @@ export class HostRegistry {
       this.disposeRecord(serverId, existing);
     }
 
-    const row = this.savedHosts()?.find(h => h.serverId === serverId) ?? null;
-    if (row && !row.enabled) throw Error(`远程宿主机 ${row.label || serverId} 已停用`);
     const direct = this.transport !== 'routed' && typeof this.createDirectClient === 'function'
       && typeof row?.connection === 'string' && row.connection.length > 0;
     if (this.transport === 'direct' && !direct) throw Error('No direct connection saved for this Paseo host');
@@ -311,6 +331,9 @@ export class HostRegistry {
         await (direct
           ? withTimeout(client.connect(), this.directConnectTimeoutMs, `远程宿主机 ${record.label} 直连超时`)
           : client.connect());
+        if (this.routed.get(serverId) !== record) {
+          throw Error(`远程宿主机 ${record.label} 连接已取消`);
+        }
         const observed = client.getLastServerInfoMessage?.()?.serverId;
         if (observed !== serverId) {
           throw Error(`Remote Paseo host identity mismatch (expected ${serverId}, got ${observed ?? 'none'})`);
@@ -341,6 +364,9 @@ export class HostRegistry {
             resolve();
           });
         });
+        if (this.routed.get(serverId) !== record) {
+          throw Error(`远程宿主机 ${record.label} 连接已取消`);
+        }
         const addr = server.address();
         if (!addr || typeof addr !== 'object' || !addr.port) {
           throw Error('Failed to bind loopback server for remote Paseo host');
@@ -358,7 +384,7 @@ export class HostRegistry {
           transport: direct ? 'direct' : 'routed',
         };
       } catch (error) {
-        if (direct) {
+        if (direct && this.routed.get(serverId) === record) {
           const message = redactConnection(error?.message || 'Direct host connection failed', row.connection);
           this.failures.set(serverId, {at: Date.now(), error: {code: 'host_offline', message}});
           if (error && typeof error === 'object' && error.message !== message) {

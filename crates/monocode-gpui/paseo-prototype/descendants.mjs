@@ -474,7 +474,9 @@ export async function queryDescendants({
         );
         const tracked = rpc.then(
           page => {
-            node.host.recordTimelineSuccess?.(node.agentId, 'summary');
+            if (latestSummaryRequest.get(node.key) === requestSeq) {
+              node.host.recordTimelineSuccess?.(node.agentId, 'summary');
+            }
             return page;
           },
           error => {

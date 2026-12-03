@@ -2405,4 +2405,36 @@ test('remote contiguous history refresh pulls only rows after the last seq, loop
     h=await rf.host.history(rf.a.id);assert.equal(h.page.endCursor.seq,head);
   }finally{rf.close();}
 });
+
+test('remote after-refresh advances past filtered empty pages and oversized tail keeps historyBefore cursor',async()=>{
+  const rf=remoteFixture('srv-empty-tail');
+  try{
+    const row=(seq,text=`m${seq}`)=>({seqStart:seq,seqEnd:seq,timestamp:'2026-11-24T00:00:00Z',item:{type:'assistant_message',text}});
+    const range=(a,b)=>Array.from({length:b-a+1},(_,i)=>row(a+i));
+    let onMessage;const afterSeqs=[];
+    rf.client.subscribeAgentTimeline=(_,cb)=>{onMessage=cb;return Object.assign(()=>{},{ready:Promise.resolve()});};
+    rf.client.fetchAgentTimeline=async(_,o)=>{
+      if(o.direction==='tail'){
+        return {agent:rf.a,epoch:'e1',hasOlder:false,startCursor:{epoch:'e1',seq:1},endCursor:{epoch:'e1',seq:1005},entries:range(1,1005)};
+      }
+      afterSeqs.push(o.cursor.seq);
+      if(o.cursor.seq===1005){
+        return {agent:rf.a,epoch:'e1',reset:false,staleCursor:false,gap:false,hasNewer:true,endCursor:{epoch:'e1',seq:1045},entries:[]};
+      }
+      return {agent:rf.a,epoch:'e1',reset:false,staleCursor:false,gap:false,hasNewer:false,endCursor:{epoch:'e1',seq:1046},entries:[row(1046,'after-filtered')]};
+    };
+    let h=await rf.host.history(rf.a.id);
+    assert.equal(h.entries.length,1000);
+    assert.equal(h.entries[0].seqStart,6);
+    assert.equal(h.page.hasOlder,true);
+    assert.deepEqual(h.snapshot.session.historyWindow,{epoch:'e1',before:6});
+    onMessage({type:'agent_stream'});
+    h=await rf.host.history(rf.a.id);
+    assert.deepEqual(afterSeqs,[1005,1045]);
+    assert.equal(h.page.endCursor.seq,1046);
+    assert.equal(h.entries.at(-1).seqEnd,1046);
+    assert.equal(h.entries.at(-1).item.text,'after-filtered');
+    assert.equal(h.dirty,false);
+  }finally{rf.close();}
+});
 }

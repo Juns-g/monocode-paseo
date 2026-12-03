@@ -532,7 +532,8 @@ impl Store {
                     .as_ref()
                     .is_none_or(|id| live_host_ids.contains(id))
                 || !remote.outbox.is_empty()
-                || !remote.uploads.is_empty();
+                || !remote.uploads.is_empty()
+                || remote.rejected.is_some();
             if !keep && *id >= 0 {
                 removed.push(*id);
             }
@@ -1222,6 +1223,12 @@ mod tests {
         let mut binding = store.remote_session(pending.id).unwrap().unwrap();
         binding.outbox.push(json!({"commandId":"keep-original"}));
         store.save_remote_session(&binding).unwrap();
+        let rejected = store
+            .register_remote_summary(&project, &snapshot("rejected"))
+            .unwrap();
+        let mut rejected_binding = store.remote_session(rejected.id).unwrap().unwrap();
+        rejected_binding.rejected = Some(json!({"commands":[{"commandId":"restore-me"}]}));
+        store.save_remote_session(&rejected_binding).unwrap();
         let present = store
             .register_remote_summary(&project, &snapshot("present"))
             .unwrap();
@@ -1236,7 +1243,7 @@ mod tests {
             )
             .unwrap();
         assert!(store.remote_session(gone.id).unwrap().is_none());
-        for id in [blank.id, pending.id, present.id, elsewhere.id] {
+        for id in [blank.id, pending.id, rejected.id, present.id, elsewhere.id] {
             assert!(store.remote_session(id).unwrap().is_some());
         }
     }

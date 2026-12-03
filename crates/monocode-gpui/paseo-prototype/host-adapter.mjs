@@ -492,21 +492,25 @@ export class PaseoHost {
     const fetch=async o=>{const page=await this.client.fetchAgentTimeline(id,{projection:'canonical',...o});if(page.agent?.id!==id)throw Error('Timeline agent identity mismatch');return page;};
     if(h.page&&h.entries.length&&!h.reload){
       // `after` is exclusive of cursor.seq; endCursor advances only through contiguous source rows; a grown row keeps its seqStart.
-      let rows=h.entries,end=h.page.endCursor?.seq??h.entries.at(-1).seqEnd,last=null,ok=true;
+      let rows=h.entries,end=h.page.endCursor?.seq??h.entries.at(-1).seqEnd,last=null,lastAdvanced=false,ok=true;
       for(let i=0;i<25;i++){
         const next=await fetch({direction:'after',cursor:{epoch:h.page.epoch,seq:end},limit:REMOTE_HISTORY_AFTER});
         if(next.epoch!==h.page.epoch||next.reset||next.staleCursor||next.gap){ok=false;break;}
         if(next.entries.length)rows=joinEntries(rows,next.entries);
-        last=next;if(next.endCursor)end=next.endCursor.seq;
-        if(!next.hasNewer||!next.entries.length)break;
+        last=next;
+        const nextEnd=next.endCursor?.seq??next.entries.at(-1)?.seqEnd;
+        lastAdvanced=typeof nextEnd==='number'&&nextEnd>end;
+        if(lastAdvanced)end=nextEnd;
+        if(!next.hasNewer||!lastAdvanced)break;
       }
       if(ok){
         const kept=rows===h.entries?rows:rows.slice(-1000);
-        return {entries:kept,hasMore:last?.hasNewer===true&&last.entries.length>0,page:{...h.page,...(last?{window:last.window}:{}),endCursor:{epoch:h.page.epoch,seq:end},hasOlder:h.page.hasOlder||kept.length<rows.length}};
+        return {entries:kept,hasMore:last?.hasNewer===true&&lastAdvanced,page:{...h.page,...(last?{window:last.window}:{}),endCursor:{epoch:h.page.epoch,seq:end},hasOlder:Boolean(h.page.hasOlder||kept.length<rows.length)}};
       }
     }
     const page=await fetch({direction:'tail',limit:REMOTE_HISTORY_TAIL});
-    return {entries:page.entries.slice(-1000),page};
+    const entries=page.entries.slice(-1000);
+    return {entries,page:{...page,hasOlder:Boolean(page.hasOlder||entries.length<page.entries.length)}};
   }
   async history(id){
     const minSeq=this.mutationSeq;
@@ -595,7 +599,7 @@ export class PaseoHost {
           if(page.agent?.id!==id)throw Error('Timeline agent identity mismatch');
           let rows=page.entries,cursor=page.startCursor,hasOlder=page.hasOlder;
           if(h.page?.epoch===page.epoch && h.entries.length && !page.reset && !page.staleCursor && (h.entries.at(-1)?.seqEnd??0)+1>=(rows[0]?.seqStart??0)){
-            rows=joinEntries(h.entries,rows).slice(-1000);hasOlder=h.page.hasOlder||rows.length===1000;
+            const joined=joinEntries(h.entries,rows);rows=joined.slice(-1000);hasOlder=Boolean(h.page.hasOlder||rows.length<joined.length);
           }else{
             while(hasOlder && rows.length<1000){
               const older=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'before',cursor,limit:100});
@@ -605,7 +609,7 @@ export class PaseoHost {
             // Do not lose changes that arrived while older pages were loading.
             const tail=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'tail',limit:100});
             if(tail.agent?.id!==id||tail.epoch!==page.epoch)throw Error('History epoch changed; retry');
-            rows=joinEntries(rows,tail.entries).slice(-1000);page=tail;
+            const joined=joinEntries(rows,tail.entries);rows=joined.slice(-1000);hasOlder=Boolean(hasOlder||rows.length<joined.length);page=tail;
           }
           next={entries:rows,page:{...page,hasOlder}};
         }

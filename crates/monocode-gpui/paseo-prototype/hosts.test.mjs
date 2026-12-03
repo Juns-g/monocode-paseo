@@ -328,6 +328,16 @@ test('direct transport: hosts.json directory and identity-pinned direct links wo
     writeFileSync(hostsPath, JSON.stringify([row('srv-byte', 'Byte'), row('srv-new', 'Newbox', {enabled: false})]), {mode: 0o600});
     listed = await registry.list();
     assert.deepEqual(listed.hosts.map(h => [h.serverId, h.status]), [['srv-byte', 'online'], ['srv-new', 'disabled']]);
+
+    // Disabling an already-connected direct host tears down its client/server and refuses reconnect.
+    writeFileSync(hostsPath, JSON.stringify([row('srv-byte', 'Byte', {enabled: false}), row('srv-new', 'Newbox', {enabled: false})]), {mode: 0o600});
+    listed = await registry.list();
+    assert.equal(listed.hosts[0].status, 'disabled');
+    assert.equal(listed.hosts[0].connected, false);
+    assert.equal(listed.hosts[0].connectedEndpoint, null);
+    assert.equal(made[0].closed, true);
+    assert.equal(registry.routed.has('srv-byte'), false);
+    await assert.rejects(registry.connect('srv-byte'), /已停用/);
   } finally {
     registry.close();
     rmSync(dir, {recursive: true, force: true});
