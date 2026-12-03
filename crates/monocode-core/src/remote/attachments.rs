@@ -206,7 +206,10 @@ pub fn decode_file_url_or_path(raw: &str) -> Option<String> {
             .get(5..)
             .unwrap_or("")
             .trim_start_matches("//");
-        let rest = if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+        let rest = if rest
+            .get(..10)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
+        {
             &rest[9..]
         } else {
             rest
@@ -332,9 +335,19 @@ pub fn read_remote_image(
 ) -> Result<(Vec<u8>, String), String> {
     let connections = super::default_connections()?;
     let machine = connections.machine_for_environment(environment)?;
+    read_remote_image_with(environment, cwd, path, |method, params| {
+        connections.request(&machine.id, method, params)
+    })
+}
+
+fn read_remote_image_with(
+    environment: &str,
+    cwd: &str,
+    path: &str,
+    mut request: impl FnMut(&str, Value) -> Result<Value, String>,
+) -> Result<(Vec<u8>, String), String> {
     match download_remote_image(|offset| {
-        connections.request(
-            &machine.id,
+        request(
             "paseo.readImage",
             json!({"cwd": cwd, "path": path, "offset": offset}),
         )
@@ -355,24 +368,30 @@ pub fn read_remote_image(
             }
             // Standard non-Paseo Monocode hosts do not implement `paseo.readImage`;
             // fall back to `workspace.run` `read_binary_file` when available.
-            let host_path = if path.starts_with('/')
-                || (path.len() >= 2 && path.as_bytes()[1] == b':')
-            {
+            let qualified = if path.starts_with(super::REMOTE_PATH_PREFIX) {
                 path.to_owned()
+            } else if path.starts_with('/') || crate::files::windows_path(path) {
+                super::remote_path(environment, path)
             } else {
-                format!("{}/{}", cwd.trim_end_matches('/'), path.trim_start_matches("./"))
+                let joined = format!(
+                    "{}/{}",
+                    cwd.trim_end_matches('/'),
+                    path.trim_start_matches("./")
+                );
+                super::remote_path(environment, &joined)
             };
-            let qualified = super::remote_path(environment, &host_path);
-            let encoded = connections
-                .request(
-                    &machine.id,
-                    "workspace.run",
-                    json!({"command": "read_binary_file", "args": {"path": qualified}}),
-                )
-                .map_err(|_| primary_err.clone())?;
-            let encoded = encoded
-                .as_str()
-                .ok_or(primary_err)?;
+            let encoded = crate::files::remote::run_with(
+                "read_binary_file",
+                json!({"path": qualified}),
+                |target, params| {
+                    if target != environment {
+                        return Err("Image belongs to another machine".into());
+                    }
+                    request("workspace.run", params)
+                },
+            )
+            .map_err(|_| primary_err.clone())?;
+            let encoded = encoded.as_str().ok_or(primary_err)?;
             let bytes = STANDARD
                 .decode(encoded)
                 .map_err(|e| format!("Invalid remote image content: {e}"))?;
@@ -527,6 +546,57 @@ mod tests {
         assert_eq!(
             decode_file_url_or_path("./relative/pic.webp").as_deref(),
             Some("./relative/pic.webp")
+        );
+    }
+
+    #[test]
+    fn malformed_file_urls_preserve_multibyte_paths() {
+        for rest in ["[a中文图片]/图.png", "[ééééé]/shot.png"] {
+            let url = format!("file://{rest}");
+            assert!(url::Url::parse(&url).is_err());
+            assert_eq!(decode_file_url_or_path(&url).as_deref(), Some(rest));
+        }
+    }
+
+    #[test]
+    fn remote_image_fallback_sends_host_absolute_path() {
+        for (cwd, path, absolute) in [
+            ("/project", "./img/图.png", "/project/img/图.png"),
+            ("/project", "1:1.png", "/project/1:1.png"),
+            ("/project", "a:1.png", "/project/a:1.png"),
+            ("C:/project", r"D:\images\a.png", "D:/images/a.png"),
+            ("C:/project", "C:/images/a.png", "C:/images/a.png"),
+            (
+                "/project",
+                "remote://env/project/img.png",
+                "/project/img.png",
+            ),
+            (
+                "C:/project",
+                r"\\server\share\img.png",
+                "//server/share/img.png",
+            ),
+        ] {
+            let png = b"\x89PNG\r\n\x1a\n";
+            let result = read_remote_image_with("env", cwd, path, |method, params| {
+                if method == "paseo.readImage" {
+                    return Err("Unsupported host method".into());
+                }
+                assert_eq!(method, "workspace.run");
+                assert_eq!(
+                    params,
+                    json!({"command":"read_binary_file","args":{"path":absolute}})
+                );
+                Ok(json!(STANDARD.encode(png)))
+            });
+            assert_eq!(result.unwrap(), (png.to_vec(), "image/png".into()));
+        }
+        assert!(
+            read_remote_image_with("env", "/project", "remote://other/a.png", |method, _| {
+                assert_eq!(method, "paseo.readImage");
+                Err("Unsupported host method".into())
+            })
+            .is_err()
         );
     }
 

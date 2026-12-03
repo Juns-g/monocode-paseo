@@ -22,7 +22,7 @@ pub fn run_remote_command(command: &str, args: Value) -> Result<Value, String> {
     })
 }
 
-fn run_with(
+pub(crate) fn run_with(
     command: &str,
     args: Value,
     request: impl FnOnce(&str, Value) -> Result<Value, String>,
