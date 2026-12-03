@@ -1629,6 +1629,35 @@ test('windowed remote directory sorts newest-first, excludes archived, stops at 
   }finally{rf.close();}
 });
 
+test('remote project remains open for new sessions when the recent window is empty',async()=>{
+  const rf=remoteFixture('srv-dormant');
+  try{
+    rf.host.recentDays=7;
+    rf.a.updatedAt=new Date(Date.now()-8*86400000).toISOString();
+    let pages=0;
+    rf.client.fetchAgentHistory=async()=>{pages++;return {entries:[rf.e],pageInfo:{nextCursor:'older'}};};
+    const list=async params=>(await rf.host.request('projects.list',params)).result;
+    assert.deepEqual(await list({}),[]);
+    const [project]=await list({includeAll:true,includeIcons:true});
+    assert.equal(project.cwd,REMOTE_CWD);
+    assert.equal(pages,1);
+    assert.deepEqual((await rf.host.request('sessions.list',{projectId:project.id})).result,[]);
+    rf.client.createWorkspace=async({source})=>{
+      assert.deepEqual(source,{kind:'directory',path:REMOTE_CWD});
+      return {workspace:{id:'new-workspace'}};
+    };
+    rf.client.createAgent=async({agentId,workspaceId,config})=>({...rf.a,id:agentId,workspaceId,cwd:config.cwd});
+    const created=(await rf.host.request('commands.dispatch',{type:'create',commandId:'dormant-create',
+      projectId:project.id,harness:'codex',model:'codex:gpt-5.4'})).result;
+    assert.equal(created.paseoCreated,true);
+
+    rf.client.fetchAgentHistory=async()=>({entries:[],pageInfo:{}});
+    rf.client.listProjects=async()=>({projects:[{projectRootPath:'/idle',projectDisplayName:'Idle'}]});
+    await rf.host.directory(true);
+    assert.deepEqual((await list({includeAll:true})).map(p=>[p.cwd,p.name]),[['/idle','Idle']]);
+  }finally{rf.close();}
+});
+
 test('windowed remote directory serves a stale snapshot immediately and triggers exactly one background refresh',async()=>{
   const rf=remoteFixture('srv-swr');
   try{
@@ -1693,6 +1722,7 @@ test('remote contiguous history refresh pulls only rows after the last seq, loop
     rf.client.subscribeAgentTimeline=(_,cb)=>{onMessage=cb;return Object.assign(()=>{},{ready:Promise.resolve()});};
     rf.client.fetchAgentTimeline=async(_,o)=>{calls.push([o.direction,o.cursor?.seq??null,o.limit]);
       if(o.direction==='tail')return {agent:rf.a,epoch:'e1',hasOlder:true,endCursor:{epoch:'e1',seq:head},entries:range(head-o.limit+1,head)};
+      if(o.direction==='before')return {agent:rf.a,epoch:'e1',hasOlder:true,entries:range(o.cursor.seq-o.limit,o.cursor.seq-1)};
       // 'after' is exclusive of cursor.seq; a grown last row comes back whole with the same seqStart.
       const from=o.cursor.seq+1,to=Math.min(head,o.cursor.seq+o.limit),entries=[...(grown&&o.cursor.seq===100?[grown]:[]),...(from<=to?range(from,to):[])];
       return {agent:rf.a,epoch:'e1',reset:false,staleCursor:false,gap:false,hasNewer:to<head,endCursor:entries.length?{epoch:'e1',seq:Math.max(o.cursor.seq,to)}:null,entries};};
@@ -1707,6 +1737,19 @@ test('remote contiguous history refresh pulls only rows after the last seq, loop
     assert.equal(h.snapshot.session.historyWindow.before,61);
     onMessage({type:'agent.timeline.replacement'});
     h=await rf.host.history(rf.a.id);assert.deepEqual(calls.at(-1),['tail',null,40]);assert.equal(h.entries.length,40);
+    head+=1001;onMessage({type:'agent_stream'});
+    const beforeCatchup=calls.length;
+    h=await rf.host.history(rf.a.id);
+    assert.equal(calls.length-beforeCatchup,26);
+    assert.equal(h.entries.at(-1).seqEnd,head);
+    const boundary=head-39;
+    assert.deepEqual(h.snapshot.session.historyWindow,{epoch:'e1',before:boundary});
+    const older=(await rf.host.request('sessions.historyBefore',{sessionId:rf.a.id,epoch:'e1',before:boundary,limit:40})).result;
+    assert.deepEqual(calls.at(-1),['before',boundary,40]);
+    assert.equal(older.before,boundary-40);
+    const caughtUp=calls.length;
+    await rf.host.history(rf.a.id);
+    assert.equal(calls.length,caughtUp);
   }finally{rf.close();}
 });
 }

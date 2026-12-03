@@ -1236,11 +1236,14 @@ fn observe_window(capabilities: Vec<&'static str>) -> Vec<Update> {
     let host = Host::with_capabilities(capabilities, move |_| {
         polls += 1;
         // The host's bounded window slides by one block between snapshots.
-        let value = match polls {
+        let mut value = match polls {
             1 => windowed(1, "running", &["a", "b", "c"]),
             2 => windowed(2, "running", &["b", "c", "d"]),
-            _ => windowed(3, "idle", &["c", "d", "e"]),
+            3 => windowed(3, "running", &["c", "d", "e"]),
+            _ => windowed(4, "idle", &["tail"]),
         };
+        let before = if polls == 4 { 1101 } else { polls };
+        value["session"]["historyWindow"] = json!({"before":before,"epoch":"e"});
         Some(json!({"kind":"snapshot","value":value}))
     });
     let (tx, rx) = async_channel::unbounded();
@@ -1268,37 +1271,43 @@ fn observe_window(capabilities: Vec<&'static str>) -> Vec<Update> {
 #[test]
 fn paged_paseo_live_window_slide_is_relative_to_the_slid_window() {
     let updates = observe_window(vec!["paseo.steer", "paseo.history-pages"]);
-    let layouts: Vec<_> = updates.iter().filter_map(|u| u.window.clone()).collect();
+    let layouts: Vec<_> = updates.iter().filter_map(|u| u.window.as_ref().map(|w| &w.layout)).collect();
     let ids = |layout: &crate::transcript::WindowLayout| -> Vec<String> {
         layout.iter().map(|(id, _)| id.clone()).collect()
     };
-    assert_eq!(layouts.len(), 3, "{} updates", updates.len());
-    assert_eq!(ids(&layouts[0]), ["a", "b", "c"]);
-    assert_eq!(ids(&layouts[1]), ["b", "c", "d"]);
-    assert_eq!(ids(&layouts[2]), ["c", "d", "e"]);
+    assert_eq!(layouts.len(), 4, "{} updates", updates.len());
+    assert_eq!(ids(layouts[0]), ["a", "b", "c"]);
+    assert_eq!(ids(layouts[1]), ["b", "c", "d"]);
+    assert_eq!(ids(layouts[2]), ["c", "d", "e"]);
     let rows = |layout: &crate::transcript::WindowLayout, id: &str| {
         layout.iter().find(|(i, _)| i == id).unwrap().1
     };
-    assert!(rows(&layouts[0], "a") > 0);
+    assert!(rows(layouts[0], "a") > 0);
     let sent: Vec<_> = updates.iter().filter(|u| u.window.is_some()).collect();
     assert_eq!(
         (sent[0].start, sent[0].rows.len()),
         (
             0,
-            rows(&layouts[0], "a") + rows(&layouts[0], "b") + rows(&layouts[0], "c")
+            rows(layouts[0], "a") + rows(layouts[0], "b") + rows(layouts[0], "c")
         )
     );
     // "a" slid out: the two kept blocks match, so only "d" is new at their end.
     assert_eq!(
         sent[1].start,
-        rows(&layouts[1], "b") + rows(&layouts[1], "c")
+        rows(layouts[1], "b") + rows(layouts[1], "c")
     );
-    assert_eq!(sent[1].rows.len(), rows(&layouts[1], "d"));
+    assert_eq!(sent[1].rows.len(), rows(layouts[1], "d"));
     assert_eq!(
         sent[2].start,
-        rows(&layouts[2], "c") + rows(&layouts[2], "d")
+        rows(layouts[2], "c") + rows(layouts[2], "d")
     );
-    assert_eq!(sent[2].rows.len(), rows(&layouts[2], "e"));
+    assert_eq!(sent[2].rows.len(), rows(layouts[2], "e"));
+    let tail = sent[3].window.as_ref().unwrap();
+    assert_eq!(tail.before, Some(1101));
+    assert!(tail.pager.is_some());
+    assert_eq!(ids(&tail.layout), ["tail"]);
+    assert_eq!(sent[3].start, 0);
+    assert_eq!(sent[3].rows.len(), rows(&tail.layout, "tail"));
 }
 
 #[test]

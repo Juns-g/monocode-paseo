@@ -1294,8 +1294,9 @@ impl Conversation {
                                 || !update.follow_up_delivered.is_empty()
                                 || !update.follow_up_errors.is_empty());
                         this.transcript.update(cx, |v, cx| {
-                            if let Some(layout) = update.window {
-                                v.align_remote_window(layout);
+                            if let Some(window) = update.window {
+                                v.align_remote_window(window.layout, window.before);
+                                v.set_remote_pager(window.pager);
                             }
                             v.patch(update.start, update.rows, cx);
                             if stopping {

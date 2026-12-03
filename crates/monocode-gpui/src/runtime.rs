@@ -38,8 +38,8 @@ pub(crate) struct Update {
     pub(crate) delivered: Option<String>,
     pub(crate) start: usize,
     pub(crate) rows: Vec<Row>,
-    /// A Paseo window's blocks and their row counts, for a live slide.
-    pub(crate) window: Option<crate::transcript::WindowLayout>,
+    /// The host window and the pager bound to its epoch.
+    pub(crate) window: Option<crate::conversation::remote::PagedWindow>,
     pub(crate) provider_id: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) config_model: Option<String>,

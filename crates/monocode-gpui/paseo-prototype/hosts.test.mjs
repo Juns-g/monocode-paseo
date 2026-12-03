@@ -264,7 +264,7 @@ test('direct transport: hosts.json directory and identity-pinned direct links wo
   const row = (serverId, label, extra = {}) => ({registrationId: `hst-${label}`, serverId, label, enabled: true, status: 'online',
     targetDescription: `relay://relay.paseo.sh:443/${serverId}`, lastOnlineAt: '2026-11-28T00:00:00Z', nextRetryAt: null, error: null,
     connection: `${SECRET}-${label}`, ...extra});
-  writeFileSync(hostsPath, JSON.stringify([row('srv-byte', 'Byte'), row('srv-impostor', 'Impostor')]), {mode: 0o600});
+  writeFileSync(hostsPath, JSON.stringify([row('srv-byte', 'Byte', {status:'offline'}), row('srv-impostor', 'Impostor')]), {mode: 0o600});
   // Origin daemon is down: no hello, every origin RPC fails.
   const origin = {
     openedRoutes: [],
@@ -295,10 +295,11 @@ test('direct transport: hosts.json directory and identity-pinned direct links wo
     const before = await registry.list();
     assert.equal(before.supported, true);
     assert.equal(before.self.serverId, 'srv-local');
-    assert.deepEqual(before.hosts.map(h => [h.serverId, h.status, h.connected]), [['srv-byte', 'online', false], ['srv-impostor', 'online', false]]);
+    assert.deepEqual(before.hosts.map(h => [h.serverId, h.status, h.connected]), [['srv-byte', 'offline', false], ['srv-impostor', 'online', false]]);
     assert.equal(JSON.stringify(before).includes('SECRET'), false, 'connection never listed');
     assert.equal('connection' in before.hosts[0], false);
 
+    assert.equal(before.hosts[0].canRetryDirect, true);
     const linked = await registry.connect('srv-byte');
     assert.match(linked.endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
     assert.equal(linked.transport, 'direct');
@@ -328,6 +329,8 @@ test('direct transport: hosts.json directory and identity-pinned direct links wo
     writeFileSync(hostsPath, JSON.stringify([row('srv-byte', 'Byte'), row('srv-new', 'Newbox', {enabled: false})]), {mode: 0o600});
     listed = await registry.list();
     assert.deepEqual(listed.hosts.map(h => [h.serverId, h.status]), [['srv-byte', 'online'], ['srv-new', 'disabled']]);
+    assert.equal(listed.hosts[1].canRetryDirect, false);
+    await assert.rejects(registry.connect('srv-new'), /已停用/);
   } finally {
     registry.close();
     rmSync(dir, {recursive: true, force: true});

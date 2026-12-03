@@ -107,12 +107,15 @@ impl TranscriptView {
         before: Option<i64>,
         cx: &mut Context<Self>,
     ) {
-        self.align_remote_window(layout);
+        self.align_window_layout(layout);
         if self.history_position.is_some() {
             self.restore_prepared_history(history, cx);
         } else {
             self.replace_window(history, cx);
         }
+        self.set_window_before(before);
+    }
+    fn set_window_before(&mut self, before: Option<i64>) {
         // Older rows, loaded or slid, already have a cursor above them.
         if self.base == 0 {
             self.history_before = before;
@@ -120,7 +123,11 @@ impl TranscriptView {
         self.window_before = before;
     }
     /// Account for a live window slide before a live patch.
-    pub(crate) fn align_remote_window(&mut self, layout: WindowLayout) {
+    pub(crate) fn align_remote_window(&mut self, layout: WindowLayout, before: Option<i64>) {
+        self.align_window_layout(layout);
+        self.set_window_before(before);
+    }
+    fn align_window_layout(&mut self, layout: WindowLayout) {
         self.remote_window.remote = true;
         let old = std::mem::replace(&mut self.remote_window.layout, layout);
         if old.is_empty() {
@@ -143,17 +150,14 @@ impl TranscriptView {
             }
             // A new epoch, a reset or a burst beyond the window: nothing joins.
             None => {
-                let older = self.base > 0;
                 self.drop_older_history();
-                if older {
-                    self.source = Vec::new();
-                    self.source_bytes = 0;
-                    self.messages = Vec::new();
-                    self.rows = Vec::new();
-                    self.history_start = 0;
-                    self.mono_groups.get_mut().clear();
-                    self.list.reset(1);
-                }
+                self.shift_rows(&|_| None);
+                self.source = Vec::new();
+                self.source_bytes = 0;
+                self.messages = Vec::new();
+                self.rows = Vec::new();
+                self.history_start = 0;
+                self.list.reset(1);
             }
         }
     }

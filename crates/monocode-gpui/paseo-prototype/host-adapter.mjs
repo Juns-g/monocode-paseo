@@ -316,7 +316,7 @@ export class PaseoHost {
     const started=++this.directoryRequests;
     const generation=this.directoryGeneration;
     this.directoryWork=(async()=>{
-      const entries=new Map(),projects=new Map();let cursor;const seen=new Set();
+      const entries=new Map(),projects=new Map();let cursor,olderProject;const seen=new Set();
       const cutoff=this.recentDays?Date.now()-this.recentDays*DAY_MS:null;
       const place=entry=>{
         const cwd=entry.project?.checkout?.cwd;if(!cwd)return;
@@ -328,7 +328,12 @@ export class PaseoHost {
         const page=await this.client.fetchAgentHistory(cutoff==null?{page:{limit:100,...(cursor?{cursor}:{})},filter:{includeArchived:true}}
           :{page:{limit:200,...(cursor?{cursor}:{})},filter:{includeArchived:false},sort:[{key:'updated_at',direction:'desc'}]});
         let older=false;
-        for(const entry of page.entries){if(cutoff!=null&&stamp(entry.agent.updatedAt)<cutoff){older=true;continue;}place(entry);}
+        for(const entry of page.entries){
+          if(cutoff!=null&&stamp(entry.agent.updatedAt)<cutoff){
+            older=true;
+            if(!olderProject&&entry.project?.checkout?.cwd)olderProject=entry.project;
+          }else place(entry);
+        }
         cursor=older?null:page.pageInfo?.nextCursor;
         if(cursor && seen.has(JSON.stringify(cursor)))throw Error('Repeated directory cursor');
         seen.add(JSON.stringify(cursor));
@@ -392,6 +397,19 @@ export class PaseoHost {
       }
       const liveProjects=new Set([...entries.values()].map(e=>e.projectId));
       for(const id of projects.keys())if(!liveProjects.has(id))projects.delete(id);
+      // Keep a project available for creation without reintroducing out-of-window sessions.
+      if(deferWorkspaces&&!projects.size){
+        if(olderProject){
+          const cwd=olderProject.checkout.cwd,id=`paseo:${cwd}`;
+          projects.set(id,{id,cwd,name:olderProject.projectName});
+        }else{
+          const inventory=await this.client.listProjects();
+          this.identity();
+          for(const {projectRootPath:cwd,projectDisplayName:name} of inventory.projects){
+            const id=`paseo:${cwd}`;projects.set(id,{id,cwd,name});
+          }
+        }
+      }
       for(const e of entries.values()){
         const bucket=deriveAgentStateBucket({...e.agent,status:e.agent.status==='error'?'error':e.agent.activeTurn?'running':e.agent.status,pendingPermissionCount:e.agent.pendingPermissions?.length??0});
         const old=this.statuses.get(e.agent.id);const entered=old?.bucket===bucket?old.entered:stamp(e.agent.updatedAt)||Date.now();
@@ -473,7 +491,7 @@ export class PaseoHost {
         rows=joinEntries(rows,next.entries);last=next;if(next.endCursor)end=next.endCursor.seq;
         if(!next.hasNewer||!next.entries.length)break;
       }
-      if(ok){
+      if(ok&&!last?.hasNewer){
         const kept=rows.slice(-1000);
         h.page={...h.page,...(last?{window:last.window}:{}),endCursor:{epoch:h.page.epoch,seq:end},hasOlder:h.page.hasOlder||kept.length<rows.length};
         if(kept.length!==h.entries.length||last?.entries.length)h.entries=kept;return;
