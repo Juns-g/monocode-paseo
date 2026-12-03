@@ -5,6 +5,7 @@
 // `parent_agent`, and same-workspace sibling anchors, plus cached latest-progress
 // summaries fetched from tail timelines.
 import {basename} from 'node:path';
+import {isTimelineAnsweredError} from './timeline-breaker.mjs';
 
 const MAX_TREE_DEPTH = 8;
 const MAX_TREE_NODES = 64;
@@ -13,6 +14,12 @@ const SUMMARY_CONCURRENCY = 4;
 const SUMMARY_TIMEOUT_MS = 4000;
 const RUNNING_SUMMARY_TTL_MS = 12000;
 const SUMMARY_CACHE_MAX = 256;
+const SUMMARY_FAILURE_RETRY_MS = 10 * 60 * 1000;
+// Consecutive error answers for an unchanged child before its summary fetch backs off.
+const SUMMARY_FAILURE_STRIKES = 2;
+// Newest summary request per node key: only its answer may set the error backoff.
+const latestSummaryRequest = new Map();
+let summaryRequestSeq = 0;
 const HOST_CONNECT_TIMEOUT_MS = 8000;
 const HOST_DIRECTORY_TIMEOUT_MS = 6000;
 const MAX_SUMMARY_CHARS = 160;
@@ -434,6 +441,17 @@ export async function queryDescendants({
         node.summary = s.summary;
         node.summaryKind = s.summaryKind;
         summaryCache.set(node.key, {updatedAt: node.updatedAt, status: node.status, ...s, fetchedAt: now});
+        latestSummaryRequest.delete(node.key);
+        continue;
+      }
+      // After SUMMARY_FAILURE_STRIKES error answers from the daemon (session gone, archived provider session, provider
+      // failure), an unchanged child is refetched at most every SUMMARY_FAILURE_RETRY_MS.
+      const failure = cached?.failure;
+      if (failure && failure.count >= SUMMARY_FAILURE_STRIKES && node.status !== 'running'
+        && failure.updatedAt === node.updatedAt && failure.status === node.status
+        && now - failure.at < SUMMARY_FAILURE_RETRY_MS) {
+        node.summary = cached.summary ?? null;
+        node.summaryKind = cached.summaryKind ?? null;
         continue;
       }
       toFetch.push(node);
@@ -443,13 +461,47 @@ export async function queryDescendants({
     const workers = Array.from({length: Math.min(SUMMARY_CONCURRENCY, toFetch.length)}, async () => {
       while (cursorIdx < toFetch.length) {
         const node = toFetch[cursorIdx++];
-        if (typeof node.host.client?.fetchAgentTimeline !== 'function') continue;
+        if (!node.host.connected || typeof node.host.client?.fetchAgentTimeline !== 'function') continue;
+        const updatedAt = node.entry?.agent?.updatedAt ?? null;
+        if (node.host.isTimelineTripped?.(node.agentId, updatedAt, 'summary')) continue;
+        const attemptEpoch = node.host.beginTimelineAttempt?.(node.agentId) ?? null;
+        const requestSeq = ++summaryRequestSeq;
+        latestSummaryRequest.set(node.key, requestSeq);
+        // The answer may come after this poll's timeout; a newer request or result for the key makes it stale.
+        const settleLatest = () => latestSummaryRequest.get(node.key) === requestSeq && latestSummaryRequest.delete(node.key);
+        const rpc = Promise.resolve().then(() =>
+          node.host.client.fetchAgentTimeline(node.agentId, {direction: 'tail', limit: 12, projection: 'projected'}),
+        );
+        const tracked = rpc.then(
+          page => {
+            node.host.recordTimelineSuccess?.(node.agentId, 'summary');
+            const current = summaryCache.get(node.key);
+            if (settleLatest() && current?.failure) {
+              const cleared = {...current};
+              delete cleared.failure;
+              summaryCache.set(node.key, cleared);
+            }
+            return page;
+          },
+          error => {
+            node.host.recordTimelineError?.(node.agentId, updatedAt, error, {scope: 'summary', epoch: attemptEpoch});
+            if (settleLatest() && node.status !== 'running' && isTimelineAnsweredError(error, node.host.connected)) {
+              const current = summaryCache.get(node.key);
+              const prev = current?.failure;
+              const count = prev && prev.updatedAt === node.updatedAt && prev.status === node.status ? prev.count + 1 : 1;
+              summaryCache.delete(node.key);
+              summaryCache.set(node.key, {...current, failure: {updatedAt: node.updatedAt, status: node.status, at: Date.now(), count}});
+              while (summaryCache.size > SUMMARY_CACHE_MAX) summaryCache.delete(summaryCache.keys().next().value);
+            }
+            throw error;
+          },
+        );
+        tracked.then(
+          () => { if (attemptEpoch != null) node.host.endTimelineAttempt?.(node.agentId, attemptEpoch); },
+          () => { if (attemptEpoch != null) node.host.endTimelineAttempt?.(node.agentId, attemptEpoch); },
+        );
         try {
-          const page = await withTimeout(
-            node.host.client.fetchAgentTimeline(node.agentId, {direction: 'tail', limit: 12, projection: 'projected'}),
-            SUMMARY_TIMEOUT_MS,
-            `timeline ${node.agentId}`,
-          );
+          const page = await withTimeout(tracked, SUMMARY_TIMEOUT_MS, `timeline ${node.agentId}`);
           const entries = page?.entries ?? [];
           const result = summarizeTailEntries(entries, node.entry.agent);
           node.summary = result.summary;
@@ -460,8 +512,8 @@ export async function queryDescendants({
         } catch {
           const fallback = summaryCache.get(node.key);
           if (fallback) {
-            node.summary = fallback.summary;
-            node.summaryKind = fallback.summaryKind;
+            node.summary = fallback.summary ?? null;
+            node.summaryKind = fallback.summaryKind ?? null;
           }
         }
       }

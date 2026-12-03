@@ -12,6 +12,7 @@ import {AttachmentStore} from './attachments.mjs';
 import {normalizePosixPath,validateWorktreeSpec,listProjectWorktrees,verifyExistingWorktreeCwd} from './worktrees.mjs';
 import {supportedRewindModes,extractUserMessageId,rewindPaseoAgent} from './rewind.mjs';
 import {queryDescendants} from './descendants.mjs';
+import {TimelineBreaker,isTimelineDisconnectError} from './timeline-breaker.mjs';
 
 export const SERVER='fixture-server'; // Synthetic test identity; runtime learns and pins the handshake.
 const WORKSPACE_CHOICE_LIMIT=20; // Menu shows recent workspaces; creation still validates the full list.
@@ -192,6 +193,11 @@ export class PaseoHost {
     this.transfers=new SyncTransfers();
     this.attachments=new AttachmentStore(directory);
     this.usage=new PaseoUsageTracker();
+    this.timelineBreaker=new TimelineBreaker(directory,options.timelineBreaker);
+    this.timelineWork=new Map();
+    this.timelineAttempts=new Map();
+    this.timelineEpochSeq=0;
+    this.closed=false;
     this.directoryAt=0;this.directoryRequests=0;this.directoryGeneration=0;this.connected=false;this.revision=Date.now();this.catalogs=new Map();this.icons=new Map();
     this.pathCache=new Map();this.repoRootCache=new Map();this.imageCache=new Map();
   }
@@ -346,6 +352,7 @@ export class PaseoHost {
       let pruned=false;
       for(const id of [...this.seen.keys()])if(this.statuses.get(id)?.bucket!=='attention'||!entries.has(id)){this.seen.delete(id);pruned=true;}
       if(pruned)this.saveSeen();
+      this.timelineBreaker.prune(new Set(entries.keys()));
       // Discard snapshots that started before a local sessions.update mutation so
       // stale pre-archive / pre-rename rows never overwrite confirmed in-memory patches.
       if(this.directoryGeneration!==generation){this.directoryAt=0;return;}
@@ -386,55 +393,115 @@ export class PaseoHost {
     if(found?.agent.id!==id||found.agent.workspaceId!==entry.agent.workspaceId)throw Error('Exact agent/workspace identity changed');
     entry.agent=found.agent;return entry;
   }
+  isTimelineTripped(agentId,updatedAt=null,scope='tail'){return this.timelineBreaker.isTripped(agentId,updatedAt,scope);}
+  beginTimelineAttempt(agentId){
+    let slot=this.timelineAttempts.get(agentId);
+    if(!slot){slot={epoch:++this.timelineEpochSeq,active:0};this.timelineAttempts.set(agentId,slot);}
+    slot.active++;
+    return slot.epoch;
+  }
+  endTimelineAttempt(agentId,epoch){
+    const slot=this.timelineAttempts.get(agentId);
+    if(!slot||slot.epoch!==epoch)return;
+    slot.active--;
+    if(slot.active<=0)this.timelineAttempts.delete(agentId);
+  }
+  recordTimelineSuccess(agentId,scope='tail'){this.timelineBreaker.recordSuccess(agentId,scope);}
+  recordTimelineError(agentId,updatedAt,error,options={}){
+    if(!this.closed&&isTimelineDisconnectError(error,this.connected))return this.timelineBreaker.recordDisconnect(agentId,updatedAt,error,options);
+    return null;
+  }
   async history(id){
+    const inflight=this.timelineWork.get(id);
+    if(inflight)return inflight;
+    const work=this.loadHistory(id);
+    this.timelineWork.set(id,work);
+    try{return await work;}finally{if(this.timelineWork.get(id)===work)this.timelineWork.delete(id);}
+  }
+  buildHistorySnapshot(id,entry,h,tripped=null){
+    const s=summary(entry,entry.projectId);
+    const page=tripped?{...(h.page??{epoch:'tripped'}),agent:entry.agent}:{...h.page,agent:entry.agent};
+    const projected=h.entries.length?this.projectTimeline(h.entries):[];
+    const blocks=projectBlocks(page,projected,request=>this.number(id,request),messageId=>this.attachments.forMessage(id,messageId));
+    if(tripped)blocks.push({id:`timeline-breaker:${id}:${tripped.trippedAt}`,role:'error',text:this.timelineBreaker.noticeText(tripped)});
+    const session={id,harness:s.harness,providerSessionId:s.providerSessionId,model:s.model,modelSettings:nativeSettings(entry.agent),runtimeMode:s.runtimeMode,title:s.title,cwd:s.cwd,
+      busy:s.status==='running',blocks,paseoModeId:entry.agent.currentModeId,
+      paseoRewindModes:supportedRewindModes(entry.agent,this.client.getLastServerInfoMessage()),
+      historyWindow:{epoch:page.epoch,before:!tripped&&h.page?.hasOlder&&h.entries.length?h.entries[0].seqStart:null}};
+    const question=entry.agent.pendingPermissions?.find(p=>p.kind==='question');
+    // Arbitrary provider question forms need exact schemas. Keep them explicit.
+    if(question && !parseQuestionFormQuestions(question.input))blocks.push({id:`question:${question.id}`,role:'error',text:'此 Paseo 提问暂不支持原生表单，请在 Paseo 中回答。'});
+    const form=question && parseQuestionFormQuestions(question.input);
+    if(form)session.pendingQuestion={requestId:this.number(id,question.id),title:question.title||question.name,
+      questions:form.map((q,i)=>({id:String(i),prompt:q.question,multiSelect:q.multiSelect,
+        allowCustom:q.allowOther||q.options.length===0,options:q.options.map((o,n)=>({id:String(n),label:o.label,description:o.description}))}))};
+    const content={...s,session,runId:entry.agent.activeTurn?.turnId};
+    const signature=JSON.stringify(content);
+    if(signature!==h.signature){
+      if(h.snapshot)h.previous=h.snapshot;
+      h.snapshot={...content,revision:++this.revision};h.signature=signature;
+    }
+    h.agent=structuredClone(entry.agent);h.changedRows=h.entries;h.trippedNotice=tripped?tripped.trippedAt:null;
+  }
+  async loadHistory(id){
     const entry=await this.target(id);let h=this.histories.get(id);
     if(!h){
-      while(this.histories.size>=16){const [key,old]=this.histories.entries().next().value;old.subscription?.();this.histories.delete(key);}
+      while(this.histories.size>=16){const [key,old]=this.histories.entries().next().value;old.subscription?.();old.subscription=null;this.histories.delete(key);}
       h={dirty:true,entries:[],generation:0};this.histories.set(id,h);
-      h.subscription=this.client.subscribeAgentTimeline(id,()=>{h.dirty=true;h.generation++;});await h.subscription.ready;
     }
     this.histories.delete(id);this.histories.set(id,h);
+    const updatedAt=entry.agent.updatedAt??null;
+    const tripped=this.timelineBreaker.state(id,updatedAt,'tail');
     const agentChanged=JSON.stringify(h.agent)!==JSON.stringify(entry.agent)||h.snapshot?.session.title!==summary(entry,entry.projectId).title;
-    if(h.dirty||!h.page){
-      const generation=h.generation;
-      // Re-fetch explicitly after reconnect: SDK subscription restoration misses gaps.
-      let page=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'tail',limit:100});
-      if(page.agent?.id!==id)throw Error('Timeline agent identity mismatch');
-      let rows=page.entries,cursor=page.startCursor,hasOlder=page.hasOlder;
-      if(h.page?.epoch===page.epoch && h.entries.length && !page.reset && !page.staleCursor && (h.entries.at(-1)?.seqEnd??0)+1>=(rows[0]?.seqStart??0)){
-        rows=joinEntries(h.entries,rows).slice(-1000);hasOlder=h.page.hasOlder||rows.length===1000;
-      }else{
-        while(hasOlder && rows.length<1000){
-          const older=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'before',cursor,limit:100});
-          if(older.agent?.id!==id||older.epoch!==page.epoch||older.reset||older.staleCursor)throw Error('History changed while paging; retry');
-          rows=joinEntries(older.entries,rows);cursor=older.startCursor;hasOlder=older.hasOlder;
-        }
-        // Do not lose changes that arrived while older pages were loading.
-        const tail=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'tail',limit:100});
-        if(tail.agent?.id!==id||tail.epoch!==page.epoch)throw Error('History epoch changed; retry');
-        rows=joinEntries(rows,tail.entries).slice(-1000);page=tail;
+    if(tripped){
+      if(h.subscription){h.subscription();h.subscription=null;}
+      h.dirty=true;
+      if(agentChanged||!h.snapshot||h.changedRows!==h.entries||h.trippedNotice!==tripped.trippedAt){
+        this.buildHistorySnapshot(id,entry,h,tripped);
       }
-      h.entries=rows;h.page={...page,hasOlder};h.dirty=h.generation!==generation;
+      return h;
     }
-    if(agentChanged||!h.snapshot||h.changedRows!==h.entries){
-      const s=summary(entry,entry.projectId),blocks=projectBlocks({...h.page,agent:entry.agent},this.projectTimeline(h.entries),request=>this.number(id,request),messageId=>this.attachments.forMessage(id,messageId));
-      const session={id,harness:s.harness,providerSessionId:s.providerSessionId,model:s.model,modelSettings:nativeSettings(entry.agent),runtimeMode:s.runtimeMode,title:s.title,cwd:s.cwd,
-        busy:s.status==='running',blocks,paseoModeId:entry.agent.currentModeId,
-        paseoRewindModes:supportedRewindModes(entry.agent,this.client.getLastServerInfoMessage()),
-        historyWindow:{epoch:h.page.epoch,before:h.page.hasOlder&&h.entries.length?h.entries[0].seqStart:null}};
-      const question=entry.agent.pendingPermissions?.find(p=>p.kind==='question');
-      // Arbitrary provider question forms need exact schemas. Keep them explicit.
-      if(question && !parseQuestionFormQuestions(question.input))blocks.push({id:`question:${question.id}`,role:'error',text:'此 Paseo 提问暂不支持原生表单，请在 Paseo 中回答。'});
-      const form=question && parseQuestionFormQuestions(question.input);
-      if(form)session.pendingQuestion={requestId:this.number(id,question.id),title:question.title||question.name,
-        questions:form.map((q,i)=>({id:String(i),prompt:q.question,multiSelect:q.multiSelect,
-          allowCustom:q.allowOther||q.options.length===0,options:q.options.map((o,n)=>({id:String(n),label:o.label,description:o.description}))}))};
-      const content={...s,session,runId:entry.agent.activeTurn?.turnId};
-      const signature=JSON.stringify(content);
-      if(signature!==h.signature) {
-        if(h.snapshot)h.previous=h.snapshot;
-        h.snapshot={...content,revision:++this.revision};h.signature=signature;
-      }h.agent=structuredClone(entry.agent);h.changedRows=h.entries;
+    const attemptEpoch=this.beginTimelineAttempt(id);
+    try{
+      if(!h.subscription){
+        const sub=this.client.subscribeAgentTimeline(id,()=>{h.dirty=true;h.generation++;});
+        h.subscription=sub;
+        try{await sub.ready;}catch(err){if(h.subscription===sub){h.subscription=null;sub?.();}throw err;}
+        if(this.closed){if(h.subscription===sub){h.subscription=null;sub?.();}throw Error('Paseo host closed');}
+        if(this.histories.get(id)!==h){if(h.subscription===sub){h.subscription=null;sub?.();}}
+      }
+      if(h.dirty||!h.page){
+        const generation=h.generation;
+        // Re-fetch explicitly after reconnect: SDK subscription restoration misses gaps.
+        let page=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'tail',limit:100});
+        if(page.agent?.id!==id)throw Error('Timeline agent identity mismatch');
+        let rows=page.entries,cursor=page.startCursor,hasOlder=page.hasOlder;
+        if(h.page?.epoch===page.epoch && h.entries.length && !page.reset && !page.staleCursor && (h.entries.at(-1)?.seqEnd??0)+1>=(rows[0]?.seqStart??0)){
+          rows=joinEntries(h.entries,rows).slice(-1000);hasOlder=h.page.hasOlder||rows.length===1000;
+        }else{
+          while(hasOlder && rows.length<1000){
+            const older=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'before',cursor,limit:100});
+            if(older.agent?.id!==id||older.epoch!==page.epoch||older.reset||older.staleCursor)throw Error('History changed while paging; retry');
+            rows=joinEntries(older.entries,rows);cursor=older.startCursor;hasOlder=older.hasOlder;
+          }
+          // Do not lose changes that arrived while older pages were loading.
+          const tail=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'tail',limit:100});
+          if(tail.agent?.id!==id||tail.epoch!==page.epoch)throw Error('History epoch changed; retry');
+          rows=joinEntries(rows,tail.entries).slice(-1000);page=tail;
+        }
+        h.entries=rows;h.page={...page,hasOlder};h.dirty=h.generation!==generation;
+      }
+      this.timelineBreaker.recordSuccess(id,'tail');
+    }catch(error){
+      if(this.recordTimelineError(id,updatedAt,error,{scope:'tail',epoch:attemptEpoch})){
+        if(h.subscription){h.subscription();h.subscription=null;}
+      }
+      throw error;
+    }finally{
+      this.endTimelineAttempt(id,attemptEpoch);
+    }
+    if(agentChanged||!h.snapshot||h.changedRows!==h.entries||h.trippedNotice!=null){
+      this.buildHistorySnapshot(id,entry,h,null);
     }
     return h;
   }
@@ -686,7 +753,7 @@ export class PaseoHost {
           activeTurnBehavior:c.activeTurnBehavior,
           turnId:c.runId,
         });
-        if(result.deferred)return {commandId:c.commandId,sessionId:agent.id,revision:this.revision,deferred:true};
+        if(result.deferred){this.timelineBreaker.clear(agent.id);return {commandId:c.commandId,sessionId:agent.id,revision:this.revision,deferred:true};}
       }else if(c.type==='cancel'){
         await control.dispatch({...base,op:'cancel',turnId:c.runId});
       }else if(c.type==='approve'){
@@ -716,6 +783,7 @@ export class PaseoHost {
         }else throw Error('Invalid question reply');
         this.identity();await this.client.respondToPermissionAndWait(agent.id,request.id,response);
       }else throw Error('此操作暂不支持，请在 Paseo 完成。');
+      this.timelineBreaker.clear(agent.id);
       this.invalidate();return {commandId:c.commandId,sessionId:agent.id,revision:this.revision};
     });
   }
@@ -855,7 +923,20 @@ export class PaseoHost {
       if(!Number.isSafeInteger(p.before)||p.before<0)throw Error('Invalid history cursor');
       if(typeof p.epoch!=='string'||!p.epoch)throw Error('Invalid history epoch');
       const limit=Math.min(100,Math.max(1,Number.isFinite(p.limit)?Math.trunc(p.limit):100)),entry=await this.target(p.sessionId),id=entry.agent.id;
-      const page=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'before',cursor:{epoch:p.epoch,seq:p.before},limit});this.identity();
+      const updatedAt=entry.agent.updatedAt??null;
+      const tripped=this.timelineBreaker.state(id,updatedAt,'before');
+      if(tripped)throw Error(this.timelineBreaker.noticeText(tripped));
+      const attemptEpoch=this.beginTimelineAttempt(id);
+      let page;
+      try{
+        page=await this.client.fetchAgentTimeline(id,{projection:'canonical',direction:'before',cursor:{epoch:p.epoch,seq:p.before},limit});this.identity();
+        this.timelineBreaker.recordSuccess(id,'before');
+      }catch(error){
+        this.recordTimelineError(id,updatedAt,error,{scope:'before',epoch:attemptEpoch});
+        throw error;
+      }finally{
+        this.endTimelineAttempt(id,attemptEpoch);
+      }
       if(page.agent?.id!==id||page.epoch!==p.epoch||page.reset||page.staleCursor)throw Error('Paseo 历史已变化，请重新同步 (history changed)');
       // Read-only: no permission blocks, no turn duration for a prompt whose turn may continue past the page, and no cached window is touched.
       const blocks=projectBlocks({epoch:page.epoch,partial:true},this.projectTimeline(page.entries),()=>null,messageId=>this.attachments.forMessage(id,messageId));
@@ -966,5 +1047,5 @@ export class PaseoHost {
     if(['files.read','files.list','files.index','files.search','files.searchContent','git.diff','git.branches','git.worktrees','git.index','git.fileDiff'].includes(method)){this.prepareFiles(p);return null;}
     throw Error('此操作暂不支持，请在 Paseo 完成。');
   }
-  close(){this.usage.close();this.imageCache.clear();for(const h of this.histories.values())h.subscription?.();this.client.close();}
+  close(){this.closed=true;this.usage.close();this.imageCache.clear();for(const h of this.histories.values()){h.subscription?.();h.subscription=null;}this.client.close();}
 }
