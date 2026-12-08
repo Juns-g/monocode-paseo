@@ -457,6 +457,11 @@ fn supported_remote_method(method: &str) -> bool {
             | "paseo.workspaces"
             | "paseo.usage"
             | "paseo.rewind"
+            | "paseo.commands"
+            | "paseo.nextInput"
+            | "paseo.sideQuestion.start"
+            | "paseo.sideQuestion.get"
+            | "paseo.sideQuestion.cancel"
             | "paseo.worktrees"
             | "paseo.readImage"
             | "paseo.descendants"
@@ -963,6 +968,10 @@ mod tests {
             "attachments.read",
             "paseo.usage",
             "paseo.rewind",
+            "paseo.nextInput",
+            "paseo.sideQuestion.start",
+            "paseo.sideQuestion.get",
+            "paseo.sideQuestion.cancel",
             "paseo.worktrees",
             "paseo.readImage",
             "paseo.descendants",

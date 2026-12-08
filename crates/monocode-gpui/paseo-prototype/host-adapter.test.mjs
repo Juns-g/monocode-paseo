@@ -1,12 +1,13 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,readFileSync,readdirSync,writeFileSync,mkdirSync,symlinkSync,realpathSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync,readdirSync,writeFileSync,mkdirSync,symlinkSync,realpathSync,chmodSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
+import {projectTimelineRows} from 'paseo-source/packages/server/src/server/agent/timeline-projection.ts';
 import {listHostFiles} from '../../../host/workspace.ts';
 import {resolveHostWorktreeAsync} from '../../../host/git-worktrees.ts';
-import {PaseoHost,Attempts,projectBlocks,SERVER,harness,summary} from './host-adapter.mjs';
+import {PaseoHost,Attempts,projectBlocks,nextInputToken,SERVER,harness,summary} from './host-adapter.mjs';
 function fixture(){
   const directory=mkdtempSync(join(tmpdir(),'paseo-adapter-test-'));
   const a={id:'a',provider:'example-hermes-storage',cwd:'/fixture',workspaceId:'w',status:'idle',model:'opaque:exact-model',updatedAt:'2026-10-25T00:00:00Z',pendingPermissions:[],activeTurn:null};
@@ -23,7 +24,7 @@ function fixture(){
     sendAgentMessage:async()=>{events.sends++;},cancelAgent:async()=>{events.cancels++;},
     respondToPermissionAndWait:async(...args)=>{events.writes.push(args);},close(){}};
   const host=new PaseoHost(client,directory);host.connected=true;
-  return {host,client,a,e,events,directory,changed:()=>changed?.(),close(){host.close();rmSync(directory,{recursive:true,force:true});}};
+  return {host,client,a,e,events,directory,changed:message=>changed?.(message),close(){host.close();rmSync(directory,{recursive:true,force:true});}};
 }
 test('all directory pages, cwd identities, aliases, pending-only input, pins and archive state',async()=>{
   const f=fixture();let pages=0;
@@ -721,6 +722,17 @@ test('linked Git worktrees share repository navigation without mixing unrelated 
     assert.equal((await f.host.request('sessions.list',{projectId:`paseo:${root}`})).result[0].cwd,branch);
     assert.equal(f.events.sends,0);
   }finally{f.close();}
+});
+
+test('a repository whose .git directory cannot be opened still lists without reading it',async()=>{
+  const f=fixture(),locked=join(f.directory,'locked'),git=join(locked,'.git');
+  mkdirSync(git,{recursive:true});chmodSync(git,0);
+  try{
+    const entry={agent:{...f.a,id:'locked',cwd:locked},project:{...f.e.project,checkout:{cwd:locked,currentBranch:'main'}}};
+    f.client.fetchAgentHistory=async()=>({entries:[entry],pageInfo:{}});
+    await f.host.directory();
+    assert.deepEqual((await f.host.request('projects.list',{})).result.map(p=>p.cwd),[locked]);
+  }finally{chmodSync(git,0o755);f.close();}
 });
 
 test('runtime server identity is learned once and cannot change after attachment',async()=>{
@@ -2522,5 +2534,223 @@ test('a status-only agent_status during an in-flight directory refresh keeps the
     assert.ok(f.host.directoryAt>=loadedAt&&f.host.directoryAt!==0,'snapshot is committed, not discarded');
     assert.equal(f.host.entries.get('a').agent.status,'running');
     assert.equal(f.host.entries.get('a').agent.activeTurn?.turnId,'t-live');
+  }finally{f.close();}
+});
+
+const placeholder=(token,over={},data={})=>({seqStart:9,seqEnd:9,item:{type:'plugin',id:`suggestion-${token}`,pluginId:'next-input',kind:'next-input',version:1,data:{agentId:'a',workspaceId:'w',token,status:'idle',text:'',...data},...over}});
+const asked={seqStart:1,seqEnd:1,item:{type:'user_message',text:'q'}};
+
+test('nextInputToken only accepts the newest next-input v1 placeholder of this agent after the last user message',()=>{
+  assert.equal(nextInputToken([asked,placeholder('t1')],'a'),'t1');
+  assert.equal(nextInputToken([asked,placeholder('old'),placeholder('new')],'a'),'new');
+  assert.equal(nextInputToken([asked,placeholder('t1'),{seqStart:10,seqEnd:10,item:{type:'user_message',text:'next'}}],'a'),null);
+  assert.equal(nextInputToken([asked,placeholder('t1',{},{agentId:'other'})],'a'),null);
+  assert.equal(nextInputToken([asked,placeholder('t1',{pluginId:'other'})],'a'),null);
+  assert.equal(nextInputToken([asked,placeholder('t1',{kind:'other'})],'a'),null);
+  assert.equal(nextInputToken([asked,placeholder('t1',{version:2})],'a'),null);
+  assert.equal(nextInputToken([asked,{seqStart:9,seqEnd:9,item:{type:'assistant_message',text:'x'}}],'a'),null);
+});
+
+test('sessions.sync exposes the token only while idle; paseo.nextInput forwards solely to next-input suggestions.predict',async()=>{
+  const f=fixture();try{
+    const calls=[];
+    f.client.listAvailableProviders=async()=>({providers:[{provider:'hermes',available:true}]});
+    f.client.invokePluginRpc=async(...args)=>{calls.push(args);return {status:'ready',text:'go on',extra:1};};
+    f.client.fetchAgentTimeline=async()=>({agent:f.a,epoch:'e',hasOlder:false,entries:[asked,placeholder('t1')]});
+    assert.ok((await f.host.request('environment.describe',{})).result.capabilities.includes('paseo.nextInput'));
+    const idle=(await f.host.request('sessions.sync',{sessionId:'a'})).result.value;
+    assert.deepEqual(idle.session.paseoNextInput,{token:'t1'});
+    assert.ok(!idle.session.blocks.some(b=>b.text?.includes('suggestion')));
+    f.a.status='running';f.host.invalidate();
+    assert.equal((await f.host.request('sessions.sync',{sessionId:'a'})).result.value.session.paseoNextInput,undefined);
+    const out=await f.host.request('paseo.nextInput',{sessionId:'a',token:'t1',pluginId:'evil',method:'x'});
+    assert.deepEqual(out.result,{status:'ready',text:'go on'});
+    assert.deepEqual(calls,[['next-input','suggestions.predict',{agentId:'a',token:'t1'}]]);
+    await assert.rejects(f.host.request('paseo.nextInput',{sessionId:'a'}),/Invalid next-input/);
+    assert.equal(calls.length,1);
+    // Only a user's retry (exactly true) asks next-input to run a failed request again.
+    await f.host.request('paseo.nextInput',{sessionId:'a',token:'t1',retry:true});
+    await f.host.request('paseo.nextInput',{sessionId:'a',token:'t1',retry:'yes'});
+    assert.deepEqual(calls.slice(1),[['next-input','suggestions.predict',{agentId:'a',token:'t1',retry:true}],
+      ['next-input','suggestions.predict',{agentId:'a',token:'t1'}]]);
+  }finally{f.close();}
+});
+
+import {CLIENT_CAPS} from 'paseo-source/packages/protocol/src/client-capabilities.ts';
+import {HOST_CLIENT_CAPABILITIES} from './sdk.mjs';
+test('only the primary host client asks Paseo for plugin rows; the legacy bridge and remote hosts do not',()=>{
+  assert.equal(HOST_CLIENT_CAPABILITIES[CLIENT_CAPS.pluginTimelineItems],true,
+    'Paseo drops plugin timeline rows (history fetch and live stream) for clients without pluginTimelineItems, so next-input never gets a token; host.mjs must connect with HOST_CLIENT_CAPABILITIES');
+  assert.equal(PASEO_CLIENT_CAPABILITIES[CLIENT_CAPS.pluginTimelineItems],false,
+    'The --paseo-legacy-ui bridge renders every plugin row as an unsupported assistant message; keep plugin rows off in the shared capabilities');
+});
+test('a next-input placeholder written seconds after a turn does not stretch that turn duration',()=>{
+  const e=(seq,type,at)=>({seqStart:seq,seqEnd:seq,timestamp:at,item:{type,text:`m${seq}`}});
+  const plugin=(seq,at)=>({seqStart:seq,seqEnd:seq,timestamp:at,item:{type:'plugin',pluginId:'next-input',kind:'next-input',version:1,data:{agentId:'a',token:'t'}}});
+  assert.equal(projectBlocks({epoch:'e',agent:{status:'idle'}},[e(1,'user_message',1000),e(2,'assistant_message',6000),plugin(3,9500)])[0].durationMs,5000);
+  const blocks=projectBlocks({epoch:'e',agent:{status:'idle'}},[e(1,'user_message',1000),e(2,'assistant_message',6000),plugin(3,9500),e(4,'user_message',20000),e(5,'assistant_message',21000)]);
+  assert.deepEqual(blocks.map(b=>[b.role,b.durationMs]),[['user',5000],['assistant',undefined],['user',1000],['assistant',undefined]]);
+});
+
+test('side questions require a connected B1 host and a capable session to start',async()=>{
+  const f=fixture();try{
+    let enabled=false;
+    f.client.listAvailableProviders=async()=>({providers:[]});
+    f.client.getLastServerInfoMessage=()=>({serverId:SERVER,features:{agentSideQuestions:enabled}});
+    const caps=async()=>(await f.host.request('environment.describe',{})).result.capabilities;
+    assert.ok(!(await caps()).includes('paseo.sideQuestions'));
+    for(const op of ['start','get','cancel'])
+      await assert.rejects(f.host.request('paseo.sideQuestion.'+op,{sessionId:'a',jobId:'j',question:'hi'}),/Update the host/);
+    enabled=true;
+    assert.ok((await caps()).includes('paseo.sideQuestions'));
+    assert.equal((await f.host.history('a')).snapshot.session.paseoSideQuestions,false);
+    await assert.rejects(f.host.request('paseo.sideQuestion.start',{sessionId:'a',question:'hi'}),/unsupported/);
+    f.a.capabilities={supportsSideQuestions:true};f.host.invalidate();
+    assert.equal((await f.host.history('a')).snapshot.session.paseoSideQuestions,true);
+    f.a.labels={'paseo.parent-agent-id':'leader'};f.host.invalidate();
+    assert.equal((await f.host.history('a')).snapshot.session.paseoSideQuestions,false);
+    f.host.connected=false;
+    assert.ok(!(await caps()).includes('paseo.sideQuestions'));
+  }finally{f.close();}
+});
+
+test('side question RPC forwards only the selected agent, job, question and exchange fields',async()=>{
+  const f=fixture(),calls=[];try{
+    f.client.getLastServerInfoMessage=()=>({serverId:SERVER,features:{agentSideQuestions:true}});
+    f.a.capabilities={supportsSideQuestions:true};
+    f.client.startSideQuestion=async(...args)=>{calls.push(args);return {jobId:'j'};};
+    f.client.readSideQuestion=async(...args)=>{calls.push(args);return {state:args[2]?'cancelled':'running'};};
+    const p={sessionId:'a',agentId:'other',question:'next',jobId:'j',cancel:true,history:[{question:'q',response:'r',extra:true}]};
+    for(const [op,want] of [['start',{jobId:'j'}],['get',{state:'running'}],['cancel',{state:'cancelled'}]])
+      assert.deepEqual((await f.host.request('paseo.sideQuestion.'+op,p)).result,want);
+    assert.deepEqual(calls,[['a','next',[{question:'q',response:'r'}]],['a','j',false],['a','j',true]]);
+    for(const bad of [{sessionId:' '},{question:' '},{question:'问'.repeat(2731)},{history:{}},{history:null},
+      {history:[null]},{history:[{question:'q'}]},{history:Array(21).fill(p.history[0])},{history:[{question:'q',response:'界'.repeat(10923)}]}])
+      await assert.rejects(f.host.request('paseo.sideQuestion.start',{...p,...bad}),/Invalid side question/);
+    for(const op of ['get','cancel'])
+      await assert.rejects(f.host.request('paseo.sideQuestion.'+op,{...p,jobId:0}),/Invalid side question/);
+    assert.equal(calls.length,3);assert.equal(f.events.sends,0);assert.equal(f.events.cancels,0);
+  }finally{f.close();}
+});
+
+test('a side question loads a dormant top-level Claude or Codex session through its command list first',async()=>{
+  const f=fixture(),calls=[];try{
+    f.client.getLastServerInfoMessage=()=>({serverId:SERVER,features:{agentSideQuestions:true}});
+    let loads=true,error=null;
+    f.client.listCommands=async opts=>{
+      calls.push(['load',opts]);
+      if(loads)Object.assign(f.a,{status:'idle',capabilities:{supportsSideQuestions:true}});
+      return {agentId:'a',commands:[],error};
+    };
+    f.client.startSideQuestion=async(...args)=>{calls.push(['start',...args]);return {jobId:'j'};};
+    const offered=async()=>{f.host.invalidate();return (await f.host.history('a')).snapshot.session.paseoSideQuestions;};
+    const ask=()=>f.host.request('paseo.sideQuestion.start',{sessionId:'a',question:'q'});
+    const dormant=agent=>Object.assign(f.a,{status:'closed',capabilities:{supportsStreaming:false},archivedAt:null,labels:{}},agent);
+    // A collected runtime reports the stored default capabilities, which carry no side-question flag.
+    dormant({provider:'codex'});
+    assert.equal(await offered(),true);
+    assert.deepEqual((await ask()).result,{jobId:'j'});
+    assert.deepEqual((await ask()).result,{jobId:'j'});
+    assert.deepEqual(calls.splice(0),[['load',{agentId:'a'}],['start','a','q',[]],['start','a','q',[]]]);
+    dormant({provider:'claude-code'});error='Agent does not support listing commands';
+    assert.deepEqual((await ask()).result,{jobId:'j'});
+    loads=false;dormant({provider:'claude',status:'idle',capabilities:{supportsSideQuestions:false}});error=null;
+    assert.equal(await offered(),true);
+    await assert.rejects(ask(),/unsupported/);
+    error='resume failed';
+    await assert.rejects(ask(),/resume failed/);
+    assert.deepEqual(calls.splice(0),[['load',{agentId:'a'}],['start','a','q',[]],['load',{agentId:'a'}],['load',{agentId:'a'}]]);
+    // Monocode stops waiting after 30 seconds: a slower load starts nothing, and the loaded session answers next time.
+    const load=f.client.listCommands,now=performance.now;
+    f.client.listCommands=async opts=>{const loaded=await load(opts),at=now.call(performance);performance.now=()=>at+21_000;return loaded;};
+    loads=true;error=null;dormant({provider:'codex'});
+    try{await assert.rejects(ask(),/took too long to load/);}finally{performance.now=now;f.client.listCommands=load;}
+    assert.deepEqual((await ask()).result,{jobId:'j'});
+    assert.deepEqual(calls.splice(0),[['load',{agentId:'a'}],['start','a','q',[]]]);
+    for(const agent of [{provider:'codex',archivedAt:'2026-12-08T00:00:00Z'},{provider:'codex',labels:{'paseo.parent-agent-id':'leader'}},
+      {provider:'example-hermes-storage'}]){
+      dormant(agent);
+      assert.equal(await offered(),false);
+      await assert.rejects(ask(),/unsupported/);
+    }
+    assert.deepEqual(calls,[]);assert.equal(f.events.sends,0);
+  }finally{f.close();}
+});
+
+test('paseo.commands advertises SDK support and returns only commands for the bound agent',async()=>{
+  const f=fixture();try{
+    assert.ok(!f.host.capabilities().includes('paseo.commands'));
+    await assert.rejects(f.host.request('paseo.commands',{sessionId:'a'}),/not supported/);
+    const calls=[];
+    const command={name:'review',description:'Review changes',argumentHint:'[path]'};
+    f.client.listCommands=async opts=>{calls.push(opts);return {agentId:'a',commands:[{...command,private:'hidden'},command],error:null};};
+    assert.ok(f.host.capabilities().includes('paseo.commands'));
+    const ask=p=>f.host.request('paseo.commands',p);
+    for(const p of [null,{},{sessionId:''},{sessionId:2},{sessionId:'a',draftConfig:{}}])await assert.rejects(ask(p),/Invalid/);
+    assert.deepEqual((await ask({sessionId:'a'})).result,{commands:[command]});
+    assert.deepEqual(calls,[{agentId:'a'}]);
+    f.client.listCommands=async()=>({agentId:'other',commands:[command]});
+    await assert.rejects(ask({sessionId:'a'}),/identity/);
+    f.client.listCommands=async()=>({agentId:'a',commands:[],error:'provider unavailable'});
+    await assert.rejects(ask({sessionId:'a'}),/provider unavailable/);
+  }finally{f.close();}
+});
+
+test('Paseo history preserves the footer metrics on their source rows and session metrics on the snapshot',async()=>{
+  const f=fixture();try{
+    f.host.projectTimeline=rows=>projectTimelineRows({rows,mode:'projected'});
+    f.a.sessionMetrics=[{label:'Session cost',value:'$0.08',secret:true}];
+    const row=(seq,item,turnMetrics)=>({seqStart:seq,seqEnd:seq,timestamp:seq*1000,item,turnMetrics});
+    const entries=[
+      row(1,{type:'user_message',text:'first'}),
+      row(2,{type:'assistant_message',text:'done'},[{label:'Tokens',value:'51',tone:'ok',secret:true}]),
+      row(3,{type:'user_message',text:'second'}),
+      row(4,{type:'tool_call',name:'Read',callId:'r',status:'completed'},[{label:'Cost',value:'$0.01'}]),
+      row(5,{type:'plugin',pluginId:'next-input'})
+    ];
+    f.client.fetchAgentTimeline=async()=>({agent:f.a,epoch:'e',entries,hasOlder:false});
+    const {session}=(await f.host.history('a')).snapshot;
+    assert.deepEqual(session.paseoSessionMetrics,[{label:'Session cost',value:'$0.08'}]);
+    assert.deepEqual(session.blocks.map(b=>b.paseoTurnMetrics),[undefined,[{label:'Tokens',value:'51',tone:'ok'}],undefined,[{label:'Cost',value:'$0.01'}]]);
+    assert.equal(session.blocks[2].durationMs,1000);
+  }finally{f.close();}
+});
+
+test('a scheduled turn keeps its metrics off the prompt turn before it',async()=>{
+  const f=fixture();try{
+    f.host.projectTimeline=rows=>projectTimelineRows({rows,mode:'projected'});
+    const row=(seq,turnId,item,turnMetrics)=>({seqStart:seq,seqEnd:seq,timestamp:seq*1000,turnId,item,turnMetrics});
+    const entries=[
+      row(1,'t1',{type:'user_message',text:'first'}),
+      row(2,'t1',{type:'assistant_message',text:'done'},[{label:'Tokens',value:'51'}]),
+      row(3,'t2',{type:'tool_call',name:'heartbeat',callId:'paseo-system:m',status:'completed'}),
+      row(4,'t2',{type:'assistant_message',text:'patrolled'},[{label:'Tokens',value:'9'}]),
+    ];
+    f.client.fetchAgentTimeline=async()=>({agent:f.a,epoch:'e',entries,hasOlder:false});
+    const {session}=(await f.host.history('a')).snapshot;
+    assert.deepEqual(session.blocks.map(b=>b.paseoTurnMetrics),[undefined,[{label:'Tokens',value:'51'}],undefined,undefined]);
+    // A page that opens mid-turn names that turn, so the client can check the prompt on the page before.
+    const page=projectBlocks({epoch:'p'},entries.slice(3).concat(row(5,'t3',{type:'user_message',text:'next'}),
+      row(6,'t3',{type:'assistant_message',text:'ok'},[{label:'Tokens',value:'5'}])));
+    assert.deepEqual(page.map(b=>[b.paseoTurnMetrics?.[0].value,b.paseoMetricsTurnId]),[['9','t2'],[undefined,undefined],['5',undefined]]);
+  }finally{f.close();}
+});
+
+test('remote turn completion updates metrics already stamped behind the timeline cursor',async()=>{
+  const f=fixture();try{
+    f.host.isRemoteHost=true;
+    let metrics,tailReads=0;
+    const rows=[{seqStart:1,seqEnd:1,timestamp:1000,item:{type:'user_message',text:'question'}},
+      {seqStart:2,seqEnd:2,timestamp:2000,item:{type:'assistant_message',text:'answer'}}];
+    f.client.fetchAgentTimeline=async(_,options)=>{
+      if(options.direction==='tail')tailReads++;
+      return {agent:f.a,epoch:'e',endCursor:{epoch:'e',seq:2},entries:options.direction==='after'?[]:[rows[0],{...rows[1],turnMetrics:metrics}]};
+    };
+    await f.host.history('a');
+    metrics=[{label:'Tokens',value:'51'}];
+    f.changed({type:'agent_stream',payload:{event:{type:'turn_completed',metrics}}});
+    const h=await f.host.history('a');
+    assert.deepEqual(h.snapshot.session.blocks[1].paseoTurnMetrics,metrics);
+    assert.equal(tailReads,2);
   }finally{f.close();}
 });

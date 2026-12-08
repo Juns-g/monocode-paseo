@@ -180,11 +180,11 @@ impl TranscriptView {
             ToolState::Failed => "Failed",
             ToolState::Cancelled => "Cancelled",
         };
-        // Chained commands and failures share one disclosure: steps, then error.
         let error_key = format!("tool-detail:{start}:{}", tool.id);
         let error_open = self.agent_panels.part_open(&error_key, false);
-        let has_error = failed && !tool.output.trim().is_empty();
-        let has_detail = has_error || chain;
+        let has_output =
+            (failed || tool.state == ToolState::Completed) && !tool.output.trim().is_empty();
+        let has_detail = has_output || chain;
         let chips = if chain {
             let mut seen = std::collections::HashSet::new();
             let chips: Vec<_> = shown
@@ -229,7 +229,6 @@ impl TranscriptView {
         } else {
             Vec::new()
         };
-        let error_detail = tool.output.clone();
         let summary = div()
             .id(gpui::SharedString::from(format!("tool:{identity}")))
             .debug_selector(move || format!("tool-{start}"))
@@ -452,11 +451,19 @@ impl TranscriptView {
                             .id("error-toggle")
                             .role(Role::Button)
                             .aria_expanded(error_open)
-                            .aria_label(format!(
-                                "{} {} for {caption}",
-                                if error_open { "Hide" } else { "Show" },
-                                if has_error { "error details" } else { "steps" }
-                            ))
+                            .aria_label(if !chain && !failed {
+                                crate::i18n::t("{name} details").replace("{name}", &caption)
+                            } else {
+                                format!(
+                                    "{} {} for {caption}",
+                                    if error_open { "Hide" } else { "Show" },
+                                    if failed && has_output {
+                                        "error details"
+                                    } else {
+                                        "steps"
+                                    }
+                                )
+                            })
                             .p_1()
                             .child(
                                 icon(
@@ -467,24 +474,30 @@ impl TranscriptView {
                                     },
                                     14.,
                                 )
-                                .text_color(if has_error {
-                                    rgb(0xf87171).into()
-                                } else {
-                                    content(0.4)
-                                }),
+                                .text_color(
+                                    if failed && has_output {
+                                        rgb(0xf87171).into()
+                                    } else {
+                                        content(0.4)
+                                    },
+                                ),
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_agent_part(toggle_key.clone(), !error_open, start, cx);
                     }))
             });
-        div()
-            .w_full()
+        let row = div().w_full().min_w_0().flex().flex_col().child(summary);
+        if !has_detail || !error_open {
+            return row.into_any_element();
+        }
+        let detail = div()
+            .id(gpui::SharedString::from(error_key))
+            .debug_selector(move || format!("tool-detail-{start}"))
+            .max_h(px(if tiled { 400. } else { 200. }))
+            .overflow_y_scroll()
             .min_w_0()
-            .flex()
-            .flex_col()
-            .child(summary)
-            .when(chain && error_open, |d| {
+            .when(chain, |d| {
                 d.child(
                     div()
                         .debug_selector(move || format!("tool-steps-{start}"))
@@ -541,7 +554,7 @@ impl TranscriptView {
                         )),
                 )
             })
-            .when(has_error && error_open, |d| {
+            .when(has_output, |d| {
                 d.child(
                     div()
                         .min_w_0()
@@ -549,11 +562,16 @@ impl TranscriptView {
                         .font_family(crate::fonts::mono())
                         .text_size(px(12.))
                         .line_height(px(20.))
-                        .text_color(rgb(0xf87171))
-                        .child(error_detail),
+                        .debug_selector(move || format!("tool-output-{start}"))
+                        .text_color(if failed {
+                            rgb(0xf87171).into()
+                        } else {
+                            content(0.75)
+                        })
+                        .child(tool.output),
                 )
-            })
-            .into_any_element()
+            });
+        row.child(detail).into_any_element()
     }
 }
 
@@ -667,8 +685,105 @@ mod tests {
         assert!(steps.size.height >= px(100.));
     }
 
+    fn output_fixture(view: &mut TranscriptView, cx: &mut Context<TranscriptView>) {
+        let row = |role: &str, text: String| Row {
+            role: role.into(),
+            text,
+            first: true,
+            sent_at: None,
+        };
+        let mut call = ToolCall::new("read", "commandExecution");
+        call.input = r#"{"command":"/bin/zsh -lc 'cat src/lib.rs'","cwd":"/repo"}"#.into();
+        call.output = (1..=90)
+            .map(|i| format!("pub const RECORD_{i}: u32 = {i};\n"))
+            .collect();
+        call.state = ToolState::Completed;
+        let mut failed = ToolCall::new("run", "Bash");
+        failed.input = r#"{"command":"npm run build"}"#.into();
+        failed.output = "Build failed".into();
+        failed.state = ToolState::Failed;
+        view.patch(
+            0,
+            vec![
+                row("user", "Inspect".into()),
+                row("tool", serde_json::to_string(&call).unwrap()),
+                row("tool", serde_json::to_string(&failed).unwrap()),
+                row("assistant", "Done".into()),
+            ],
+            cx,
+        );
+        view.work_folds.insert(1, true);
+        view.phases.insert(1, true);
+        view.rebuild(0, cx);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[ignore = "Requires Metal; writes PNGs to MONOCODE_GAPS_SHOTS"]
+    fn tool_output_shots() {
+        use std::sync::Arc;
+        let directory = std::path::PathBuf::from(std::env::var_os("MONOCODE_GAPS_SHOTS").unwrap());
+        for theme in ["dark", "light"] {
+            let preferences = crate::settings::Preferences {
+                theme: theme.into(),
+                ..Default::default()
+            };
+            crate::theme::configure(&preferences, false);
+            let mut cx = gpui::HeadlessAppContext::with_platform(
+                Arc::new(gpui_apple::AppleTextSystem::new()),
+                Arc::new(crate::assets::Assets),
+                || {
+                    Ok(Some(Box::new(
+                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                    )))
+                },
+            );
+            cx.update(|cx| {
+                cx.set_reduce_motion(true);
+                cx.set_global(preferences);
+            });
+            struct Surface(gpui::Entity<TranscriptView>);
+            impl gpui::Render for Surface {
+                fn render(
+                    &mut self,
+                    _: &mut gpui::Window,
+                    _: &mut Context<Self>,
+                ) -> impl IntoElement {
+                    div()
+                        .size_full()
+                        .bg(shell_fill())
+                        .text_color(content(1.))
+                        .child(self.0.clone())
+                }
+            }
+            let window = cx
+                .open_window(gpui::size(px(900.), px(520.)), |_, cx| {
+                    let transcript = cx.new(|cx| {
+                        let mut view = TranscriptView::new();
+                        output_fixture(&mut view, cx);
+                        view.toggle_agent_part("tool-detail:1:read".into(), true, 1, cx);
+                        view
+                    });
+                    cx.new(|_| Surface(transcript))
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, w, cx| {
+                w.resize(gpui::size(px(680.), px(520.)));
+                w.bounds_changed(cx);
+                w.refresh();
+                w.draw(cx).clear(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(directory.join(format!("A-{theme}.png")))
+                .unwrap();
+        }
+    }
+
     #[gpui::test]
-    fn grouped_tool_rows_stay_compact_when_clicked(cx: &mut TestAppContext) {
+    fn successful_tool_output_opens_in_a_bounded_disclosure(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
@@ -678,33 +793,7 @@ mod tests {
         });
         window
             .update(cx, |view, _, cx| {
-                let row = |role: &str, text: String| Row {
-                    role: role.into(),
-                    text,
-                    first: true,
-                    sent_at: None,
-                };
-                let mut call = ToolCall::new("read", "commandExecution");
-                call.input = r#"{"command":"/bin/zsh -lc 'cat src/lib.rs'","cwd":"/repo"}"#.into();
-                call.output = "pub fn main() {}".into();
-                call.state = ToolState::Completed;
-                let mut failed = ToolCall::new("run", "Bash");
-                failed.input = r#"{"command":"npm run build"}"#.into();
-                failed.output = "Build failed".into();
-                failed.state = ToolState::Failed;
-                view.patch(
-                    0,
-                    vec![
-                        row("user", "Inspect".into()),
-                        row("tool", serde_json::to_string(&call).unwrap()),
-                        row("tool", serde_json::to_string(&failed).unwrap()),
-                        row("assistant", "Done".into()),
-                    ],
-                    cx,
-                );
-                view.work_folds.insert(1, true);
-                view.phases.insert(1, true);
-                view.rebuild(0, cx);
+                output_fixture(view, cx);
             })
             .unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
@@ -712,7 +801,7 @@ mod tests {
         let caption = visual
             .debug_bounds("tool-1")
             .expect("the grouped tool is visible");
-        // Clicking the caption does not open raw command/output details.
+        assert!(visual.debug_bounds("tool-detail-1").is_none());
         visual.simulate_click(
             point(caption.right() - px(4.), caption.center().y),
             Default::default(),
@@ -734,6 +823,20 @@ mod tests {
                 assert_eq!(calls[1].state, ToolState::Failed);
             })
             .unwrap();
+        let detail = visual
+            .debug_bounds("tool-detail-1")
+            .expect("successful output opens");
+        assert_eq!(detail.size.height, px(200.));
+        let top = visual.debug_bounds("tool-output-1").unwrap().top();
+        visual.simulate_event(gpui::ScrollWheelEvent {
+            position: detail.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-80.))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("tool-output-1").unwrap().top() < top);
+        assert_eq!(visual.debug_bounds("tool-detail-1").unwrap(), detail);
         assert!(visual.debug_bounds("tool-target-1").is_some());
         assert!(visual.debug_bounds("tool-input-toggle-1").is_none());
     }

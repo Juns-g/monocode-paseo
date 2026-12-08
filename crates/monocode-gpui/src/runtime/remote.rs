@@ -717,7 +717,7 @@ pub(crate) fn run_with_client(
                 binding.outbox.push(configure);
             }
             let operation = action["type"].as_str().unwrap_or("send");
-            let operation = if prompt.trim() == "/compact" {
+            let operation = if !paseo && !has("paseo.commands") && prompt.trim() == "/compact" {
                 "compact"
             } else {
                 operation

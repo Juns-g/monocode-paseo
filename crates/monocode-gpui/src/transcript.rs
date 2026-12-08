@@ -2318,11 +2318,12 @@ impl TranscriptView {
         let pending = self.note_pending.contains(&turn);
         let info = self.turns.get(&turn).cloned().unwrap_or_default();
         let metrics = info.metrics.filter(|m| m.reported());
+        let has_metrics = metrics.is_some() || !info.paseo_metrics.is_empty();
         // Reserve the full icon strip before the sibling clock is laid out.
         // Intrinsic flex measurement otherwise reports only its widest button.
         let strip_width = if output.is_empty() { 14. } else { 44. }
             + if self.side_question { 0. } else { 52. }
-            + if metrics.is_some() { 29. } else { 0. };
+            + if has_metrics { 29. } else { 0. };
         let mut actions = div()
             .flex()
             .items_center()
@@ -2448,7 +2449,7 @@ impl TranscriptView {
                     })),
             );
         }
-        if metrics.is_some() {
+        if has_metrics {
             let anchor = self
                 .action_anchors
                 .entry((turn, "metrics"))
@@ -2462,6 +2463,7 @@ impl TranscriptView {
                     "response-metrics",
                     false,
                 )
+                .debug_selector(move || format!("turn-metrics-{turn}"))
                 .role(Role::Image)
                 .ml(px(3.))
                 .child(anchor.probe())
@@ -2522,6 +2524,9 @@ impl TranscriptView {
                 ),
                 "handoff" => ("Handoff".into(), None),
                 "opinion" => ("Second opinion".into(), None),
+                "metrics" if !info.paseo_metrics.is_empty() => {
+                    (crate::i18n::t("Turn metrics"), None)
+                }
                 _ => {
                     let metrics = metrics.unwrap_or_default();
                     let mut summary = Vec::new();
@@ -2568,6 +2573,9 @@ impl TranscriptView {
                                 .line_height(px(16.))
                                 .text_color(content(1.))
                                 .child(headline)
+                                .when(action == "metrics" && !info.paseo_metrics.is_empty(), |d| {
+                                    d.child(crate::context_meter::metric_rows(&info.paseo_metrics))
+                                })
                                 .when_some(detail, |d, detail| {
                                     d.child(
                                         div()

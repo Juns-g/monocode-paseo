@@ -498,10 +498,12 @@ impl UsageFooter {
         windows: &[&PaseoUsageWindow],
         now: i64,
     ) -> gpui::Stateful<gpui::Div> {
+        // The most used window sets the bar: its length is the number the text shows for that window
+        // (what is left, when the footer counts down), its colour warns by use.
         let worst = windows
             .iter()
-            .filter_map(|w| Self::paseo_used(w))
-            .reduce(f64::max);
+            .filter_map(|w| Some((Self::paseo_used(w)?, self.paseo_percent(w)?)))
+            .reduce(|a, b| if b.0 > a.0 { b } else { a });
         let multiple = windows.len() > 1;
         let text = if windows.is_empty() {
             match (&source.error, self.paseo.fetching) {
@@ -555,9 +557,12 @@ impl UsageFooter {
             .items_center()
             .gap(px(6.))
             .child(provider_icon(&source.source_id, 12.))
-            .when_some(worst, |d, percent| {
+            .when_some(worst, |d, (used, shown)| {
+                let track = format!("usage-source-track-{}", source.id);
+                let fill = format!("usage-source-fill-{}", source.id);
                 d.child(
                     div()
+                        .debug_selector(move || track)
                         .w(px(32.))
                         .h(px(4.))
                         .rounded_full()
@@ -565,10 +570,11 @@ impl UsageFooter {
                         .overflow_hidden()
                         .child(
                             div()
+                                .debug_selector(move || fill)
                                 .h_full()
-                                .w(gpui::relative(percent as f32 / 100.))
+                                .w(gpui::relative(shown as f32 / 100.))
                                 .rounded_full()
-                                .bg(usage_color(percent)),
+                                .bg(usage_color(used)),
                         ),
                 )
             })
@@ -1338,11 +1344,16 @@ mod tests {
             match seen.len() {
                 // The third request fails after the first two succeeded.
                 3 => Some(json!({"error": "daemon busy"})),
-                n => Some(json!({"fetchedAt": 1, "sources": [
-                    source("grok", "grok", 5.),
-                    source("antigravity", "ag", 30.),
-                    source("codex", "cx", 10. * n as f64),
-                ]})),
+                n => {
+                    // Fields that disagree: the chip reads remainingPct, so its bar must too.
+                    let mut ag = source("antigravity", "ag", 80.);
+                    ag["windows"][0]["remainingPct"] = json!(35.);
+                    Some(json!({"fetchedAt": 1, "sources": [
+                        source("grok", "grok", 5.),
+                        ag,
+                        source("codex", "cx", 10. * n as f64),
+                    ]}))
+                }
             }
         });
         let machine = host.client.list().unwrap().remove(0).id;
@@ -1387,6 +1398,18 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         if cfg!(debug_assertions) {
             assert!(visual.debug_bounds("usage-footer").is_some());
+            // The chip reads "90%" left, so its bar fills nine tenths of the track, not the 10 % used.
+            let track = visual.debug_bounds("usage-source-track-cx").unwrap();
+            let fill = visual.debug_bounds("usage-source-fill-cx").unwrap();
+            let ratio = f32::from(fill.size.width) / f32::from(track.size.width);
+            assert!((ratio - 0.9).abs() < 0.02, "bar fills {ratio} of the track");
+            let track = visual.debug_bounds("usage-source-track-ag").unwrap();
+            let fill = visual.debug_bounds("usage-source-fill-ag").unwrap();
+            let ratio = f32::from(fill.size.width) / f32::from(track.size.width);
+            assert!(
+                (ratio - 0.35).abs() < 0.02,
+                "the 35 % left chip fills {ratio}"
+            );
         }
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();

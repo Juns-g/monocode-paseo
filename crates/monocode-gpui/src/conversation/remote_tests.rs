@@ -1895,3 +1895,401 @@ fn paseo_draft_worktree_menu_flyout_pill_and_send_guard_never_invoke_local_prepa
         .unwrap();
     assert_eq!(worktree_requests.load(Ordering::Relaxed), 1);
 }
+
+#[gpui::test]
+fn rejected_notice_wraps_inside_the_window_and_offers_no_dead_restore_button(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Bounds, WindowBounds, WindowOptions, point, size};
+    let error = "Host rejected request: Couldn't confirm model \"claude-opus-5-5\" with the API, so the model was not changed. Try again, or run /model to see available models.";
+    // A settings-only rejection has nothing to put back; a rejected send does.
+    for (commands, restorable) in [
+        (
+            json!([{"type": "configure", "model": "claude:claude-opus-5-5"}]),
+            false,
+        ),
+        (
+            json!([{"type": "configure"}, {"type": "send", "text": "hello"}]),
+            true,
+        ),
+    ] {
+        let view = conversation(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.remote_state.error = Some(error.into());
+                view.remote_state.rejected =
+                    Some(json!({"error": error, "commands": commands, "uploads": []}));
+            })
+        });
+        let width = px(600.);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(width, px(560.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    |_, _| view.clone(),
+                )
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let text = visual
+            .debug_bounds("remote-notice-text")
+            .expect("rejected notice");
+        assert!(
+            text.right() <= width,
+            "notice text runs off the window: {text:?}"
+        );
+        assert!(
+            text.size.height > px(20.),
+            "a long notice wraps instead of clipping: {text:?}"
+        );
+        let button = visual.debug_bounds("remote-retry");
+        assert_eq!(
+            button.is_some(),
+            restorable,
+            "restore button for {commands}"
+        );
+        if let Some(button) = button {
+            assert!(
+                button.right() <= width,
+                "restore button pushed off the window: {button:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn paseo_steer_of_a_queued_image_says_text_only_and_keeps_it_queued(cx: &mut TestAppContext) {
+    let view = conversation(cx);
+    let (controls, receiver) = std::sync::mpsc::channel();
+    cx.update(|cx| {
+        cx.set_global(crate::settings::Preferences {
+            follow_up: "queue".into(),
+            ..Default::default()
+        });
+        view.update(cx, |view, cx| {
+            view.remote_state
+                .capabilities
+                .extend(["paseo.configure".into(), "paseo.steer".into()]);
+            view.busy = true;
+            view.follow_ups.ready = true;
+            view.controls = Some(controls);
+            view.send(cx);
+            assert_eq!(view.follow_ups.state.messages.len(), 1);
+            let id = view.follow_ups.state.messages[0].id.clone();
+            view.follow_ups.state.messages[0]
+                .attachments
+                .push(PathBuf::from("/tmp/screenshot.png"));
+            view.steer_queued(&id, cx);
+            let message = &view.follow_ups.state.messages[0];
+            assert_eq!(
+                message.error.as_deref(),
+                Some("Paseo steering supports text only.")
+            );
+            assert!(!message.steer);
+            assert!(view.follow_ups.requested.is_none());
+        });
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        view.pump_follow_ups(cx);
+        assert!(
+            receiver.try_recv().is_err(),
+            "an image is never steered into a Paseo turn"
+        );
+        assert_eq!(
+            view.follow_ups.state.messages.len(),
+            1,
+            "it waits for the next turn"
+        );
+        // Without the image the same button steers as before.
+        let id = view.follow_ups.state.messages[0].id.clone();
+        view.follow_ups.state.messages[0].attachments.clear();
+        view.steer_queued(&id, cx);
+        assert!(view.follow_ups.state.messages[0].error.is_none());
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        view.pump_follow_ups(cx);
+        let control = receiver.try_recv().expect("text-only steer control");
+        assert!(matches!(control.decision, Decision::Steer(_)));
+    });
+}
+
+fn commands_fixture(
+    modes: bool,
+) -> (
+    crate::runtime::remote::TestHost,
+    impl FnOnce(&mut Window, &mut gpui::App) -> Entity<Conversation>,
+    Arc<Mutex<Vec<serde_json::Value>>>,
+) {
+    let snapshot = json!({"projectId":"paseo:/repo","revision":1,"status":"idle","updatedAt":100,
+        "session":{"id":"agent","title":"Workspace","harness":"codex","model":"codex:gpt-test",
+            "runtimeMode":"supervised","modelSettings":{},"paseoSessionMetrics":[{"label":"Session cost","value":"$0.08"}],"blocks":[
+                {"id":"q","role":"user","text":"Review the changes","startedAt":100,"sentAt":100,"durationMs":3000},
+                {"id":"a","role":"assistant","text":"The checks passed.","sentAt":3100,"paseoTurnMetrics":[{"label":"Output tokens","value":"51","tone":"ok"}]}]}
+    });
+    let initial = snapshot.clone();
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let received = sends.clone();
+    let host = crate::runtime::remote::TestHost::with_capabilities(
+        vec![
+            "attachments.upload",
+            "paseo.configure",
+            "paseo.commands",
+            "paseo.steer",
+            "sessions.sync",
+        ],
+        move |r| match r["method"].as_str()? {
+            "sessions.sync" => Some(json!({"kind":"snapshot","value":snapshot})),
+            "paseo.commands" => {
+                assert_eq!(r["params"], json!({"sessionId":"agent"}));
+                let mut commands = vec![
+                    json!({"name":"review","description":"Review changes","argumentHint":"[path]"}),
+                ];
+                if modes {
+                    commands.extend([
+                        json!({"name":"compact","description":"Compact context","argumentHint":""}),
+                        json!({"name":"plan","description":"Plan work","argumentHint":"[task]"}),
+                    ]);
+                }
+                Some(json!({"commands":commands}))
+            }
+            "commands.dispatch" => {
+                if r["params"]["type"] == "send" {
+                    received.lock().unwrap().push(r["params"].clone());
+                }
+                Some(json!({"sessionId":"agent","commandId":r["params"]["commandId"],"revision":1}))
+            }
+            "models.list" => Some(json!({"models":{},"errors":{}})),
+            _ => None,
+        },
+    );
+    let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+    let project = store
+        .remember_remote_project("env", &json!({"id":"paseo:/repo","cwd":"/repo"}))
+        .unwrap();
+    let summary = store.register_remote_summary(&project, &initial).unwrap();
+    let client = host.client.clone();
+    let open = move |_: &mut Window, cx: &mut gpui::App| {
+        cx.new(|cx| {
+            let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+            view.remote_state.client = Some(client);
+            view.load_remote(cx);
+            view
+        })
+    };
+    (host, open, sends)
+}
+
+#[gpui::test]
+fn paseo_slash_commands_match_the_agent_and_dispatch_verbatim(cx: &mut TestAppContext) {
+    for prompt in ["/review   src/A.rs\n  keep spacing  ", "/plan", "/compact"] {
+        let modes = !prompt.starts_with("/review");
+        let (_host, open, sends) = commands_fixture(modes);
+        let window = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(crate::settings::Preferences::default());
+            cx.open_window(Default::default(), open).unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |v, w, cx| {
+                w.focus(&v.input.focus_handle(cx), cx);
+                v.input.update(cx, |i, cx| i.set_text("/".into(), cx));
+            })
+            .unwrap();
+        for _ in 0..400 {
+            visual.run_until_parked();
+            if visual.debug_bounds("paseo-command-review").is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            visual.debug_bounds("paseo-command-review").is_some(),
+            "agent command missing"
+        );
+        for selector in ["paseo-command-plan", "paseo-command-compact"] {
+            assert_eq!(visual.debug_bounds(selector).is_some(), modes);
+        }
+        let option = visual.debug_bounds("paseo-command-review").unwrap();
+        visual.simulate_click(option.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |v, _, cx| {
+                assert_eq!(v.input.read(cx).content.as_ref(), "/review ");
+                let unknown = if modes { "/review-other" } else { "/compact" };
+                v.input.update(cx, |i, cx| i.set_text(unknown.into(), cx));
+                v.send(cx);
+                assert!(v.status.contains("Only /plan"), "{}", v.status);
+                assert_eq!(v.input.read(cx).content.as_ref(), unknown);
+                v.input.update(cx, |i, cx| i.set_text(prompt.into(), cx));
+                v.attachments.push("/tmp/image.png".into());
+                v.send(cx);
+                assert_eq!(
+                    v.status,
+                    crate::i18n::t("Remove the attachments to run this command.")
+                );
+                assert_eq!(v.input.read(cx).content.as_ref(), prompt);
+                assert_eq!(v.attachments.len(), 1);
+                v.attachments.clear();
+                v.send(cx);
+            })
+            .unwrap();
+        for _ in 0..500 {
+            visual.run_until_parked();
+            if !sends.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let sent = sends.lock().unwrap();
+        assert_eq!(sent.len(), 1, "{prompt}");
+        assert_eq!(sent[0]["text"], prompt);
+        assert!(sent[0].get("intent").is_none());
+    }
+}
+
+#[gpui::test]
+fn paseo_metrics_show_reported_values_in_turn_and_session_details(cx: &mut TestAppContext) {
+    let (_host, open, _) = commands_fixture(true);
+    let window = cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        cx.set_global(crate::settings::Preferences::default());
+        cx.open_window(Default::default(), open).unwrap()
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    for _ in 0..500 {
+        visual.run_until_parked();
+        if window.update(visual, |v, _, _| v.loaded).unwrap() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    for (trigger, value) in [
+        ("turn-metrics-1", "metric-Output tokens-51"),
+        ("context-meter", "metric-Session cost-$0.08"),
+    ] {
+        visual.refresh().unwrap();
+        let bounds = visual.debug_bounds(trigger).expect(trigger);
+        visual.simulate_mouse_move(bounds.center(), None, Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds(value).is_some(), "{value}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "Requires Metal; writes PNGs to MONOCODE_GAPS_SHOTS"]
+fn paseo_command_and_metric_shots() {
+    let out = PathBuf::from(std::env::var_os("MONOCODE_GAPS_SHOTS").unwrap());
+    struct Backdrop(Entity<Conversation>);
+    impl gpui::Render for Backdrop {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .bg(shell_fill())
+                .text_color(content(1.))
+                .child(self.0.clone())
+        }
+    }
+    for theme in ["dark", "light"] {
+        let (_host, open, _) = commands_fixture(true);
+        let prefs = crate::settings::Preferences {
+            theme: theme.into(),
+            composer_mascot: false,
+            ..Default::default()
+        };
+        crate::theme::configure(&prefs, false);
+        let mut cx = gpui::HeadlessAppContext::with_platform(
+            Arc::new(gpui_apple::AppleTextSystem::new()),
+            Arc::new(crate::assets::Assets),
+            || {
+                Ok(Some(Box::new(
+                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                )))
+            },
+        );
+        cx.allow_parking();
+        cx.update(|cx| {
+            cx.set_global(prefs);
+            cx.set_reduce_motion(true);
+        });
+        let mut conversation = None;
+        let window = cx
+            .open_window(gpui::size(px(920.), px(520.)), |w, cx| {
+                let view = open(w, cx);
+                conversation = Some(view.clone());
+                cx.new(|_| Backdrop(view))
+            })
+            .unwrap();
+        let view = conversation.unwrap();
+        let draw = |cx: &mut gpui::HeadlessAppContext| {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, w, cx| {
+                w.refresh();
+                w.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        for _ in 0..120 {
+            draw(&mut cx);
+            if cx.update(|cx| view.read(cx).completion.read(cx).paseo_command("/review")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        cx.update_window(window.into(), |_, w, cx| {
+            w.resize(gpui::size(px(720.), px(500.)));
+            w.bounds_changed(cx);
+            view.update(cx, |v, cx| {
+                w.focus(&v.input.focus_handle(cx), cx);
+                v.input.update(cx, |i, cx| i.set_text("/".into(), cx));
+            });
+        })
+        .unwrap();
+        for _ in 0..4 {
+            draw(&mut cx);
+        }
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(out.join(format!("C-{theme}.png")))
+            .unwrap();
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.input.update(cx, |i, cx| i.set_text(String::new(), cx));
+                v.context_hovered = theme == "dark";
+                cx.notify();
+            })
+        });
+        for _ in 0..4 {
+            draw(&mut cx);
+        }
+        if theme == "light" {
+            cx.update_window(window.into(), |_, w, cx| {
+                w.dispatch_event(
+                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: gpui::point(px(137.), px(163.)),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            draw(&mut cx);
+        }
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(out.join(format!("B-{theme}.png")))
+            .unwrap();
+    }
+}

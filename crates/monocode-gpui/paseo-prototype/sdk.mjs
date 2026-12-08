@@ -23,6 +23,8 @@ export const PASEO_CLIENT_CAPABILITIES = {
   [CLIENT_CAPS.timelineNotifications]:true,
   [CLIENT_CAPS.timelineReplacementInvalidation]:true,
 };
+// Plugin rows (next-input placeholders) only for the primary host; the legacy bridge would render them as unsupported messages.
+export const HOST_CLIENT_CAPABILITIES={...PASEO_CLIENT_CAPABILITIES,[CLIENT_CAPS.pluginTimelineItems]:true};
 export const SILENT_LOGGER = {debug(){},info(){},warn(){},error(){},trace(){},child(){return this;}};
 
 export function readConfig(){
@@ -59,7 +61,7 @@ export function createDirectHostClient({connection}){
     capabilities:PASEO_CLIENT_CAPABILITIES,logger:SILENT_LOGGER,webSocketAgent:proxyAgentFor,
   });
 }
-export function createClient() {
+export function createClient(capabilities=PASEO_CLIENT_CAPABILITIES) {
 return new DaemonClient({url:url.href,
   transportFactory:createWebSocketTransportFactory((url,options)=>new WebSocket(url,options?.protocols,{headers:options?.headers})),
   clientId:`monocode-paseo-prototype-${randomUUID()}`,clientType:'cli',appVersion:'0.2.6',
@@ -69,7 +71,7 @@ return new DaemonClient({url:url.href,
     return readLocalCredentialForTarget(home,endpoint)||readLocalCredentialForTarget(home,'0.0.0.0:'+url.port)||undefined;
   },
   reconnect:{enabled:true,baseDelayMs:500,maxDelayMs:5000},connectTimeoutMs:10000,
-  capabilities:PASEO_CLIENT_CAPABILITIES,
+  capabilities,
   logger:SILENT_LOGGER,
 });
 }

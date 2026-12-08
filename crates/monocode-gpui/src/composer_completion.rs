@@ -81,6 +81,8 @@ pub(crate) struct Completion {
     skills: Vec<DiscoveredSkill>,
     provider: monocode_core::provider::Kind,
     native_commands: Vec<monocode_core::provider::NativeCommand>,
+    paseo_target: Option<(String, String)>,
+    paseo_commands: Vec<Choice>,
     native_loading: bool,
     native_revision: usize,
     mcp: Vec<monocode_core::mcp::McpConnection>,
@@ -148,6 +150,8 @@ impl Completion {
             skills: Vec::new(),
             provider: monocode_core::provider::Kind::Codex,
             native_commands: Vec::new(),
+            paseo_target: None,
+            paseo_commands: Vec::new(),
             native_loading: false,
             native_revision: 0,
             mcp: Vec::new(),
@@ -213,6 +217,8 @@ impl Completion {
         self.cancel.store(true, Ordering::Relaxed);
         self.generation += 1;
         self.cwd = cwd.into();
+        self.paseo_target = None;
+        self.paseo_commands.clear();
         self.skills.clear();
         self.native_commands.clear();
         self.native_loading = false;
@@ -257,13 +263,87 @@ impl Completion {
             self.native_loading = false;
             self.native_revision = self.native_revision.wrapping_add(1);
             self.selected_mcp.clear();
-            if self.token.is_some() {
+            if self.token.is_some() && !self.cwd.starts_with("remote://") {
                 self.load_native(cx);
             }
             self.highlight(cx);
             self.rank();
             cx.notify();
         }
+    }
+    pub(crate) fn bind_paseo_commands(
+        &mut self,
+        client: Option<Arc<monocode_core::remote::Connections>>,
+        target: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.paseo_target == target {
+            if target.is_none()
+                || !self.input.read(cx).content.starts_with('/')
+                || self.loading
+                || self
+                    .loaded
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+            {
+                return;
+            }
+        } else {
+            self.paseo_target = target.clone();
+            self.paseo_commands.clear();
+            self.sync(cx);
+        }
+        let (Some(client), Some((machine, session))) = (client, target.clone()) else {
+            return;
+        };
+        self.loading = true;
+        self.loaded = Some(Instant::now());
+        let work = cx.background_executor().spawn(async move {
+            client.request(
+                &machine,
+                "paseo.commands",
+                serde_json::json!({"sessionId":session}),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.paseo_target != target {
+                    return;
+                }
+                this.loading = false;
+                this.paseo_commands = result
+                    .ok()
+                    .as_ref()
+                    .and_then(|v| v["commands"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|cmd| {
+                        let name = cmd["name"].as_str()?;
+                        let detail = [cmd["description"].as_str()?, cmd["argumentHint"].as_str()?]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        Some(Choice {
+                            label: name.into(),
+                            detail,
+                            insertion: format!("/{name}"),
+                            builtin: None,
+                            mode: None,
+                            file: false,
+                            server: None,
+                        })
+                    })
+                    .collect();
+                this.sync(cx);
+            });
+        })
+        .detach();
+    }
+    pub(crate) fn paseo_command(&self, text: &str) -> bool {
+        text.split_whitespace()
+            .next()
+            .is_some_and(|name| self.paseo_commands.iter().any(|c| c.insertion == name))
     }
     pub(crate) fn set_native_commands(
         &mut self,
@@ -389,11 +469,19 @@ impl Completion {
     }
     fn sync(&mut self, cx: &mut Context<Self>) {
         if self.cwd.starts_with("remote://") {
-            self.choices.clear();
-            self.token = None;
-            self.input.update(cx, |input, cx| {
-                input.highlight_composer_tokens(Vec::new(), cx)
+            let token = self.input.read(cx).completion_token().filter(|t| {
+                self.paseo_target.is_some() && t.trigger == Trigger::Skill && t.range.start == 0
             });
+            if token.is_some() && token == self.dismissed {
+                return;
+            }
+            self.dismissed = None;
+            if self.token != token {
+                self.active = 0;
+            }
+            self.token = token;
+            self.rank();
+            cx.notify();
             return;
         }
         let disabled = cx
@@ -578,7 +666,17 @@ impl Completion {
         let Some(token) = &self.token else {
             return;
         };
-        if self.mcp_open {
+        if self.cwd.starts_with("remote://") {
+            self.choices = self
+                .paseo_commands
+                .iter()
+                .filter(|c| composer::score(&token.query, &c.label).is_some())
+                .cloned()
+                .collect();
+            if self.choices.is_empty() {
+                self.token = None;
+            }
+        } else if self.mcp_open {
             let mut servers = self.mcp.clone();
             servers.sort_by_key(|server| {
                 (
@@ -963,6 +1061,9 @@ impl Render for Completion {
                     div()
                         .id(("completion-row", ix))
                         .role(Role::ListItem)
+                        .when(self.paseo_target.is_some(), |row| {
+                            row.debug_selector(|| format!("paseo-command-{}", choice.label))
+                        })
                         .aria_label(choice.label.clone())
                         .px_3()
                         .py_1p5()

@@ -359,7 +359,7 @@ impl Input {
     /// An action's shell command: three rows growing to six.
     pub(crate) fn action_command(cx: &mut Context<Self>) -> Self {
         let mut input = Self::commit_message(cx);
-        input.label = "Command".into();
+        input.label = crate::i18n::t("Command").into();
         input.placeholder = "bun test".into();
         input.height = 60.;
         input.min_height = 60.;

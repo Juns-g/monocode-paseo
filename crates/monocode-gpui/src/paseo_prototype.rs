@@ -17,11 +17,15 @@ use std::{
 };
 
 pub(crate) fn is_bundle() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent()?.parent().map(|p| p.join("Info.plist")))
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .is_some_and(|p| p.contains("<key>PaseoPrototype</key><true/>"))
+    // Sidebar rows ask on every frame, and the bundle cannot change while the app runs.
+    static BUNDLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BUNDLE.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent()?.parent().map(|p| p.join("Info.plist")))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|p| p.contains("<key>PaseoPrototype</key><true/>"))
+    })
 }
 fn resources() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("PASEO_PROTOTYPE_RESOURCES") {

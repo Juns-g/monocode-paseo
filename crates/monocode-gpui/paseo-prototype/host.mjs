@@ -1,5 +1,5 @@
 import {createHostServer} from '../../../host/server.ts';
-import {createClient,createRoutedClient,createDirectHostClient,readConfig,readLocalServerId,paseoHome} from './sdk.mjs';
+import {createClient,createRoutedClient,createDirectHostClient,readConfig,readLocalServerId,paseoHome,HOST_CLIENT_CAPABILITIES} from './sdk.mjs';
 import {PaseoHost} from './host-adapter.mjs';
 import {HostRegistry,savedHostsReader} from './hosts.mjs';
 import {projectTimelineRows} from 'paseo-source/packages/server/src/server/agent/timeline-projection.ts';
@@ -14,7 +14,7 @@ const tokenPath=join(directory,'paseo-host-token');
 let token;
 try{token=readFileSync(tokenPath,'utf8');}catch(e){if(e.code!=='ENOENT')throw e;token=randomBytes(32).toString('base64url');writeFileSync(tokenPath,token,{flag:'wx',mode:0o600});}
 if(!/^[A-Za-z0-9_-]{43}$/.test(token))throw Error('Invalid isolated host token');
-const client=createClient();
+const client=createClient(HOST_CLIENT_CAPABILITIES);
 const config=readConfig();
 const recentDays=config.directoryRecentDays; // See README: absent -> remote 7 days, local full scan.
 // Known before the daemon's hello, so the sidecar can serve (stale local lists + direct remote hosts) while it is down.

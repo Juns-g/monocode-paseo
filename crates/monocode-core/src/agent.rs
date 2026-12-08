@@ -201,10 +201,19 @@ pub struct TurnInfo {
     pub started_at: Option<u64>,
     pub completed_at: Option<u64>,
     pub metrics: Option<TurnMetrics>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paseo_metrics: Vec<PaseoMetric>,
     /// The user or a Mono stopped this turn. Native stops leave no transcript
     /// row, so completion reports read this after a reload or restart.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaseoMetric {
+    pub label: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
 }
 impl TurnInfo {
     pub fn has_duration(&self) -> bool {

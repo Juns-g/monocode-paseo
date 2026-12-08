@@ -1,5 +1,5 @@
 //! BtwSheet.tsx's isolated side threads. Their transcript and cancellation never
-//! share the parent provider session, turn queue, or main transcript rows.
+//! enter the parent turn queue or main transcript.
 use super::*;
 use crate::transcript::burst::{self as fx, Bubble, Halo};
 use gpui::{
@@ -10,6 +10,7 @@ use monocode_core::{
     transcript::{Row, Transcript},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
 const SNAPSHOT_CHARS: usize = 64_000;
@@ -62,6 +63,7 @@ fn snapshot(rows: &[Row]) -> String {
 
 #[derive(Clone)]
 pub(super) struct Target {
+    paseo: Option<gpui::WeakEntity<Conversation>>,
     source_turn: usize,
     snapshot: String,
     provider: Kind,
@@ -102,6 +104,82 @@ enum Stream {
     Text(String),
     Finished(Result<(), String>),
 }
+fn paseo_question(rows: &[Row]) -> (String, Vec<Value>) {
+    let mut messages = rows
+        .chunk_by(|_, next| !next.first)
+        .rev()
+        .map(|rows| rows.iter().map(|row| row.text.as_str()).collect::<String>());
+    let question = messages.next().unwrap_or_default();
+    let mut history = Vec::new();
+    let mut bytes = 0;
+    while let (Some(response), Some(question)) = (messages.next(), messages.next()) {
+        if response.is_empty() {
+            continue;
+        }
+        bytes += question.len() + response.len();
+        if bytes > 32768 {
+            break;
+        }
+        history.push(json!({ "question":question, "response":response }));
+        if history.len() == 20 {
+            break;
+        }
+    }
+    history.reverse();
+    (question, history)
+}
+
+type PaseoRoute = (Arc<monocode_core::remote::Connections>, String, String);
+
+async fn ask_paseo(
+    route: Result<PaseoRoute, &'static str>,
+    input: (String, Vec<Value>),
+    cancel: Arc<AtomicBool>,
+    executor: gpui::BackgroundExecutor,
+) -> Result<String, String> {
+    let (client, machine, session) = route?;
+    let (question, history) = input;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Side question cancelled.".into());
+    }
+    let start = client.request(
+        &machine,
+        "paseo.sideQuestion.start",
+        json!({"sessionId":session,"question":question,"history":history}),
+    )?;
+    let job = start["jobId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("Invalid Paseo side question response.")?;
+    let params = json!({"sessionId":session,"jobId":job});
+    loop {
+        let method = if cancel.load(Ordering::Relaxed) {
+            "paseo.sideQuestion.cancel"
+        } else {
+            "paseo.sideQuestion.get"
+        };
+        let snapshot = client.request(&machine, method, params.clone())?;
+        match snapshot["state"].as_str() {
+            Some("running") => executor.timer(std::time::Duration::from_secs(1)).await,
+            Some("succeeded") => {
+                return snapshot["result"]["response"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Invalid Paseo side question response.".into());
+            }
+            Some("failed") => {
+                return Err(snapshot["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Side question failed.")
+                    .into());
+            }
+            Some("cancelled") => return Err("Side question cancelled.".into()),
+            Some("timed_out") => return Err("Side question timed out.".into()),
+            _ => return Err("Invalid Paseo side question response.".into()),
+        }
+    }
+}
+
 pub(super) struct Btw {
     session: i64,
     store: Database,
@@ -515,6 +593,11 @@ impl Btw {
         }
     }
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.target.paseo.is_some() {
+            for cancel in self.cancel.values() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
         self.set_open(false, cx);
         self.pending_submit = None;
         self.threads.retain(|thread| !thread.rows.is_empty());
@@ -672,11 +755,13 @@ impl Btw {
         self.run(cx);
         true
     }
-    fn run(&mut self, cx: &mut Context<Self>) {
-        let Some(thread) = self.active_mut() else {
-            return;
-        };
-        let id = thread.id.clone();
+    fn run_local(
+        thread: &Thread,
+        store: Database,
+        cancel: Arc<AtomicBool>,
+        tx: async_channel::Sender<Stream>,
+        cx: &Context<Self>,
+    ) {
         let provider = Kind::from_id(&thread.provider);
         let model = thread.model.clone();
         let prompt = Self::prompt(thread);
@@ -691,17 +776,6 @@ impl Btw {
             access: AccessMode::ReadOnly,
             ..Default::default()
         };
-        thread.status = "running".into();
-        thread.error = None;
-        let mut transcript = Transcript {
-            rows: std::mem::take(&mut thread.rows),
-        };
-        transcript.begin("assistant");
-        thread.rows = transcript.rows;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel.insert(id.clone(), cancel.clone());
-        let store = self.store.clone();
-        let (tx, rx) = async_channel::bounded(16);
         cx.background_executor().spawn(async move {
             let result = (|| {
                 if settings.account.id != monocode_core::accounts::DEFAULT {
@@ -725,6 +799,54 @@ impl Btw {
             })();
             let _ = tx.send_blocking(Stream::Finished(result));
         }).detach();
+    }
+    fn run(&mut self, cx: &mut Context<Self>) {
+        let paseo = self.target.paseo.clone();
+        let Some(thread) = self.active() else {
+            return;
+        };
+        let id = thread.id.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = async_channel::bounded(16);
+        if let Some(parent) = paseo {
+            let input = paseo_question(&thread.rows);
+            let cancel = cancel.clone();
+            cx.spawn(async move |_, cx| {
+                let Ok(route) = parent.read_with(cx, |view, _| view.paseo_btw_route()) else {
+                    return;
+                };
+                let executor = cx.background_executor();
+                let result = executor
+                    .spawn(ask_paseo(route, input, cancel, executor.clone()))
+                    .await;
+                if let Ok(answer) = &result {
+                    let _ = tx.send(Stream::Text(answer.clone())).await;
+                }
+                let result = result.map(|_| ()).map_err(|error| {
+                    let message = error
+                        .strip_prefix("Host rejected request: ")
+                        .unwrap_or(&error);
+                    crate::i18n::t(
+                        message
+                            .split_once(" requestType=agent.side_question.")
+                            .map_or(message, |(message, _)| message),
+                    )
+                });
+                let _ = tx.send(Stream::Finished(result)).await;
+            })
+            .detach();
+        } else {
+            Self::run_local(thread, self.store.clone(), cancel.clone(), tx, cx);
+        }
+        self.cancel.insert(id.clone(), cancel);
+        let thread = self.active_mut().unwrap();
+        thread.status = "running".into();
+        thread.error = None;
+        let mut transcript = Transcript {
+            rows: std::mem::take(&mut thread.rows),
+        };
+        transcript.begin("assistant");
+        thread.rows = transcript.rows;
         self.save(cx);
         self.refresh(cx);
         cx.spawn(async move |this, cx| {
@@ -740,7 +862,7 @@ impl Btw {
                             Stream::Text(text) => {
                                 let size: usize =
                                     thread.rows.iter().map(|row| row.text.len()).sum();
-                                if size > 256 * 1024 {
+                                if this.target.paseo.is_none() && size > 256 * 1024 {
                                     if let Some(cancel) = this.cancel.get(&id) {
                                         cancel.store(true, Ordering::Relaxed);
                                     }
@@ -756,7 +878,9 @@ impl Btw {
                                 this.cancel.remove(&id);
                                 match result {
                                     Ok(()) => thread.status = "completed".into(),
-                                    Err(error) if error == "Stopped" => {
+                                    Err(error)
+                                        if this.target.paseo.is_none() && error == "Stopped" =>
+                                    {
                                         thread.status = "stopped".into()
                                     }
                                     Err(error) => {
@@ -1403,37 +1527,38 @@ impl Btw {
                         .gap_1()
                         .px_2()
                         .pb(px(10.))
-                        .child(
-                            tool_pill("btw-model", "Model")
-                                .min_w_0()
-                                .max_w(px(220.))
-                                .flex_shrink(1.)
-                                .aria_label(format!(
-                                    "{}, {}",
-                                    Kind::from_id(&provider).label(),
-                                    model
-                                ))
-                                .aria_expanded(self.models.is_some())
-                                .when(running, |d| d.opacity(0.5))
-                                .child(self.model_anchor.probe())
-                                .child(provider_icon(&provider, 16.))
-                                .child(pill_label(model))
-                                .when_some(self.effort_label(), |d, effort| {
-                                    d.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(11.))
-                                            .text_color(content(0.5))
-                                            .child(effort),
-                                    )
-                                })
-                                .child(icon("chevron-down", 12.))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
+                        .when(self.target.paseo.is_none(), |d| {
+                            d.child(
+                                tool_pill("btw-model", "Model")
+                                    .min_w_0()
+                                    .max_w(px(220.))
+                                    .flex_shrink(1.)
+                                    .aria_label(format!(
+                                        "{}, {}",
+                                        Kind::from_id(&provider).label(),
+                                        model
+                                    ))
+                                    .aria_expanded(self.models.is_some())
+                                    .when(running, |d| d.opacity(0.5))
+                                    .child(self.model_anchor.probe())
+                                    .child(provider_icon(&provider, 16.))
+                                    .child(pill_label(model.clone()))
+                                    .when_some(self.effort_label(), |d, effort| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.))
+                                                .text_color(content(0.5))
+                                                .child(effort),
+                                        )
+                                    })
+                                    .child(icon("chevron-down", 12.))
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.model_picker(window, cx)
-                                    }),
-                                ),
-                        )
+                                    })),
+                            )
+                        })
+                        .when(self.target.paseo.is_some(), |d| d.child(pill_label(model)))
                         .child(div().flex_1())
                         .child(
                             send_button(
@@ -1795,7 +1920,45 @@ fn paint_question_burst(
 }
 
 impl Conversation {
-    fn btw_target(&self, cx: &App) -> Option<Target> {
+    fn paseo_btw_route(&self) -> Result<PaseoRoute, &'static str> {
+        if !self
+            .remote_state
+            .capabilities
+            .contains("paseo.sideQuestions")
+        {
+            return Err("Update the Paseo host to ask side questions.");
+        }
+        let (machine, session) = self
+            .remote_state
+            .side_question_target
+            .as_ref()
+            .filter(|_| self.remote_state.online)
+            .ok_or("This Paseo session does not support side questions.")?;
+        let client = self
+            .remote_state
+            .client
+            .clone()
+            .ok_or("This Paseo session does not support side questions.")?;
+        Ok((client, machine.clone(), session.clone()))
+    }
+
+    fn btw_target(&self, cx: &Context<Self>) -> Result<Target, &'static str> {
+        if self.is_remote() {
+            self.paseo_btw_route()?;
+            return Ok(Target {
+                paseo: Some(cx.weak_entity()),
+                source_turn: 0,
+                snapshot: String::new(),
+                provider: Kind::from_id(&self.summary.provider),
+                model: self.model.clone(),
+                cwd: self.execution_cwd().into(),
+                settings: self.settings.clone(),
+            });
+        }
+        self.native_btw_target(cx)
+            .ok_or("Finish a supported conversation turn before asking a side question.")
+    }
+    fn native_btw_target(&self, cx: &App) -> Option<Target> {
         if !self.history_ready()
             || self.settings.mono.is_some()
             || self.settings.worktree_removed
@@ -1836,6 +1999,7 @@ impl Conversation {
                 .unwrap_or_default();
         }
         Some(Target {
+            paseo: None,
             source_turn: user,
             snapshot: snapshot(&rows[..end]),
             provider,
@@ -1849,11 +2013,13 @@ impl Conversation {
             return false;
         }
         self.attach_account(cx);
-        let Some(target) = self.btw_target(cx) else {
-            self.status =
-                "Finish a supported conversation turn before asking a side question.".into();
-            cx.notify();
-            return false;
+        let target = match self.btw_target(cx) {
+            Ok(target) => target,
+            Err(reason) => {
+                self.status = crate::i18n::t(reason);
+                cx.notify();
+                return false;
+            }
         };
         if self.btw.is_none() {
             let btw = cx.new(|cx| {
@@ -1888,10 +2054,7 @@ impl Conversation {
         true
     }
     pub(super) fn open_typed_btw(&mut self, cx: &mut Context<Self>) {
-        if self.input.read(cx).is_composing()
-            || !self.attachments.is_empty()
-            || self.btw_target(cx).is_none()
-        {
+        if self.input.read(cx).is_composing() || !self.attachments.is_empty() {
             return;
         }
         let content = self.input.read(cx).content.to_string();
@@ -1899,7 +2062,10 @@ impl Conversation {
         let Some(prefix) = text.get(..4) else {
             return;
         };
-        if prefix.eq_ignore_ascii_case("/btw") && text[4..].starts_with(char::is_whitespace) {
+        if prefix.eq_ignore_ascii_case("/btw")
+            && text[4..].starts_with(char::is_whitespace)
+            && self.btw_target(cx).is_ok()
+        {
             self.open_btw(text[4..].trim_start().into(), true, cx);
         }
     }
@@ -1969,5 +2135,352 @@ mod tests {
         assert!(prompt.contains("reference context only"));
         assert!(prompt.contains("Side question"));
         assert!(prompt.contains("Do not change files"));
+    }
+}
+
+#[cfg(test)]
+mod paseo_tests {
+    use super::*;
+    use crate::runtime::remote::TestHost;
+    use std::{sync::Mutex, time::Duration};
+
+    struct Fixture {
+        host: TestHost,
+        snapshot: Value,
+        calls: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl Fixture {
+        fn new(host_feature: bool, agent_feature: bool) -> Self {
+            let snapshot = json!({"projectId":"paseo:/repo","revision":1,"status":"idle","updatedAt":100,
+                "session":{"id":"parent","title":"Paseo","harness":"codex","model":"codex:fixture",
+                    "runtimeMode":"full-access","modelSettings":{},"paseoSideQuestions":agent_feature,
+                    "blocks":[{"id":"u","role":"user","text":"检查当前改动"}]}});
+            let mut caps = vec![
+                "attachments.upload",
+                "paseo.configure",
+                "paseo.steer",
+                "sessions.sync",
+            ];
+            if host_feature {
+                caps.push("paseo.sideQuestions");
+            }
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let seen = calls.clone();
+            let data = snapshot.clone();
+            let mut gets = 0;
+            let mut starts = 0;
+            let mut question = String::new();
+            let host = TestHost::with_capabilities(caps, move |r| {
+                let result = match r["method"].as_str()? {
+                    "sessions.sync" => return Some(json!({"kind":"snapshot","value":data})),
+                    "commands.dispatch" if r["params"]["type"] == "view" => {
+                        return Some(
+                            json!({"commandId":r["params"]["commandId"],"sessionId":"parent","revision":1}),
+                        );
+                    }
+                    "paseo.sideQuestion.start" => {
+                        question = r["params"]["question"].as_str().unwrap().into();
+                        starts += 1;
+                        if question == "busy" {
+                            json!({"error":"Side question busy requestType=agent.side_question.start.request code=handler_error"})
+                        } else {
+                            json!({"jobId":starts.to_string()})
+                        }
+                    }
+                    "paseo.sideQuestion.get" => {
+                        gets += 1;
+                        if question == "failed" {
+                            json!({"error":null,"result":{"state":"failed","error":{"code":"provider_error","message":"test failure"}}})
+                        } else if question == "timed_out" {
+                            json!({"state":"timed_out"})
+                        } else if gets == 2 {
+                            json!({"state":"succeeded","result":{"response":"父会话仍在检查改动。","synthetic":false}})
+                        } else {
+                            json!({"state":"running","startedAt":100})
+                        }
+                    }
+                    "paseo.sideQuestion.cancel" => json!({"state":"cancelled"}),
+                    "commands.dispatch" => Value::Null,
+                    _ => return None,
+                };
+                seen.lock().unwrap().push(json!([r["method"], r["params"]]));
+                Some(result)
+            });
+            Self {
+                host,
+                snapshot,
+                calls,
+            }
+        }
+        fn conversation(&self, cx: &mut Context<Conversation>) -> Conversation {
+            let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+            let project = store
+                .remember_remote_project("env", &json!({"id":"paseo:/repo","cwd":"/repo"}))
+                .unwrap();
+            let summary = store
+                .register_remote_summary(&project, &self.snapshot)
+                .unwrap();
+            let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+            view.remote_state.client = Some(self.host.client.clone());
+            view.load_remote(cx);
+            view
+        }
+    }
+    fn send(view: &mut Conversation, command: &str, cx: &mut Context<Conversation>) {
+        view.input
+            .update(cx, |input, cx| input.set_text(command.into(), cx));
+        view.send(cx);
+    }
+
+    #[gpui::test]
+    fn paseo_btw_runs_outside_main_turn_and_cancels_on_close(cx: &mut gpui::TestAppContext) {
+        let fixture = Fixture::new(true, true);
+        let window = cx.open_window(size(px(900.), px(600.)), |_, cx| fixture.conversation(cx));
+        cx.run_until_parked();
+        let sheet = window
+            .update(cx, |view, _, cx| {
+                assert!(view.loaded);
+                view.busy = true;
+                send(view, "/btw 当前进展如何？", cx);
+                let sheet = view.btw.clone().expect("Paseo /btw must open");
+                assert!(sheet.read(cx).is_open());
+                sheet
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(Duration::from_millis(999));
+        cx.run_until_parked();
+        assert_eq!(fixture.calls.lock().unwrap().len(), 2);
+        for _ in 0..2 {
+            cx.background_executor.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        sheet.update(cx, |b, cx| {
+            let thread = b.active().unwrap();
+            assert_eq!(thread.status, "completed", "{:?}", thread.error);
+            assert_eq!(thread.rows.last().unwrap().text, "父会话仍在检查改动。");
+            b.input
+                .update(cx, |input, cx| input.set_text("第二问".into(), cx));
+            assert!(b.submit(cx));
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                sheet.update(cx, |b, cx| b.close(window, cx))
+            })
+            .unwrap();
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            *fixture.calls.lock().unwrap(),
+            [
+                json!(["paseo.sideQuestion.start",{"sessionId":"parent","question":"当前进展如何？","history":[]}]),
+                json!(["paseo.sideQuestion.get",{"sessionId":"parent","jobId":"1"}]),
+                json!(["paseo.sideQuestion.get",{"sessionId":"parent","jobId":"1"}]),
+                json!(["paseo.sideQuestion.start",{"sessionId":"parent","question":"第二问","history":[{"question":"当前进展如何？","response":"父会话仍在检查改动。"}]}]),
+                json!(["paseo.sideQuestion.get",{"sessionId":"parent","jobId":"2"}]),
+                json!(["paseo.sideQuestion.cancel",{"sessionId":"parent","jobId":"2"}]),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn paseo_btw_reports_terminal_states(cx: &mut gpui::TestAppContext) {
+        let fixture = Fixture::new(true, true);
+        let window = cx.open_window(size(px(900.), px(600.)), |_, cx| fixture.conversation(cx));
+        cx.run_until_parked();
+        for (question, want) in [
+            ("busy", "Side question busy"),
+            ("failed", "test failure"),
+            ("timed_out", "Side question timed out."),
+            ("stop", "Side question cancelled."),
+        ] {
+            let sheet = window
+                .update(cx, |view, _, cx| {
+                    send(view, &format!("/btw {question}"), cx);
+                    view.btw.clone().unwrap()
+                })
+                .unwrap();
+            cx.run_until_parked();
+            if question == "stop" {
+                sheet.update(cx, |b, cx| b.stop(cx));
+                cx.background_executor.advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+            }
+            sheet.read_with(cx, |b, _| {
+                assert_eq!(
+                    b.active().unwrap().error.as_deref(),
+                    Some(crate::i18n::t(want).as_str())
+                )
+            });
+        }
+    }
+    #[gpui::test]
+    fn paseo_queue_refuses_side_questions_and_commands_with_files(cx: &mut gpui::TestAppContext) {
+        let side = "Side questions can't be queued. Type /btw in the message box.";
+        let fixture = Fixture::new(true, true);
+        let window = cx.open_window(size(px(900.), px(600.)), |_, cx| fixture.conversation(cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                view.busy = true;
+                send(view, "稍后再看", cx);
+                view.attachments.push("/tmp/image.png".into());
+                send(view, "带图消息", cx);
+                view.attachments.push("/tmp/b.png".into());
+                send(view, "第二张图", cx);
+                view.attachments.push("/tmp/c.png".into());
+                send(view, "第三张图", cx);
+                view.input
+                    .update(cx, |input, cx| input.set_text("未发送的草稿".into(), cx));
+                // No command list is loaded here: a command with files is refused all the same,
+                // while a message that starts with a path is not a command.
+                let edits = [
+                    "/btw 当前进展如何？",
+                    "/compact",
+                    "/tmp/b.png 请看这里",
+                    "/prompts:review.v2",
+                ];
+                for (index, text) in edits.into_iter().enumerate() {
+                    let id = view.follow_ups.state.messages[index].id.clone();
+                    view.edit_queued(id, window, cx);
+                    let edit = view.follow_ups.edit.as_ref().unwrap();
+                    edit.input
+                        .update(cx, |input, cx| input.set_text(text.into(), cx));
+                    view.finish_queue_edit(true, window, cx);
+                }
+                let queued = &view.follow_ups.state.messages;
+                assert_eq!(queued[0].text, "稍后再看");
+                assert_eq!(queued[0].error.as_deref(), Some(side));
+                assert_eq!(queued[1].text, "带图消息");
+                assert_eq!(
+                    queued[1].error.as_deref(),
+                    Some("Commands can't carry attachments.")
+                );
+                assert_eq!(queued[2].text, "/tmp/b.png 请看这里");
+                assert_eq!(queued[2].error, None);
+                assert_eq!(queued[3].text, "第三张图");
+                assert_eq!(
+                    queued[3].error.as_deref(),
+                    Some("Commands can't carry attachments.")
+                );
+                assert_eq!(view.input.read(cx).content.as_ref(), "未发送的草稿");
+                assert!(view.btw.is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                // An entry an older build saved unchecked stops before delivery. The queue is not
+                // paused, so no Retry resumes it with a continuation turn, even once idle.
+                view.follow_ups.state.messages[0].text = "/btw 旧版排队".into();
+                view.follow_ups.state.messages[0].error = None;
+                view.pump_follow_ups(cx);
+                assert_eq!(
+                    view.follow_ups.state.messages[0].error.as_deref(),
+                    Some(side)
+                );
+                assert!(!view.follow_ups.state.paused);
+                view.busy = false;
+            })
+            .unwrap();
+        // The save pumps the idle queue again; the entry still waits.
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(!view.follow_ups.state.paused);
+                assert_eq!(view.follow_ups.state.messages.len(), 4);
+                assert_eq!(
+                    view.follow_ups.state.messages[0].error.as_deref(),
+                    Some(side)
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            fixture.calls.lock().unwrap().is_empty(),
+            "nothing reaches the daemon: {:?}",
+            fixture.calls.lock().unwrap()
+        );
+    }
+    #[gpui::test]
+    fn paseo_btw_requires_both_capabilities_and_keeps_slash_guard(cx: &mut gpui::TestAppContext) {
+        for (host, agent, want) in [
+            (false, true, "Update the Paseo host to ask side questions."),
+            (
+                true,
+                false,
+                "This Paseo session does not support side questions.",
+            ),
+        ] {
+            let fixture = Fixture::new(host, agent);
+            let window = cx.open_window(size(px(900.), px(600.)), |_, cx| fixture.conversation(cx));
+            cx.run_until_parked();
+            let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+            window
+                .update(visual, |view, _, cx| {
+                    view.busy = true;
+                    send(view, "/btw", cx);
+                    assert!(view.btw.is_none());
+                    assert_eq!(view.status, crate::i18n::t(want));
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            assert!(
+                visual.debug_bounds("provider-status").is_some(),
+                "disabled /btw must explain why during a turn"
+            );
+            window
+                .update(visual, |view, _, cx| {
+                    view.busy = false;
+                    send(view, "/operator", cx);
+                    assert!(view.status.starts_with("Only /plan"), "{}", view.status);
+                    assert_eq!(view.input.read(cx).content.as_ref(), "/operator");
+                })
+                .unwrap();
+            visual.run_until_parked();
+            assert!(fixture.calls.lock().unwrap().is_empty());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "Requires Metal; writes PNGs to MONOCODE_POLISH_SHOTS"]
+    fn paseo_btw_shots() {
+        use super::super::next_input::tests::{Backdrop, headless};
+        let directory = std::path::PathBuf::from(
+            std::env::var_os("MONOCODE_POLISH_SHOTS").expect("set MONOCODE_POLISH_SHOTS"),
+        );
+        std::fs::create_dir_all(&directory).unwrap();
+        for theme in ["dark", "light"] {
+            let mut cx = headless(theme);
+            let fixture = Fixture::new(true, true);
+            let view = cx.new(|cx| fixture.conversation(cx));
+            let window = cx
+                .open_window(size(px(1000.), px(720.)), |_, cx| {
+                    cx.new(|_| Backdrop(vec![view.clone().into()]))
+                })
+                .unwrap();
+            cx.run_until_parked();
+            view.update(&mut cx, |view, cx| send(view, "/btw 当前进展如何？", cx));
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.advance_clock(Duration::from_secs(1));
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+            }
+            view.read_with(&cx, |view, cx| {
+                let sheet = view.btw.as_ref().unwrap().read(cx);
+                assert_eq!(sheet.active().unwrap().status, "completed");
+            });
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(directory.join(format!("paseo-btw-{theme}.png")))
+                .unwrap();
+        }
     }
 }

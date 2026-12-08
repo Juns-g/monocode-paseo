@@ -25,15 +25,39 @@ pub(super) struct FollowUps {
 }
 pub(super) struct QueueEdit {
     id: String,
-    input: Entity<input::Input>,
+    pub(super) input: Entity<input::Input>,
     _submit: Subscription,
 }
 
 impl Conversation {
+    /// Why a Paseo queue entry must not leave as it is: queued text skips the composer's guard, so a
+    /// side question would reach the main turn, and a command with files becomes an ordinary turn.
+    fn paseo_queue_refusal(&self, text: &str, files: bool) -> Option<&'static str> {
+        if !self.paseo_controls() {
+            None
+        } else if monocode_core::composer::consume_command(text, "btw").is_some() {
+            Some("Side questions can't be queued. Type /btw in the message box.")
+        } else if files
+            // The command list may not be loaded yet, so anything shaped like a command counts. As
+            // Codex parses one, a name has no '/' (/prompts:review.v2 is a command, /tmp/a.png is not).
+            && text.split_whitespace().next().is_some_and(|word| {
+                word.strip_prefix('/')
+                    .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+            })
+        {
+            Some("Commands can't carry attachments.")
+        } else {
+            None
+        }
+    }
     pub(super) fn draft_active(&self, cx: &gpui::App) -> bool {
         self.follow_ups.draft_selected
-            || monocode_core::composer::consume_command(&self.input.read(cx).content, "draft")
-                .is_some()
+            || (!self
+                .completion
+                .read(cx)
+                .paseo_command(&self.input.read(cx).content)
+                && monocode_core::composer::consume_command(&self.input.read(cx).content, "draft")
+                    .is_some())
     }
     pub(super) fn message(
         &mut self,
@@ -372,6 +396,23 @@ impl Conversation {
         {
             return;
         }
+        if let Some(reason) =
+            self.paseo_queue_refusal(&message.text, !message.attachments.is_empty())
+        {
+            // Entries saved by an older build reach here without the edit check. The entry waits
+            // for an edit or removal: a paused queue would resume with a continuation turn first.
+            let queued = self
+                .follow_ups
+                .state
+                .messages
+                .iter_mut()
+                .find(|m| m.id == message.id);
+            if let Some(queued) = queued.filter(|m| m.error.as_deref() != Some(reason)) {
+                queued.error = Some(reason.into());
+                self.save_follow_ups(cx);
+            }
+            return;
+        }
         if self.busy {
             let requested = self.follow_ups.requested.as_deref() == Some(message.id.as_str());
             if self.settings.pending_provider_switch.is_some() {
@@ -479,7 +520,32 @@ impl Conversation {
         }
         cx.notify();
     }
-    fn edit_queued(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// The queued row's Steer button. Paseo steers text only: a message with
+    /// attachments says so and still goes out when the turn ends.
+    pub(super) fn steer_queued(&mut self, id: &str, cx: &mut Context<Self>) {
+        let paseo_busy = self.paseo_follow_ups() && self.busy;
+        let Some(message) = self
+            .follow_ups
+            .state
+            .messages
+            .iter_mut()
+            .find(|m| m.id == id)
+        else {
+            return;
+        };
+        if !message.can_steer() && self.busy {
+            return;
+        }
+        if paseo_busy && !message.attachments.is_empty() {
+            message.error = Some("Paseo steering supports text only.".into());
+        } else {
+            message.steer = true;
+            message.error = None;
+            self.follow_ups.requested = Some(id.to_owned());
+        }
+        self.save_follow_ups(cx);
+    }
+    pub(super) fn edit_queued(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.follow_ups.sending.as_ref() == Some(&id) {
             return;
         }
@@ -511,7 +577,12 @@ impl Conversation {
         });
         cx.notify();
     }
-    fn finish_queue_edit(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn finish_queue_edit(
+        &mut self,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(edit) = &self.follow_ups.edit else {
             return;
         };
@@ -521,6 +592,13 @@ impl Conversation {
         if save {
             let text = edit.input.read(cx).content.to_string();
             let prepared = self.completion.read(cx).prepare_prompt(&text);
+            let files = self
+                .follow_ups
+                .state
+                .messages
+                .iter()
+                .any(|m| m.id == edit.id && !m.attachments.is_empty());
+            let refusal = self.paseo_queue_refusal(&text, files);
             if let Some(message) = self
                 .follow_ups
                 .state
@@ -531,8 +609,13 @@ impl Conversation {
                 if text.trim().is_empty() && message.attachments.is_empty() {
                     return;
                 }
-                message.replace_text(text, prepared);
-                message.error = None;
+                if let Some(reason) = refusal {
+                    // The message keeps its text and shows why the edit was refused.
+                    message.error = Some(reason.into());
+                } else {
+                    message.replace_text(text, prepared);
+                    message.error = None;
+                }
             }
         }
         self.follow_ups.edit = None;
@@ -610,13 +693,7 @@ impl Conversation {
                         let (steer, edit, remove) = (id.clone(), id.clone(), id);
                         row.child(div().flex_1().min_w_0().py_1().child(div().id("queued-message-text").role(Role::Label).aria_label(message.label()).truncate().text_color(content(0.75)).child(message.label())).when_some(message.error.clone(), |d, error| d.child(div().id("queue-error").role(Role::Alert).text_color(gpui::rgb(0xf87171)).child(crate::i18n::t(&error)))))
                             .when(self.paseo_follow_ups() || Kind::from_id(&self.summary.provider).can_steer(), |d| d.child(queue_button("queue-steer", "Steer queued message", "queue-steer").w_auto().px_2().gap(px(6.)).opacity(if sending { 0.4 } else { 1. }).child(crate::i18n::t("Steer")).on_click(cx.listener(move |this, _, _, cx| {
-                                if !sending && let Some(message) = this.follow_ups.state.messages.iter_mut().find(|m| m.id == steer) {
-                                    if !message.can_steer() && this.busy { return; }
-                                    message.steer = true;
-                                    message.error = None;
-                                    this.follow_ups.requested = Some(steer.clone());
-                                    this.save_follow_ups(cx);
-                                }
+                                if !sending { this.steer_queued(&steer, cx); }
                             }))))
                             .child(queue_button("queue-edit", "Edit queued message", "pencil-edit").opacity(if sending { 0.4 } else { 1. }).on_click(cx.listener(move |this, _, window, cx| { if !sending { this.edit_queued(edit.clone(), window, cx); } })))
                             .child(queue_button("queue-remove", "Remove queued message", "trash").opacity(if sending { 0.4 } else { 1. }).on_click(cx.listener(move |this, _, _, cx| {

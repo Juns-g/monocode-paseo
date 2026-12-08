@@ -145,28 +145,16 @@ fn deck_inset(below_shelves: usize) -> gpui::Pixels {
 }
 
 fn collapsed_preview(tree: &DescendantTree) -> Option<String> {
-    fn pick<'a>(nodes: &'a [DescendantNode], live_only: bool) -> Option<&'a DescendantNode> {
-        for node in nodes {
-            let live =
-                !node.archived && matches!(node.status.as_str(), "running" | "attention" | "error");
-            if !live_only || live {
-                return Some(node);
-            }
-            if let Some(found) = pick(&node.children, live_only) {
-                return Some(found);
-            }
-        }
-        None
+    // Only a child that needs a look (running, waiting or failed) is worth naming on the collapsed bar.
+    fn live(nodes: &[DescendantNode]) -> Option<&DescendantNode> {
+        nodes.iter().find_map(|node| {
+            (!node.archived && matches!(node.status.as_str(), "running" | "attention" | "error"))
+                .then_some(node)
+                .or_else(|| live(&node.children))
+        })
     }
-    let chosen = pick(&tree.children, true)
-        .or_else(|| tree.children.iter().find(|n| !n.archived))
-        .or_else(|| tree.children.first())?;
-    let title = chosen.title.trim();
-    if title.is_empty() {
-        None
-    } else {
-        Some(title.to_owned())
-    }
+    let title = live(&tree.children)?.title.trim();
+    (!title.is_empty()).then(|| title.to_owned())
 }
 
 struct FlatRow<'a> {
@@ -454,45 +442,50 @@ impl Conversation {
         let preview = collapsed.then(|| collapsed_preview(tree)).flatten();
 
         // Compact header matching native `composer_shelf` cards (`background_shelf` / `message_queue`).
-        let mut stats = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .text_size(px(11.))
-            .text_color(content(0.45));
-        stats = stats.child(format!("{} 个", counts.total));
+        let mut stats = Vec::new();
         if counts.running > 0 {
-            stats = stats.child(
+            stats.push(
                 div()
                     .text_color(rgb(0x38bdf8))
                     .child(format!("{} 运行中", counts.running)),
             );
         }
         if counts.attention > 0 {
-            stats = stats.child(
+            stats.push(
                 div()
                     .text_color(rgb(0xf59e0b))
                     .child(format!("{} 待处理", counts.attention)),
             );
         }
         if counts.error > 0 {
-            stats = stats.child(
+            stats.push(
                 div()
                     .text_color(rgb(0xf43f5e))
                     .child(format!("{} 报错", counts.error)),
             );
         }
         if counts.done > 0 {
-            stats = stats.child(
+            stats.push(
                 div()
                     .text_color(rgb(0x34d399))
                     .child(format!("{} 已完成", counts.done)),
             );
         }
         if counts.active == 0 && counts.archived > 0 {
-            stats = stats.child(div().text_color(content(0.38)).child("已归档"));
+            stats.push(div().text_color(content(0.38)).child("均已归档"));
         }
+        // 「6 个子对话 · 均已归档」: a dim dot sets the stats apart from the title.
+        let stats = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(11.))
+            .text_color(content(0.45))
+            .when(!stats.is_empty(), |d| {
+                d.child(div().text_color(content(0.3)).child("·"))
+            })
+            .children(stats);
 
         let next_collapsed = !collapsed;
         let header = div()
@@ -531,7 +524,7 @@ impl Conversation {
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(content(0.8))
-                    .child("子对话"),
+                    .child(format!("{} 个子对话", counts.total)),
             )
             .child(stats)
             .child(
@@ -932,10 +925,8 @@ mod tests {
             "counts": { "total": 1, "active": 0, "running": 0, "attention": 0, "error": 0, "done": 0, "archived": 1 }
         })).unwrap();
         assert!(state.is_collapsed(&archived_only));
-        assert_eq!(
-            collapsed_preview(&archived_only).as_deref(),
-            Some("旧归档任务")
-        );
+        // An archived or finished child is not named on the collapsed bar; a running one is.
+        assert_eq!(collapsed_preview(&archived_only), None);
 
         let running = parse_tree(json!({
             "children": [
@@ -946,6 +937,11 @@ mod tests {
         })).unwrap();
         assert!(!state.is_collapsed(&running));
         assert_eq!(collapsed_preview(&running).as_deref(), Some("正在运行"));
+        let finished = parse_tree(json!({
+            "children": [{ "serverId": "mac", "agentId": "a1", "title": "已完成", "status": "done", "archived": false }],
+            "counts": { "total": 1, "active": 1, "done": 1 }
+        })).unwrap();
+        assert_eq!(collapsed_preview(&finished), None);
 
         state.collapsed = Some(true);
         assert!(state.is_collapsed(&running));

@@ -159,6 +159,7 @@ pub(super) fn project_turns(
     let mut turns = HashMap::new();
     let mut offset = 0;
     let mut root_turn = None;
+    let mut current_turn = 0;
     for block in blocks {
         let rows = blocks::project(std::slice::from_ref(block))?;
         if let Some(prompt) = rows.iter().rposition(Row::is_prompt) {
@@ -166,6 +167,7 @@ pub(super) fn project_turns(
             let duration = block["durationMs"].as_u64();
             let started_at = turn_start(block);
             let turn = offset + prompt + 1;
+            current_turn = turn;
             if started_at.is_some() {
                 root_turn = Some(turn);
             }
@@ -193,6 +195,7 @@ pub(super) fn project_turns(
                     crate::agent::TurnInfo {
                         joined_turn,
                         paseo_message_id,
+                        paseo_metrics: Vec::new(),
                         paseo_truncated,
                         provider_turn_id: block["providerTurnId"].as_str().map(str::to_owned),
                         provider: model["harness"].as_str().unwrap_or("").into(),
@@ -207,6 +210,19 @@ pub(super) fn project_turns(
                         stopped: block["nativeStopped"] == true,
                     },
                 );
+            }
+        }
+        if let Some(metrics) = block
+            .get("paseoTurnMetrics")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+        {
+            let info = turns.entry(current_turn).or_default();
+            // Before the page's first prompt only the first turn can continue the previous page's prompt.
+            if current_turn > 0 || info.paseo_metrics.is_empty() {
+                info.paseo_metrics = metrics;
+                if current_turn == 0 {
+                    info.provider_turn_id = block["paseoMetricsTurnId"].as_str().map(str::to_owned);
+                }
             }
         }
         offset += rows.len();

@@ -58,3 +58,32 @@ pub(crate) fn ring(ratio: f32) -> impl IntoElement {
         .size_full(),
     )
 }
+
+pub(crate) fn metric_rows(metrics: &[monocode_core::agent::PaseoMetric]) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .children(metrics.iter().map(|m| {
+            let color = match m.tone.as_deref() {
+                Some("ok") => gpui::rgb(0x22c55e).into(),
+                Some("warning") => gpui::rgb(0xf59e0b).into(),
+                Some("danger") => gpui::rgb(0xf87171).into(),
+                _ => content(1.),
+            };
+            div()
+                .debug_selector(|| format!("metric-{}-{}", m.label, m.value))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(content(0.6))
+                        .child(m.label.clone()),
+                )
+                .child(div().text_color(color).child(m.value.clone()))
+        }))
+}

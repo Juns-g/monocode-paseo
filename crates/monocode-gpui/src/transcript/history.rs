@@ -229,9 +229,18 @@ impl TranscriptView {
         self.window_before
     }
     /// Saved turn receipts, keyed by store row, for the window's turns.
-    pub(crate) fn set_turns(&mut self, turns: HashMap<usize, monocode_core::agent::TurnInfo>) {
+    pub(crate) fn set_turns(&mut self, mut turns: HashMap<usize, monocode_core::agent::TurnInfo>) {
         let base = self.base;
         self.turns.retain(|&turn, _| turn <= base);
+        if self.remote_window.remote
+            && let Some(fragment) = turns.remove(&0)
+        {
+            let turn = self.source[..base]
+                .iter()
+                .rposition(Row::is_prompt)
+                .map_or(0, |i| i + 1);
+            adopt_fragment(&mut self.turns, turn, fragment);
+        }
         self.turns
             .extend(turns.into_iter().map(|(turn, info)| (turn + base, info)));
     }
@@ -355,6 +364,12 @@ impl TranscriptView {
         if k == 0 {
             return;
         }
+        // A window starting mid-turn acquires its prompt when the preceding page arrives.
+        let leading = self
+            .remote_window
+            .remote
+            .then(|| self.turns.remove(&0))
+            .flatten();
         self.shift_rows(&|row| Some(row + k));
         for message in &mut self.messages {
             message.start += k;
@@ -374,6 +389,13 @@ impl TranscriptView {
         self.source = source;
         for (turn, info) in page.turns {
             self.turns.entry(turn).or_insert(info);
+        }
+        if let Some(fragment) = leading {
+            let turn = self.source[..k]
+                .iter()
+                .rposition(Row::is_prompt)
+                .map_or(0, |i| i + 1);
+            adopt_fragment(&mut self.turns, turn, fragment);
         }
         self.prepared_parsers.extend(parsers);
         self.history_start = 0;
@@ -640,6 +662,26 @@ impl TranscriptView {
     }
 }
 
+/// Metrics from rows before a window's first prompt join the prompt before them only when both
+/// name the same provider turn: a turn a notice or heartbeat started reports its own metrics.
+fn adopt_fragment(
+    turns: &mut HashMap<usize, monocode_core::agent::TurnInfo>,
+    turn: usize,
+    fragment: monocode_core::agent::TurnInfo,
+) {
+    let info = turns.entry(turn).or_default();
+    if turn == 0 {
+        // Still no prompt before it: carry it, with its turn, to the next older page.
+        info.paseo_metrics = fragment.paseo_metrics;
+        info.provider_turn_id = fragment.provider_turn_id;
+    } else if fragment.provider_turn_id.is_none()
+        || info.provider_turn_id.is_none()
+        || fragment.provider_turn_id == info.provider_turn_id
+    {
+        info.paseo_metrics = fragment.paseo_metrics;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +692,53 @@ mod tests {
             Row { role: "user".into(), text: format!("Question {turn}"), first: true, sent_at: Some(turn as u64) },
             Row { role: "assistant".into(), text: format!("Answer **{turn}**.\n\nA second paragraph with [a link](https://example.com)."), first: true, sent_at: None },
         ]).collect()
+    }
+
+    #[gpui::test]
+    fn paseo_metrics_follow_the_prompt_across_history_pages(cx: &mut TestAppContext) {
+        // The second block is a later turn (a notice) before the page's first prompt.
+        let fragment = |value: &str, turn: &str| {
+            let snapshot = serde_json::json!({"session":{"blocks":[{"role":"assistant","text":"Done",
+                "paseoTurnMetrics":[{"label":"Tokens","value":value}],"paseoMetricsTurnId":turn},
+                {"role":"assistant","text":"Notice","paseoTurnMetrics":[{"label":"Tokens","value":"99"}],
+                "paseoMetricsTurnId":"notice"}]}});
+            monocode_core::store::Store::project_remote_history(&snapshot)
+                .unwrap()
+                .1
+        };
+        let rows = long_mono(1);
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |v, cx| {
+            v.install_remote_window(
+                PreparedHistory::new(rows[1..].to_vec(), false),
+                vec![("a".into(), 1)],
+                Some(1),
+                cx,
+            );
+            v.set_turns(fragment("51", "human"));
+            let prompt = monocode_core::agent::TurnInfo {
+                provider_turn_id: Some("human".into()),
+                ..Default::default()
+            };
+            v.prepend_history(
+                HistoryPage {
+                    rows: rows.clone(),
+                    before: None,
+                    turns: HashMap::from([(1, prompt)]),
+                },
+                HashMap::new(),
+                cx,
+            );
+            assert_eq!(v.turns[&1].paseo_metrics[0].value, "51");
+            v.set_turns(fragment("52", "human"));
+            assert_eq!(v.turns[&1].paseo_metrics[0].value, "52");
+            v.set_turns(fragment("7", "heartbeat"));
+            assert_eq!(
+                v.turns[&1].paseo_metrics[0].value, "52",
+                "another turn's metrics"
+            );
+            assert!(!v.turns.contains_key(&0));
+        });
     }
 
     #[gpui::test]

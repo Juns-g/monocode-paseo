@@ -13,6 +13,7 @@ pub(crate) mod git_actions;
 mod history;
 mod mobile;
 mod mono;
+mod next_input;
 mod notifications;
 pub(crate) mod paseo_descendants;
 mod presets;
@@ -522,6 +523,7 @@ impl Conversation {
                 this.folder_selected = false;
             }
             if !this.folder_selected
+                && !this.paseo_controls()
                 && folder == Some("")
                 && content.ends_with(' ')
                 && !input.read(cx).is_composing()
@@ -531,7 +533,8 @@ impl Conversation {
                 });
                 this.request_folder(cx);
             }
-            let has_value = input.read(cx).has_message_text();
+            let has_value = input.read(cx).has_message_text()
+                || this.completion.read(cx).paseo_command(&content);
             if this.draft_has_value != has_value {
                 this.draft_has_value = has_value;
                 cx.notify();
@@ -916,7 +919,17 @@ impl Conversation {
         if self.submit_edited(cx) {
             return;
         }
-        if self.handle_local_command(cx) {
+        let provider_command = self
+            .completion
+            .read(cx)
+            .paseo_command(&self.input.read(cx).content);
+        if provider_command && !self.attachments.is_empty() {
+            // A provider runs a command only from plain text: with files it starts an ordinary turn.
+            self.status = crate::i18n::t("Remove the attachments to run this command.");
+            cx.notify();
+            return;
+        }
+        if !provider_command && self.handle_local_command(cx) {
             return;
         }
         if self.settings.mono.is_some() {
@@ -946,7 +959,8 @@ impl Conversation {
             self.save_message_draft(cx);
             return;
         }
-        if !self.folder_selected
+        if !provider_command
+            && !self.folder_selected
             && monocode_core::composer::consume_command(
                 &self.input.read(cx).content,
                 "add-to-folder",
@@ -957,7 +971,9 @@ impl Conversation {
             return;
         }
         if self.attaching
-            || (!self.input.read(cx).has_message_text() && self.attachments.is_empty())
+            || (!provider_command
+                && !self.input.read(cx).has_message_text()
+                && self.attachments.is_empty())
         {
             return;
         }
@@ -968,11 +984,15 @@ impl Conversation {
             .input
             .update(cx, |i, cx| i.take(cx))
             .unwrap_or_default();
-        let raw = monocode_core::composer::consume_command(&raw, "add-to-folder")
-            .map(str::to_owned)
-            .unwrap_or(raw);
         self.folder_selected = false;
-        let prompt = self.consume_mode_command(raw, cx);
+        let prompt = if provider_command {
+            raw
+        } else {
+            let raw = monocode_core::composer::consume_command(&raw, "add-to-folder")
+                .map(str::to_owned)
+                .unwrap_or(raw);
+            self.consume_mode_command(raw, cx)
+        };
         if prompt.trim().is_empty() && self.attachments.is_empty() {
             return;
         }
@@ -3251,7 +3271,9 @@ impl Conversation {
             Vec::new()
         };
         let input = self.input.read(cx);
-        let has_value = input.has_message_text() || !self.attachments.is_empty();
+        let has_value = input.has_message_text()
+            || self.completion.read(cx).paseo_command(&input.content)
+            || !self.attachments.is_empty();
         self.completion.update(cx, |completion, cx| {
             completion.set_cwd(
                 self.settings
@@ -3484,7 +3506,9 @@ impl Conversation {
                                             )
                                             .child(pill_label(self.settings.access.label()))
                                             .child(icon("chevron-down", 12.)),
-                                    )),
+                                    ))
+                                    // Inside the clipped row, so a narrow pane never pushes Send out.
+                                    .children(self.next_input_pill(cx)),
                             )
                             .child(self.action(has_value, window, cx)),
                     )
@@ -3583,10 +3607,17 @@ impl Conversation {
             self.branch.clone()
         };
         let ratio = self.context.and_then(|usage| usage.ratio());
-        let show_context = ratio.is_some() || draft;
+        let session_metrics = &self.remote_state.session_metrics;
+        let show_context = ratio.is_some() || draft || !session_metrics.is_empty();
         let headline = ratio
             .map(|r| format!("{:.0}% context used", r * 100.))
-            .unwrap_or_else(|| "No context used yet".into());
+            .unwrap_or_else(|| {
+                if session_metrics.is_empty() {
+                    "No context used yet".into()
+                } else {
+                    crate::i18n::t("Session metrics")
+                }
+            });
         let detail = self.context.map(|usage| {
             format!(
                 "{} / {} tokens",
@@ -3653,7 +3684,17 @@ impl Conversation {
                     })
                     .when(
                         self.status != "Ready"
-                            && !self.busy
+                            && (!self.busy
+                                || (self.paseo_controls()
+                                    && (monocode_core::composer::consume_command(
+                                        &self.input.read(cx).content,
+                                        "btw",
+                                    )
+                                    .is_some()
+                                        || self
+                                            .completion
+                                            .read(cx)
+                                            .paseo_command(&self.input.read(cx).content))))
                             && !self.loading
                             && self.settings.usage_limit.is_none(),
                         |d| {
@@ -3675,6 +3716,7 @@ impl Conversation {
                         d.child(
                             div()
                                 .id("context-meter")
+                                .debug_selector(|| "context-meter".into())
                                 .role(Role::Image)
                                 .aria_label(format!(
                                     "{headline}{}",
@@ -3707,6 +3749,11 @@ impl Conversation {
                                                 .line_height(px(16.))
                                                 .text_color(content(1.))
                                                 .child(headline)
+                                                .when(!session_metrics.is_empty(), |d| {
+                                                    d.child(crate::context_meter::metric_rows(
+                                                        session_metrics,
+                                                    ))
+                                                })
                                                 .when_some(detail, |d, detail| {
                                                     d.child(
                                                         div()

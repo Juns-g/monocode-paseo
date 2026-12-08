@@ -20,7 +20,7 @@ const CLEAR_ATTENTION_TIMEOUT_MS=5000; // The daemon can swallow a failed resume
 export const LOCAL_FS_CAPABILITIES=['files.read','files.list','files.index','files.search','files.searchContent','diff','git.branches','git.worktrees',
   'git.index','git.fileDiff','workspace.run'];
 export const BASE_CAPABILITIES=['sessions','approvals','questions','paseo.preserve-prose','paseo.configure','paseo.steer','paseo.project-icons','paseo.workspaces','paseo.worktrees','paseo.history-pages','sessions.no-delete','sessions.list-revision',
-  'attachments.upload','attachments.read','paseo.read-image','paseo.descendants','paseo.usage','paseo.rewind'];
+  'attachments.upload','attachments.read','paseo.read-image','paseo.descendants','paseo.usage','paseo.rewind','paseo.nextInput'];
 export const CAPABILITIES=[...BASE_CAPABILITIES,'paseo.hosts',...LOCAL_FS_CAPABILITIES];
 const MAX_READ_IMAGE_BYTES=20*1024*1024;
 const MAX_READ_IMAGE_CHUNK=3*1024*1024;
@@ -87,6 +87,9 @@ function navigationPath(path) {
 }
 function linkedRepositoryRoot(cwd) {
   try{
+    // Only a linked worktree's .git is a file. A repository's own .git directory is never opened: one folder
+    // whose opens stall would freeze every directory refresh.
+    if(!statSync(join(cwd,'.git')).isFile())return null;
     const marker=readFileSync(join(cwd,'.git'),'utf8').trim().match(/^gitdir:\s*(.+)$/);
     if(!marker)return null;
     const git=resolve(cwd,marker[1]),common=resolve(git,readFileSync(join(git,'commondir'),'utf8').trim());
@@ -96,6 +99,13 @@ function linkedRepositoryRoot(cwd) {
 export function harness(provider='') {
   if(provider==='hermes'||provider.includes('-hermes-'))return 'hermes';
   return provider==='claude-code'?'claude':provider;
+}
+// Paseo reports side-question support only while an agent's runtime is loaded, so a top-level Claude or Codex agent
+// is offered even when dormant (collected after an idle hour, or not reloaded since a daemon restart); asking loads
+// it first. The daemon refuses side questions on sub-agents, so /btw explains that before asking.
+function sideQuestionsOffered(agent){
+  if(agent.archivedAt||agent.labels?.['paseo.parent-agent-id'])return false;
+  return agent.capabilities?.supportsSideQuestions===true||['claude','codex'].includes(harness(agent.provider));
 }
 const mode=agent=>['dont_ask','bypassPermissions','full-access','full'].includes(agent.currentModeId)?'full-access':'supervised';
 const UUID_TITLE_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -118,17 +128,36 @@ export function summary(entry,projectId) {
     paseoBucket:entry.paseoBucket,paseoStatusEnteredAt:entry.paseoStatusEnteredAt,
     branch:entry.project.checkout.currentBranch,providerSessionId:a.persistence?.sessionId};
 }
+// The newest unanswered next-input placeholder of this agent; a later user message, another agent's row or any other plugin row never counts.
+export function nextInputToken(entries,agentId) {
+  for(let i=entries.length-1;i>=0;i--){
+    const item=entries[i].item;
+    if(item.type==='user_message')return null;
+    const d=item.data;
+    if(item.type==='plugin'&&item.pluginId==='next-input'&&item.kind==='next-input'&&item.version===1&&d?.agentId===agentId&&typeof d.token==='string'&&d.token)return d.token;
+  }
+  return null;
+}
+function projectMetrics(metrics){
+  return metrics.map(({label,value,tone})=>({label,value,...(tone?{tone}:{})}));
+}
 export function projectBlocks(page,entries=page.displayEntries??page.entries,requestNumber=()=>null,attachmentsFor=()=>null) {
   const blocks=[];let prompt,last=0;
   for(const entry of boundedEntries(entries)) {
     const item=entry.item,role={user_message:'user',assistant_message:'assistant',reasoning:'reasoning',tool_call:'tool',error:'error'}[item.type];
     const at=stamp(entry.timestamp);
-    if(!role){if(at)last=at;continue;}
+    if(!role){if(at&&item.type!=='plugin')last=at;continue;} // next-input appends its placeholder seconds after the turn ends.
     if(role==='user'){
       if(prompt && last>=prompt.startedAt)prompt.durationMs=last-prompt.startedAt;
       prompt=null;
     }
     const block={id:`${page.epoch}:${entry.seqStart}`,role,text:item.text??item.message??'',sentAt:at};
+    // Turns no prompt started (agent notices, heartbeats, autonomous continuations) stamp their own metrics: keep them off the prompt's turn.
+    if(entry.turnMetrics?.length&&!(prompt?.providerTurnId&&entry.turnId&&entry.turnId!==prompt.providerTurnId)){
+      block.paseoTurnMetrics=projectMetrics(entry.turnMetrics);
+      // Before the page's first prompt the client checks the turn against the previous page's prompt.
+      if(!prompt&&entry.turnId)block.paseoMetricsTurnId=entry.turnId;
+    }
     if(role==='user'){
       block.startedAt=at;block.providerTurnId=entry.turnId??undefined;
       const messageId=extractUserMessageId(entry);
@@ -219,7 +248,13 @@ export class PaseoHost {
     this.directoryAt=0;this.directoryRequests=0;this.directoryGeneration=0;this.statusSeq=0;this.mutationSeq=0;this.agentMutations=new Map();this.historyWork=new Map();this.connected=false;this.revision=Date.now();this.catalogs=new Map();this.icons=new Map();
     this.pathCache=new Map();this.repoRootCache=new Map();this.imageCache=new Map();
   }
-  capabilities(){return this.isRemoteHost?BASE_CAPABILITIES:CAPABILITIES;}
+  sideQuestions(){return this.connected&&this.client.getLastServerInfoMessage()?.features?.agentSideQuestions===true;}
+  capabilities(){
+    const caps=[...(this.isRemoteHost?BASE_CAPABILITIES:CAPABILITIES)];
+    if(typeof this.client.listCommands==='function')caps.push('paseo.commands');
+    if(this.sideQuestions())caps.push('paseo.sideQuestions');
+    return caps;
+  }
   comparePath(path){return this.isRemoteHost?normalizePosixPath(path):canonicalPath(path);}
   resolveNavigationPath(path){
     if(this.isRemoteHost)return normalizePosixPath(path);
@@ -546,8 +581,12 @@ export class PaseoHost {
     if(tripped)blocks.push({id:`timeline-breaker:${id}:${tripped.trippedAt}`,role:'error',text:this.timelineBreaker.noticeText(tripped)});
     const session={id,harness:s.harness,providerSessionId:s.providerSessionId,model:s.model,modelSettings:nativeSettings(entry.agent),runtimeMode:s.runtimeMode,title:s.title,cwd:s.cwd,
       busy:s.status==='running',blocks,paseoModeId:entry.agent.currentModeId,
+      paseoSideQuestions:sideQuestionsOffered(entry.agent),
       paseoRewindModes:supportedRewindModes(entry.agent,this.client.getLastServerInfoMessage()),
       historyWindow:{epoch:page.epoch,before:!tripped&&h.page?.hasOlder&&h.entries.length?h.entries[0].seqStart:null}};
+    if(entry.agent.sessionMetrics?.length)session.paseoSessionMetrics=projectMetrics(entry.agent.sessionMetrics);
+    const nextInput=s.status==='running'?null:nextInputToken(h.entries,id);
+    if(nextInput)session.paseoNextInput={token:nextInput};
     const question=entry.agent.pendingPermissions?.find(p=>p.kind==='question');
     // Arbitrary provider question forms need exact schemas. Keep them explicit.
     if(question && !parseQuestionFormQuestions(question.input))blocks.push({id:`question:${question.id}`,role:'error',text:'此 Paseo 提问暂不支持原生表单，请在 Paseo 中回答。'});
@@ -588,7 +627,12 @@ export class PaseoHost {
       const attemptEpoch=this.beginTimelineAttempt(id);
       try{
         if(!h.subscription){
-          const sub=this.client.subscribeAgentTimeline(id,message=>{h.dirty=true;h.generation++;if(this.isRemoteHost&&message?.type!=='agent_stream')h.reload=true;});
+          const sub=this.client.subscribeAgentTimeline(id,message=>{
+            h.dirty=true;h.generation++;
+            const event=message?.payload?.event;
+            // A completed turn stamps an existing footer row behind the incremental cursor.
+            if(this.isRemoteHost&&(message?.type!=='agent_stream'||(event?.type==='turn_completed'&&event.metrics?.length)))h.reload=true;
+          });
           h.subscription=sub;
           // A remote tail can open before the subscription is ready. Catch up once it is live.
           if(this.isRemoteHost)sub.ready.then(()=>{
@@ -987,6 +1031,54 @@ export class PaseoHost {
     if(method==='paseo.worktrees')return {result:await listProjectWorktrees(this,p)};
     if(method==='paseo.usage')return {result:await this.usage.get(this.client,p)};
     if(method==='paseo.rewind')return {result:await rewindPaseoAgent(this,p)};
+    if(['paseo.sideQuestion.start','paseo.sideQuestion.get','paseo.sideQuestion.cancel'].includes(method)){
+      if(!this.sideQuestions())throw Error('Update the host to ask side questions.');
+      if(typeof p?.sessionId!=='string'||!p.sessionId.trim())throw Error('Invalid side question session');
+      if(method==='paseo.sideQuestion.start'){
+        if(typeof p.question!=='string'||!p.question.trim()||Buffer.byteLength(p.question)>8192)
+          throw Error('Invalid side question');
+        const {history=[]}=p;
+        if(!Array.isArray(history)||history.length>20||history.some(h=>typeof h?.question!=='string'||typeof h?.response!=='string')||
+          history.reduce((n,h)=>n+Buffer.byteLength(h.question)+Buffer.byteLength(h.response),0)>32768)
+          throw Error('Invalid side question history');
+        const asked=performance.now();
+        let {agent}=await this.target(p.sessionId);
+        if(agent.capabilities?.supportsSideQuestions!==true&&sideQuestionsOffered(agent)){
+          // Listing commands is the request that loads a dormant agent without starting a turn, and the daemon never
+          // loads an archived one. When loading fails, its error explains more than "unsupported".
+          const {error}=await this.client.listCommands({agentId:agent.id});
+          ({agent}=await this.target(p.sessionId));
+          if(error&&agent.capabilities?.supportsSideQuestions!==true)throw Error(error);
+        }
+        if(agent.capabilities?.supportsSideQuestions!==true)throw Error('Side questions unsupported');
+        // Monocode stops waiting after 30 seconds, and a question started after that would run unseen.
+        if(performance.now()-asked>20_000)throw Error('The Paseo session took too long to load. Ask again.');
+        return {result:await this.client.startSideQuestion(agent.id,p.question,history.map(({question,response})=>({question,response})))};
+      }
+      if(typeof p.jobId!=='string'||!p.jobId.trim())throw Error('Invalid side question job');
+      return {result:await this.client.readSideQuestion(p.sessionId,p.jobId,method==='paseo.sideQuestion.cancel')};
+    }
+    if(method==='paseo.commands'){
+      if(typeof this.client.listCommands!=='function')throw Error('Paseo commands not supported');
+      if(typeof p?.sessionId!=='string'||!p.sessionId.trim()||Object.keys(p).length!==1)throw Error('Invalid Paseo commands request');
+      await this.target(p.sessionId);
+      const response=await this.client.listCommands({agentId:p.sessionId});this.identity();
+      if(response.agentId!==p.sessionId)throw Error('Paseo commands agent identity mismatch');
+      if(response.error)throw Error(response.error);
+      const seen=new Set(),commands=[];
+      for(const {name,description,argumentHint} of response.commands){
+        if(seen.has(name))continue;
+        seen.add(name);commands.push({name,description,argumentHint});
+      }
+      return {result:{commands}};
+    }
+    if(method==='paseo.nextInput'){
+      if(typeof p?.sessionId!=='string'||!p.sessionId||typeof p.token!=='string'||!p.token)throw Error('Invalid next-input request');
+      await this.target(p.sessionId);
+      // A user's retry runs a failed prediction again; every other call shares the turn's one request.
+      const out=await this.client.invokePluginRpc('next-input','suggestions.predict',{agentId:p.sessionId,token:p.token,...(p.retry===true?{retry:true}:{})});
+      return {result:{status:String(out?.status),text:typeof out?.text==='string'?out.text:''}};
+    }
     if(method==='paseo.hosts.list'){
       if(this.isRemoteHost||!this.hostRegistry)return {result:{supported:false,self:{serverId:this.serverId??'',label:'Paseo'},hosts:[]}};
       return {result:await this.hostRegistry.list()};

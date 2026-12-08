@@ -37,9 +37,12 @@ pub(super) struct State {
     rejected: Option<Value>,
     snapshot: Option<Value>,
     pub(super) capabilities: std::collections::HashSet<String>,
+    pub(super) side_question_target: Option<(String, String)>,
+    pub(super) session_metrics: Vec<monocode_core::agent::PaseoMetric>,
     pub(super) rewind_modes: Vec<String>,
     pub(super) rewinding: bool,
     pub(super) rewind_confirm: Option<PendingRewind>,
+    pub(super) next_input: next_input::State,
     pub(super) descendants: paseo_descendants::State,
     resync_after_refresh: bool,
 }
@@ -384,6 +387,15 @@ impl OpenTimings {
         );
         Value::Object(self.values)
     }
+}
+/// The message a rejected outbox can put back in the composer; settings-only rejections have none.
+fn rejected_message(rejected: &Value) -> Option<&Value> {
+    rejected["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|command| matches!(command["type"].as_str(), Some("send" | "draft" | "compact")))
 }
 /// Best-effort `view` acknowledgement: the host clears the conversation's attention.
 fn dispatch_remote_view(
@@ -823,6 +835,12 @@ impl Conversation {
                                 .filter_map(|v| v.as_str().map(str::to_owned))
                                 .collect();
                         }
+                        let target = remote.session_id.as_ref()
+                            .filter(|_| this.remote_state.capabilities.contains("paseo.commands"))
+                            .map(|session| (machine_id.clone(), session.clone()));
+                        this.completion.update(cx, |completion, cx| {
+                            completion.bind_paseo_commands(this.remote_state.client.clone(), target, cx);
+                        });
                         if settings.revision > this.settings.revision
                             || (initial && settings.revision >= this.settings.revision)
                         {
@@ -876,6 +894,9 @@ impl Conversation {
                         this.status = "Ready".into();
                         let running = snapshot.as_ref().is_some_and(|s| s["status"] == "running");
                         if let Some(snapshot) = &snapshot {
+                            this.remote_state.session_metrics = snapshot["session"].get("paseoSessionMetrics")
+                                .and_then(|metrics| serde_json::from_value(metrics.clone()).ok())
+                                .unwrap_or_default();
                             this.context = snapshot["session"]
                                 .get("context")
                                 .cloned()
@@ -899,7 +920,17 @@ impl Conversation {
                             }
                             this.install_remote_draft(snapshot, cx);
                             this.install_remote_plans(snapshot, cx);
+                            if snapshot["session"].is_object() {
+                                this.remote_state.next_input.sync(
+                                    snapshot["session"]["paseoNextInput"]["token"]
+                                        .as_str()
+                                        .map(str::to_owned),
+                                );
+                            }
                         }
+                        this.remote_state.side_question_target = snapshot.as_ref()
+                            .filter(|s| s["session"]["paseoSideQuestions"] == true)
+                            .and_then(|_| remote.session_id.map(|session| (machine_id, session)));
                         this.remote_state.snapshot = snapshot;
                         let can_rewind = this.can_paseo_rewind();
                         this.transcript.update(cx, |view, cx| {
@@ -960,6 +991,13 @@ impl Conversation {
     }
     pub(super) fn remote_send_guard(&mut self, cx: &mut Context<Self>) -> bool {
         self.remote_state.send_blocked_notice = false;
+        if self.paseo_controls()
+            && let Some(question) =
+                monocode_core::composer::consume_command(&self.input.read(cx).content, "btw")
+        {
+            self.open_btw(question.trim().to_owned(), false, cx);
+            return true;
+        }
         let error: Option<String> = if !self.loaded {
             Some("Wait for this remote conversation to load.".into())
         } else if !self.remote_state.online {
@@ -1032,16 +1070,18 @@ impl Conversation {
             return true;
         }
         let text = self.input.read(cx).content.trim();
-        if text == "/compact" {
+        if !self.paseo_controls() && text == "/compact" {
             self.input
                 .update(cx, |input, cx| input.set_text(String::new(), cx));
             self.launch_prompt("/compact".into(), cx);
             return true;
         }
         if text.starts_with('/')
-            && !["/plan", "/draft"]
-                .iter()
-                .any(|command| text == *command || text.starts_with(&format!("{command} ")))
+            && !self.completion.read(cx).paseo_command(text)
+            && (self.paseo_controls()
+                || !["/plan", "/draft"]
+                    .iter()
+                    .any(|command| text == *command || text.starts_with(&format!("{command} "))))
         {
             self.status =
                 "Only /plan, /compact and saved drafts are supported by this remote host.".into();
@@ -1117,9 +1157,15 @@ impl Conversation {
             return None;
         }
         let legacy = self.remote_state.legacy_recovery_error();
+        // A rejected settings-only command (a model the host couldn't confirm) has no message to put back.
+        let restorable = self
+            .remote_state
+            .rejected
+            .as_ref()
+            .is_none_or(|rejected| rejected_message(rejected).is_some());
         Some(div().mx_2().my_2().p_3().rounded_lg().bg(content(0.04)).flex().items_center().gap_2()
-            .child(div().flex_1().text_size(px(12.)).child(if let Some(error) = legacy {error.to_owned()} else if self.remote_state.pending {"A remote command needs confirmation. Retry uses its original command ID.".to_owned()} else {self.remote_state.error.clone().unwrap_or_default()}))
-            .when(legacy.is_none(), |d| d
+            .child(div().flex_1().min_w_0().text_size(px(12.)).debug_selector(|| "remote-notice-text".into()).child(if let Some(error) = legacy {error.to_owned()} else if self.remote_state.pending {"A remote command needs confirmation. Retry uses its original command ID.".to_owned()} else {self.remote_state.error.clone().unwrap_or_default()}))
+            .when(legacy.is_none() && restorable, |d| d
             .child(crate::settings::widgets::secondary_button("remote-retry",if self.remote_state.rejected.is_some() {"Restore message"} else {"Retry"},true,false).debug_selector(|| "remote-retry".into()).child(if self.remote_state.rejected.is_some() {"Restore message"} else {"Retry"}).on_click(cx.listener(|this,_,_,cx| {
                 if this.remote_state.rejected.is_some() { this.restore_remote_message(cx); } else {this.retry_remote(cx);}
             })))).into_any_element())
@@ -1267,6 +1313,8 @@ impl Conversation {
             cx.notify();
             return;
         };
+        // An untouched suggestion in the composer is not the user's draft: the rewound prompt replaces it.
+        let suggestion = self.untouched_next_input(cx);
         self.remote_state.rewinding = true;
         self.status = crate::i18n::t("Rewinding…");
         self.transcript
@@ -1312,9 +1360,12 @@ impl Conversation {
                         this.remote_state.error = None;
                         // Force a clean authoritative snapshot (no delta against pre-rewind revision).
                         this.remote_state.snapshot = None;
+                        let composer = this.input.read(cx).content.trim();
+                        let replaceable =
+                            composer.is_empty() || suggestion.as_deref() == Some(composer);
                         if matches!(mode, "conversation" | "both")
                             && !text.trim().is_empty()
-                            && this.input.read(cx).content.trim().is_empty()
+                            && replaceable
                             && this.attachments.is_empty()
                         {
                             this.input.update(cx, |input, cx| input.set_text(text, cx));
@@ -1352,15 +1403,7 @@ impl Conversation {
             return;
         }
         if let Some(rejected) = self.remote_state.rejected.as_ref() {
-            let message = rejected["commands"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .rev()
-                .find(|command| {
-                    matches!(command["type"].as_str(), Some("send" | "draft" | "compact"))
-                });
-            if let Some(message) = message {
+            if let Some(message) = rejected_message(rejected) {
                 let text = if message["type"] == "compact" {
                     "/compact"
                 } else {
