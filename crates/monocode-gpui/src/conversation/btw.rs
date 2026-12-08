@@ -142,11 +142,27 @@ async fn ask_paseo(
     if cancel.load(Ordering::Relaxed) {
         return Err("Side question cancelled.".into());
     }
-    let start = client.request(
-        &machine,
-        "paseo.sideQuestion.start",
-        json!({"sessionId":session,"question":question,"history":history}),
-    )?;
+    let params = json!({"sessionId":session,"question":question,"history":history});
+    let mut start = client.request(&machine, "paseo.sideQuestion.start", params.clone());
+    // Loading a dormant session can outlast one request: the host won't start the question
+    // after 20 seconds and this request gives up at 30, while the session keeps loading.
+    // Asking once more usually finds it loaded.
+    let error = start.as_ref().err().map(String::as_str);
+    let lost = error == Some("The host request did not complete. Retry to confirm its result.");
+    let slow =
+        error == Some("Host rejected request: The Paseo session took too long to load. Ask again.");
+    if (lost || slow) && !cancel.load(Ordering::Relaxed) {
+        let retry = client.request(&machine, "paseo.sideQuestion.start", params);
+        let busy = retry
+            .as_ref()
+            .is_err_and(|error| error.contains("Side question busy"));
+        // A lost reply may belong to a question that did start, which makes this one busy;
+        // the first error describes that better.
+        if !(lost && busy) {
+            start = retry;
+        }
+    }
+    let start = start?;
     let job = start["jobId"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -2182,10 +2198,21 @@ mod paseo_tests {
                     "paseo.sideQuestion.start" => {
                         question = r["params"]["question"].as_str().unwrap().into();
                         starts += 1;
-                        if question == "busy" {
-                            json!({"error":"Side question busy requestType=agent.side_question.start.request code=handler_error"})
-                        } else {
-                            json!({"jobId":starts.to_string()})
+                        match (question.as_str(), starts) {
+                            // A ghost's first question started, but its reply was lost.
+                            ("busy", _) | ("ghost", 2) => {
+                                json!({"error":"Side question busy requestType=agent.side_question.start.request code=handler_error"})
+                            }
+                            // The session takes longer to load than one request: the host
+                            // says so, or the response never arrives.
+                            ("slow", 1) | ("stuck", _) => {
+                                json!({"error":"The Paseo session took too long to load. Ask again."})
+                            }
+                            ("lost", 1) | ("ghost", 1) => {
+                                seen.lock().unwrap().push(json!([r["method"], r["params"]]));
+                                return None;
+                            }
+                            _ => json!({"jobId":starts.to_string()}),
                         }
                     }
                     "paseo.sideQuestion.get" => {
@@ -2314,6 +2341,58 @@ mod paseo_tests {
                     b.active().unwrap().error.as_deref(),
                     Some(crate::i18n::t(want).as_str())
                 )
+            });
+        }
+    }
+    #[gpui::test]
+    fn paseo_btw_asks_once_more_when_the_session_loads_slowly(cx: &mut gpui::TestAppContext) {
+        for (question, starts, error) in [
+            ("slow", 2, None),
+            ("lost", 2, None),
+            (
+                "stuck",
+                2,
+                Some("The Paseo session took too long to load. Ask again."),
+            ),
+            ("busy", 1, Some("Side question busy")),
+            (
+                "ghost",
+                2,
+                Some("The host request did not complete. Retry to confirm its result."),
+            ),
+        ] {
+            let fixture = Fixture::new(true, true);
+            let window = cx.open_window(size(px(900.), px(600.)), |_, cx| fixture.conversation(cx));
+            cx.run_until_parked();
+            let sheet = window
+                .update(cx, |view, _, cx| {
+                    send(view, &format!("/btw {question}"), cx);
+                    view.btw.clone().unwrap()
+                })
+                .unwrap();
+            cx.run_until_parked();
+            for _ in 0..2 {
+                cx.background_executor.advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+            }
+            let calls = fixture.calls.lock().unwrap().clone();
+            let asked = calls
+                .iter()
+                .filter(|call| call[0] == "paseo.sideQuestion.start")
+                .count();
+            assert_eq!(asked, starts, "{question}");
+            sheet.read_with(cx, |b, _| {
+                let thread = b.active().unwrap();
+                if let Some(error) = error {
+                    assert_eq!(
+                        thread.error.as_deref(),
+                        Some(crate::i18n::t(error).as_str()),
+                        "{question}"
+                    );
+                } else {
+                    assert_eq!(thread.status, "completed", "{question}: {:?}", thread.error);
+                    assert_eq!(thread.rows.last().unwrap().text, "父会话仍在检查改动。");
+                }
             });
         }
     }
