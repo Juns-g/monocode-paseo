@@ -27,8 +27,37 @@ const MAX_READ_IMAGE_CHUNK=3*1024*1024;
 const IMAGE_CACHE_TTL_MS=60000;
 const IMAGE_CACHE_MAX_ENTRIES=8;
 const PROVIDER_CACHE_TTL_MS=5*60*1000;
-const CATALOG_CACHE_TTL_MS=10*60*1000;
+const CATALOG_CACHE_TTL_MS=30*60*1000;
+const FEATURE_ERROR_TTL_MS=5*60*1000;
+const FEATURE_CONCURRENCY=2;
 const COLD_PROVIDER_TIMEOUT_MS=8000;
+// ACP listControls ignores model and spawns a fresh session probe (creating a blank DB on disk per call),
+// while OMP listControls spawns an RPC subprocess per model. Avoid fanning out per-model probes during models.list.
+const PROVIDER_LEVEL_FEATURE_PROVIDERS=new Set(['antigravity','agy','agy-polish']);
+const SINGLE_PROBE_CATALOG_PROVIDERS=new Set(['omp']);
+async function mapBoundedWithBudget(items,limit,deadlineMs,fn,fallback){
+  const out=items.map((item,i)=>fallback(item,i));
+  let next=0,stopped=false;
+  const remaining=()=>deadlineMs-Date.now();
+  const raceDeadline=promise=>{
+    const left=remaining();
+    if(left<=0){stopped=true;return Promise.resolve({timedOut:true});}
+    let timer;
+    const timeout=new Promise(resolve=>{timer=setTimeout(()=>{stopped=true;resolve({timedOut:true});},left);timer.unref?.();});
+    return Promise.race([promise.then(value=>({timedOut:false,value})),timeout]).finally(()=>clearTimeout(timer));
+  };
+  const workers=Array.from({length:Math.min(limit,items.length)},async()=>{
+    while(!stopped&&next<items.length){
+      if(remaining()<=0){stopped=true;break;}
+      const i=next++;
+      const res=await raceDeadline(fn(items[i],i));
+      if(res.timedOut)break;
+      out[i]=res.value;
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
 // Remote timelines are payload-bound (~20 KB/s through the relay): first open is one small tail page, older rows come via
 // sessions.historyBefore (40 per page), and a contiguous refresh pulls only rows after the last known seq.
 const REMOTE_HISTORY_TAIL=40,REMOTE_HISTORY_BEFORE=40,REMOTE_HISTORY_AFTER=40;
@@ -762,8 +791,12 @@ export class PaseoHost {
     this.catalogs.set(key,{at:now,work});
     try{return await work;}catch(error){if(this.catalogs.get(key)?.work===work)this.catalogs.delete(key);throw error;}
   }
-  async features(provider,cwd,model){
-    const key=JSON.stringify(['features',provider,cwd,model]),now=Date.now(),prior=this.catalogs.get(key);
+  async features(provider,cwd,model,{optional=false}={}){
+    const providerLevel=PROVIDER_LEVEL_FEATURE_PROVIDERS.has(provider);
+    const key=providerLevel?JSON.stringify(['features-provider',provider]):JSON.stringify(['features',provider,model]);
+    const errKey=JSON.stringify(['features-error',provider,cwd,providerLevel?'':model]);
+    const workKey=JSON.stringify(['features-work',provider,cwd,providerLevel?'':model]);
+    const now=Date.now(),prior=this.catalogs.get(key);
     const fetchFeatures=async()=>{
       const value=await this.client.listProviderFeatures({provider,cwd,model});this.identity();
       if(value.error)throw Error(value.error);
@@ -773,16 +806,40 @@ export class PaseoHost {
       if(now-prior.at<CATALOG_CACHE_TTL_MS)return prior.value;
       if(!prior.refreshing){
         prior.refreshing=fetchFeatures()
-          .then(value=>{this.catalogs.set(key,{at:Date.now(),value});})
+          .then(value=>{this.catalogs.set(key,{at:Date.now(),value});this.catalogs.delete(errKey);})
           .catch(()=>{})
           .finally(()=>{if(this.catalogs.get(key)===prior)prior.refreshing=null;});
       }
       return prior.value;
     }
-    if(prior?.work)return prior.work;
-    const work=fetchFeatures().then(value=>{this.catalogs.set(key,{at:Date.now(),value});return value;});
-    this.catalogs.set(key,{at:now,work});
-    try{return await work;}catch(error){if(this.catalogs.get(key)?.work===work)this.catalogs.delete(key);throw error;}
+    // Negative backoff applies only to optional catalog discovery (models.list) scoped to (provider, cwd, model),
+    // never blocking explicit create/configure retries after recovery or across different projects.
+    if(optional){
+      const errPrior=this.catalogs.get(errKey);
+      if(errPrior?.error&&now-errPrior.at<FEATURE_ERROR_TTL_MS)return [];
+    }
+    const existingWork=this.catalogs.get(workKey)?.work;
+    if(existingWork){
+      try{return await existingWork;}catch(error){if(optional)return [];throw error;}
+    }
+    if(optional&&providerLevel&&prior?.work){
+      try{return await prior.work;}catch{}
+      const populated=this.catalogs.get(key);
+      if(populated?.value)return populated.value;
+    }
+    const work=fetchFeatures().then(value=>{this.catalogs.set(key,{at:Date.now(),value});this.catalogs.delete(errKey);return value;});
+    this.catalogs.set(workKey,{at:now,work});
+    if(providerLevel&&!this.catalogs.has(key))this.catalogs.set(key,{at:now,work});
+    try{return await work;}catch(error){
+      if(this.catalogs.get(key)?.work===work)this.catalogs.delete(key);
+      if(optional){
+        this.catalogs.set(errKey,{at:Date.now(),error});
+        return [];
+      }
+      throw error;
+    }finally{
+      if(this.catalogs.get(workKey)?.work===work)this.catalogs.delete(workKey);
+    }
   }
   resolveCatalogCwd(p){
     if(p?.projectId && this.projects.has(p.projectId))return this.projects.get(p.projectId).cwd;
@@ -1130,7 +1187,26 @@ export class PaseoHost {
         if(provider!==key && providers.includes(key))return;
         try{
           const catalog=await timed(this.catalog(provider,cwd),key);
-          models[key]=await timed(Promise.all(catalog.map(async m=>({...nativeModel(m,await this.features(provider,cwd,m.id)),id:`${key}:${m.id}`}))),key);
+          if(PROVIDER_LEVEL_FEATURE_PROVIDERS.has(provider)||SINGLE_PROBE_CATALOG_PROVIDERS.has(provider)){
+            const probe=catalog.find(m=>m.isSelectable!==false&&m.isDefault)??catalog.find(m=>m.isSelectable!==false);
+            let shared=[];
+            if(probe){
+              try{shared=await timed(this.features(provider,cwd,probe.id,{optional:true}),key);}catch{shared=[];}
+            }
+            models[key]=catalog.map(m=>({...nativeModel(m,m.isSelectable===false?[]:shared),id:`${key}:${m.id}`}));
+          }else{
+            const deadline=Date.now()+COLD_PROVIDER_TIMEOUT_MS;
+            models[key]=await mapBoundedWithBudget(
+              catalog,
+              FEATURE_CONCURRENCY,
+              deadline,
+              async m=>{
+                const features=m.isSelectable===false?[]:await this.features(provider,cwd,m.id,{optional:true});
+                return {...nativeModel(m,features),id:`${key}:${m.id}`};
+              },
+              m=>({...nativeModel(m,[]),id:`${key}:${m.id}`}),
+            );
+          }
         }catch(error){errors[key]=error.message;}
       }));
       return {result:{models,errors,providers:[...new Set(providers.map(harness))]}};

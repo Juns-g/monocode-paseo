@@ -6,9 +6,9 @@
 //! frame per spinner, and at 30Hz or less instead of the display's 120Hz. A
 //! lease ends when its view was notified but did not paint a loop again, so
 //! a closed, scrolled-away or hidden spinner stops costing anything, and the
-//! clock parks once no lease is left. While no window is visible the clock
-//! slows every loop down further; a visible window behind another app's keeps
-//! the full pace, since its loops are still on screen.
+//! clock parks once no lease is left. Visible unfocused windows throttle loops
+//! to save GPU/CPU when sitting on a secondary display or behind another app;
+//! hidden apps slow down further.
 use gpui::{
     AnyElement, App, Element, ElementId, EntityId, Global, GlobalElementId, InspectorElementId,
     IntoElement, LayoutId, Pixels, Window,
@@ -19,6 +19,10 @@ use std::{
 };
 
 const TICK: Duration = Duration::from_millis(33);
+/// An unfocused but visible window's decorative loops tick this many times slower.
+const INACTIVE_STRIDE: u64 = 4;
+/// Stream presentation in an unfocused visible window ticks this many times slower.
+const INACTIVE_STREAM_STRIDE: u64 = 2;
 /// A hidden app's loops tick this many times slower.
 const BACKGROUND_STRIDE: u64 = 8;
 
@@ -165,17 +169,38 @@ pub(crate) async fn beat(cx: &mut gpui::AsyncApp) {
 }
 
 fn tick(cx: &mut App) -> bool {
-    let background = !app_visible(cx);
+    let visible = app_visible(cx);
+    let active = visible && app_active(cx);
     let clock = cx.global_mut::<Clock>();
-    // Before the loops notify, so whatever the waiters change draws with them.
-    for beat in clock.beats.drain(..) {
-        beat.try_send(()).ok();
-    }
     clock.tick = clock.tick.wrapping_add(1);
     let tick = clock.tick;
+    let beat_stride = if !visible {
+        BACKGROUND_STRIDE
+    } else if !active {
+        INACTIVE_STREAM_STRIDE
+    } else {
+        1
+    };
+    // Before the loops notify, so whatever the waiters change draws with them.
+    if tick.is_multiple_of(beat_stride) {
+        for beat in clock.beats.drain(..) {
+            beat.try_send(()).ok();
+        }
+    }
     let mut due = Vec::new();
     clock.leases.retain(|view, lease| {
-        let stride = lease.rate.stride() * if background { BACKGROUND_STRIDE } else { 1 };
+        let pace = if !visible {
+            BACKGROUND_STRIDE
+        } else if !active {
+            if lease.on_tick.is_some() {
+                INACTIVE_STREAM_STRIDE
+            } else {
+                INACTIVE_STRIDE
+            }
+        } else {
+            1
+        };
+        let stride = lease.rate.stride() * pace;
         if !tick.is_multiple_of(stride) {
             return true;
         }
@@ -187,6 +212,9 @@ fn tick(cx: &mut App) -> bool {
         true
     });
     if clock.leases.is_empty() {
+        for beat in clock.beats.drain(..) {
+            beat.try_send(()).ok();
+        }
         clock.running = false;
         return false;
     }
@@ -211,7 +239,7 @@ pub(crate) fn app_active(cx: &mut App) -> bool {
 }
 
 /// Whether any window is on screen: an inactive window can still be in view.
-fn app_visible(cx: &mut App) -> bool {
+pub(crate) fn app_visible(cx: &mut App) -> bool {
     cx.windows().into_iter().any(|window| {
         window
             .update(cx, |_, window, _| window.is_visible())
@@ -326,9 +354,12 @@ mod tests {
     fn a_loop_repaints_on_the_clock_and_parks_once_it_is_gone(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(false));
         let renders = Rc::new(Cell::new(0));
-        let (view, cx) = cx.add_window_view(|_, _| Spinner {
-            spinning: true,
-            renders: renders.clone(),
+        let (view, cx) = cx.add_window_view(|window, _| {
+            window.activate_window();
+            Spinner {
+                spinning: true,
+                renders: renders.clone(),
+            }
         });
         cx.run_until_parked();
         let first = renders.get();
@@ -357,7 +388,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_visible_window_keeps_full_pace_and_a_hidden_one_slows(cx: &mut TestAppContext) {
+    fn inactive_and_hidden_windows_slow_decorative_loops(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(false));
         let renders = Rc::new(Cell::new(0));
         let (_view, cx) = cx.add_window_view(|_, _| Spinner {
@@ -365,11 +396,27 @@ mod tests {
             renders: renders.clone(),
         });
         cx.run_until_parked();
-        // A test window is visible but never active, like one behind another app.
-        let start = renders.get();
+        // A default test window is visible but unfocused, like one on a secondary display.
+        let unfocused = renders.get();
         cx.executor().advance_clock(TICK * BACKGROUND_STRIDE as u32);
         cx.run_until_parked();
-        assert_eq!(renders.get() - start, BACKGROUND_STRIDE as usize);
+        assert_eq!(
+            renders.get() - unfocused,
+            (BACKGROUND_STRIDE / INACTIVE_STRIDE) as usize,
+            "an unfocused visible window slows decorative loops"
+        );
+
+        // Once focused, loops run at full pace.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let active = renders.get();
+        cx.executor().advance_clock(TICK * INACTIVE_STRIDE as u32);
+        cx.run_until_parked();
+        assert_eq!(
+            renders.get() - active,
+            INACTIVE_STRIDE as usize,
+            "an active window runs decorative loops at full pace"
+        );
 
         cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
         cx.run_until_parked();
@@ -379,7 +426,7 @@ mod tests {
         cx.run_until_parked();
         assert!(
             renders.get() - hidden <= 2,
-            "a hidden app's loops slow down"
+            "a hidden app's loops slow down further"
         );
     }
 
@@ -428,9 +475,12 @@ mod tests {
         }
         cx.update(|cx| cx.set_reduce_motion(false));
         let ticks = Rc::new(Cell::new(0));
-        let (view, cx) = cx.add_window_view(|_, _| Stream {
-            active: true,
-            ticks: ticks.clone(),
+        let (view, cx) = cx.add_window_view(|window, _| {
+            window.activate_window();
+            Stream {
+                active: true,
+                ticks: ticks.clone(),
+            }
         });
         cx.run_until_parked();
         cx.executor().advance_clock(TICK);

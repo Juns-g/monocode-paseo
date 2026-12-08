@@ -1020,10 +1020,24 @@ impl Shell {
         })
         .detach();
         let remote_clock = cx.spawn(async move |this, cx| {
+            let mut ticks: u64 = 0;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(3))
                     .await;
+                ticks = ticks.wrapping_add(1);
+                let due = cx.update(|cx| {
+                    if crate::pulse::app_active(cx) {
+                        true
+                    } else if crate::pulse::app_visible(cx) {
+                        ticks.is_multiple_of(3)
+                    } else {
+                        ticks.is_multiple_of(5)
+                    }
+                });
+                if !due {
+                    continue;
+                }
                 if this
                     .update(cx, |this, cx| this.refresh_remote_projects(cx))
                     .is_err()

@@ -2754,3 +2754,157 @@ test('remote turn completion updates metrics already stamped behind the timeline
     assert.equal(tailReads,2);
   }finally{f.close();}
 });
+
+test('models.list probes antigravity once across models and projects, skipping unselectable models',async()=>{
+  const f=fixture();
+  try{
+    const dir2=join(f.directory,'other');mkdirSync(dir2);
+    f.client.fetchAgentHistory=async()=>({entries:[
+      {...f.e,agent:{...f.a,id:'a1',cwd:f.directory},project:{...f.e.project,checkout:{cwd:f.directory}}},
+      {...f.e,agent:{...f.a,id:'a2',cwd:dir2},project:{...f.e.project,checkout:{cwd:dir2}}},
+    ],pageInfo:{}});
+    await f.host.directory(true);
+    let featureCalls=0;
+    f.client.listAvailableProviders=async()=>({providers:[{provider:'antigravity',available:true}]});
+    f.client.listProviderModels=async()=>({models:[
+      {provider:'antigravity',id:'gemini-4-neon',label:'Neon',isDefault:true},
+      {provider:'antigravity',id:'gemini-4-flash',label:'Flash'},
+      {provider:'antigravity',id:'gemini-hidden',label:'Hidden',isSelectable:false},
+    ]});
+    f.client.listProviderFeatures=async()=>{featureCalls++;return {features:[{id:'auto_accept',type:'toggle',label:'Auto',value:false}]};};
+    const first=(await f.host.request('models.list',{cwd:f.directory})).result;
+    const second=(await f.host.request('models.list',{cwd:dir2})).result;
+    assert.equal(featureCalls,1);
+    assert.deepEqual(first.models.antigravity.map(m=>[m.id,m.hidden,m.settings.map(s=>s.id)]),[
+      ['antigravity:gemini-4-neon',false,['paseo.auto_accept']],
+      ['antigravity:gemini-4-flash',false,['paseo.auto_accept']],
+      ['antigravity:gemini-hidden',true,[]],
+    ]);
+    assert.equal(second.models.antigravity.length,3);
+  }finally{f.close();}
+});
+
+test('models.list probes omp once, falls back on feature error, negative-caches list only, and allows config recovery',async()=>{
+  const f=fixture();
+  try{
+    const dir2=join(f.directory,'other-omp');mkdirSync(dir2);
+    f.client.fetchAgentHistory=async()=>({entries:[
+      {...f.e,agent:{...f.a,id:'o1',cwd:f.directory},project:{...f.e.project,checkout:{cwd:f.directory}}},
+      {...f.e,agent:{...f.a,id:'o2',cwd:dir2},project:{...f.e.project,checkout:{cwd:dir2}}},
+    ],pageInfo:{}});
+    await f.host.directory(true);
+    let featureCalls=0,failProbe=true;
+    f.client.listAvailableProviders=async()=>({providers:[{provider:'omp',available:true}]});
+    f.client.listProviderModels=async()=>({models:[
+      {provider:'omp',id:'default-m',label:'Default',isDefault:true},
+      {provider:'omp',id:'broken-1',label:'Broken 1'},
+      {provider:'omp',id:'broken-2',label:'Broken 2'},
+    ]});
+    f.client.listProviderFeatures=async({cwd})=>{
+      featureCalls++;
+      if(failProbe&&cwd===f.directory)return {error:'OMP RPC exited with code 1'};
+      return {features:[{id:'fast_mode',type:'toggle',label:'Fast',value:false}]};
+    };
+    const first=(await f.host.request('models.list',{cwd:f.directory})).result;
+    assert.equal(featureCalls,1);
+    assert.equal(first.errors.omp,undefined);
+    assert.deepEqual(first.models.omp.map(m=>m.id),['omp:default-m','omp:broken-1','omp:broken-2']);
+    // Same cwd within negative TTL does not re-probe during models.list.
+    const second=(await f.host.request('models.list',{cwd:f.directory})).result;
+    assert.equal(featureCalls,1);
+    assert.equal(second.models.omp.length,3);
+    // Failure in project A never blocks healthy project B.
+    const other=(await f.host.request('models.list',{cwd:dir2})).result;
+    assert.equal(featureCalls,2);
+    assert.deepEqual(other.models.omp[0].settings.map(s=>s.id),['paseo.fast_mode']);
+    // Explicit config() retries even after a prior list failure once provider recovers.
+    failProbe=false;
+    for(const k of [...f.host.catalogs.keys()])if(k.includes('features'))f.host.catalogs.delete(k);
+    // Re-seed failure on dir1, then recover before explicit config().
+    failProbe=true;
+    await f.host.request('models.list',{cwd:f.directory});
+    const callsAfterFail=featureCalls;
+    failProbe=false;
+    const cfg=await f.host.config('omp',f.directory,{model:'omp:default-m',modelSettings:{'paseo.fast_mode':'true'}});
+    assert.equal(featureCalls,callsAfterFail+1);
+    assert.deepEqual(cfg.featureValues,{fast_mode:true});
+  }finally{f.close();}
+});
+
+test('in-flight failing models.list in project A does not break concurrent explicit config() in project B',async()=>{
+  const f=fixture();
+  try{
+    const dir2=join(f.directory,'other-concurrent');mkdirSync(dir2);
+    f.client.fetchAgentHistory=async()=>({entries:[
+      {...f.e,agent:{...f.a,id:'c1',cwd:f.directory},project:{...f.e.project,checkout:{cwd:f.directory}}},
+      {...f.e,agent:{...f.a,id:'c2',cwd:dir2},project:{...f.e.project,checkout:{cwd:dir2}}},
+    ],pageInfo:{}});
+    await f.host.directory(true);
+    for(const [provider,modelId,featureId] of [['omp','default-m','fast_mode'],['antigravity','gemini-4-neon','auto_accept']]){
+      f.host.catalogs.clear();
+      const gate=Promise.withResolvers(),started=Promise.withResolvers();
+      f.client.listAvailableProviders=async()=>({providers:[{provider,available:true}]});
+      f.client.listProviderModels=async()=>({models:[{provider,id:modelId,label:modelId,isDefault:true}]});
+      f.client.listProviderFeatures=async({cwd})=>{
+        if(cwd===f.directory){
+          started.resolve();
+          await gate.promise;
+          return {error:`${provider} broken in dir1`};
+        }
+        return {features:[{id:featureId,type:'toggle',label:featureId,value:false}]};
+      };
+      const listPromise=f.host.request('models.list',{cwd:f.directory});
+      await started.promise;
+      const cfg=await f.host.config(provider,dir2,{model:`${provider}:${modelId}`,modelSettings:{[`paseo.${featureId}`]:'true'}});
+      assert.deepEqual(cfg.featureValues,{[featureId]:true});
+      gate.resolve();
+      const listRes=(await listPromise).result;
+      assert.equal(listRes.errors[provider],undefined);
+      // B's populated positive cache survives A's delayed failure.
+      const cached=await f.host.features(provider,dir2,modelId);
+      assert.deepEqual(cached.map(feat=>feat.id),[featureId]);
+    }
+  }finally{f.close();}
+});
+
+test('models.list bounds concurrency and preserves model catalog if feature budget expires',async()=>{
+  const f=fixture();
+  try{
+    await f.host.directory(true);
+    let inFlight=0,maxInFlight=0,featureCalls=0;
+    f.client.listAvailableProviders=async()=>({providers:[{provider:'claude',available:true}]});
+    f.client.listProviderModels=async()=>({models:Array.from({length:6},(_,i)=>({provider:'claude',id:`m-${i}`,label:`M${i}`}))});
+    f.client.listProviderFeatures=async({model})=>{
+      featureCalls++;inFlight++;maxInFlight=Math.max(maxInFlight,inFlight);
+      await new Promise(r=>setTimeout(r,10));
+      inFlight--;
+      return {features:[{id:`feat_${model}`,type:'toggle',label:model,value:false}]};
+    };
+    const res=(await f.host.request('models.list',{cwd:'/fixture'})).result;
+    assert.equal(featureCalls,6);
+    assert.ok(maxInFlight<=2,`expected concurrency <= 2, got ${maxInFlight}`);
+    assert.deepEqual(res.models.claude.map(m=>m.settings[0]?.id),['paseo.feat_m-0','paseo.feat_m-1','paseo.feat_m-2','paseo.feat_m-3','paseo.feat_m-4','paseo.feat_m-5']);
+
+    // Simulate slow feature probes exceeding COLD_PROVIDER_TIMEOUT_MS using Date.now stub:
+    // catalog stays intact and remaining probes are not dispatched past deadline.
+    f.host.catalogs.clear();
+    let slowCalls=0;
+    const realNow=Date.now;
+    let fakeNow=realNow();
+    Date.now=()=>fakeNow;
+    try{
+      f.client.listProviderModels=async()=>({models:Array.from({length:6},(_,i)=>({provider:'claude',id:`slow-${i}`,label:`Slow ${i}`}))});
+      f.client.listProviderFeatures=async()=>{
+        slowCalls++;
+        fakeNow+=5000;
+        return {features:[{id:'x',type:'toggle',label:'X',value:false}]};
+      };
+      const timedRes=(await f.host.request('models.list',{cwd:'/fixture'})).result;
+      assert.equal(timedRes.errors.claude,undefined);
+      assert.equal(timedRes.models.claude.length,6);
+      assert.ok(slowCalls<6,`expected remaining probes to stop after budget, got ${slowCalls}`);
+    }finally{
+      Date.now=realNow;
+    }
+  }finally{f.close();}
+});

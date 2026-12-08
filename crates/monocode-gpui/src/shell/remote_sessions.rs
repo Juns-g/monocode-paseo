@@ -1,6 +1,19 @@
 //! Project indexes are fetched on workers; opening a row materializes the chat.
 use super::*;
 
+fn session_summary_changed(a: &Session, b: &Session) -> bool {
+    a.id != b.id
+        || a.title != b.title
+        || a.provider != b.provider
+        || a.cwd != b.cwd
+        || a.provider_id != b.provider_id
+        || a.has_messages != b.has_messages
+        || a.updated_at != b.updated_at
+        || a.archived != b.archived
+        || a.pinned != b.pinned
+        || a.work_item != b.work_item
+}
+
 impl Shell {
     /// Host-reported running/waiting state drives the marks without a live view.
     pub(super) fn apply_remote_mark(
@@ -193,8 +206,10 @@ impl Shell {
                             if let Some(view) = this.sessions.get(&id) {
                                 view.update(cx, |view, cx| {
                                     if !view.busy {
-                                        view.summary = summary.clone();
-                                        cx.notify();
+                                        if session_summary_changed(&view.summary, &summary) {
+                                            view.summary = summary.clone();
+                                            cx.notify();
+                                        }
                                     } else if view.summary.title != summary.title {
                                         // A running turn owns the rest; a host title is metadata.
                                         view.summary.title = summary.title.clone();
