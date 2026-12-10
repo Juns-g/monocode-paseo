@@ -2807,7 +2807,7 @@ test('archiveIfIdle checks the live agent and the full labeled child directory b
     assert.equal(queries.length,0);
     f.client.fetchAgent=async id=>({agent:{...f.a,id}});
     assert.deepEqual(await archive(),{archived:false,reason:'has_active_children'});
-    assert.deepEqual(queries[0].filter,{includeArchived:false,labels:{'paseo.parent-agent-id':'a'}});
+    assert.deepEqual(queries[0].filter,{includeArchived:false,includeBackground:true,labels:{'paseo.parent-agent-id':'a'}});
     assert.deepEqual(archives,[]);
     child={...child,archivedAt:f.a.updatedAt};
     assert.deepEqual(await archive(),{archived:true,sessionId:'a'});
