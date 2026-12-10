@@ -1,10 +1,11 @@
-// Image attachments for the Paseo adapter. Paseo's daemon takes inline base64 images on send;
-// this store implements the Host chunk-upload protocol (host/attachments.ts) in front of it and
-// remembers which uploads belong to which message so the transcript keeps its thumbnails.
+// Paseo attachments use the Host chunk-upload protocol (host/attachments.ts).
+// Keep the references bound to their messages for transcript rendering.
+import {isUtf8} from 'node:buffer';
 import {closeSync,existsSync,mkdirSync,openSync,readFileSync,readSync,renameSync,statSync,writeFileSync,writeSync} from 'node:fs';
 import {join} from 'node:path';
 
 export const MAX_ATTACHMENT_BYTES=20*1024*1024;
+const MAX_TEXT_ATTACHMENT_BYTES=2*1024*1024;
 export const MAX_ATTACHMENTS_PER_SEND=20;
 export const MAX_CHUNK_BYTES=512*1024;
 const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -54,26 +55,35 @@ export class AttachmentStore {
       return {offset:offset+bytes.length};
     }finally{closeSync(fd);}
   }
-  // Validates every reference and returns normalized refs plus the daemon's {data,mimeType} images.
   prepareSend(value) {
-    if(value===undefined||value===null||(Array.isArray(value)&&value.length===0))return {refs:[],images:[]};
+    if(value==null)value=[];
     if(!Array.isArray(value)||value.length>MAX_ATTACHMENTS_PER_SEND)throw Error('Invalid attachments');
-    const refs=[],images=[];let total=0;
+    const refs=[],images=[],textAttachments=[];let total=0;
     for(const entry of value){
       if(!plain(entry)||typeof entry.id!=='string'||!UUID_RE.test(entry.id)||typeof entry.name!=='string'||!entry.name.trim()||entry.name.length>255
         ||!Number.isSafeInteger(entry.size)||entry.size<1||entry.size>MAX_ATTACHMENT_BYTES)throw Error('Invalid attachment');
-      if(entry.kind!=='image'||!ALLOWED_IMAGE_MIMES.has(entry.mimeType))throw Error('此适配层目前仅支持图片附件（PNG、JPEG、WebP、GIF）；其他文件请在 Paseo 发送。');
+      const isText=entry.kind==='text';
+      if(!(isText?entry.mimeType==='text/plain':entry.kind==='image'&&ALLOWED_IMAGE_MIMES.has(entry.mimeType)))
+        throw Error('此适配层仅支持图片（PNG、JPEG、WebP、GIF）与纯文本附件；其他文件请在 Paseo 发送。');
+      if(isText&&entry.size>MAX_TEXT_ATTACHMENT_BYTES)throw Error('单个文本附件不能超过 2 MB。');
       total+=entry.size;
-      if(total>MAX_ATTACHMENT_BYTES)throw Error('图片附件总大小超过 20 MB 限制。');
+      if(total>MAX_ATTACHMENT_BYTES)throw Error('附件总大小超过 20 MB 限制。');
       const path=this.pathFor(entry.id);
       let actual=-1;try{actual=statSync(path).size;}catch(e){if(e.code!=='ENOENT')throw e;}
       if(actual!==entry.size)throw Error(`Attachment ${entry.name} is incomplete`);
       const data=readFileSync(path);
-      if(!matchesImageMagic(data,entry.mimeType))throw Error('图片文件内容与声明的格式不匹配，无法发送。');
-      refs.push({id:entry.id,name:entry.name,mimeType:entry.mimeType,kind:'image',size:entry.size});
-      images.push({data:data.toString('base64'),mimeType:entry.mimeType});
+      const {id,name,mimeType,kind,size}=entry;
+      const context=isText&&entry.contextKind==='chat_history'?{contextKind:'chat_history'}:{};
+      if(isText){
+        if(!isUtf8(data))throw Error('文本附件必须使用有效的 UTF-8 编码。');
+        textAttachments.push({type:'text',mimeType,title:name,text:data.toString('utf8'),...context});
+      }else{
+        if(!matchesImageMagic(data,mimeType))throw Error('图片文件内容与声明的格式不匹配，无法发送。');
+        images.push({data:data.toString('base64'),mimeType});
+      }
+      refs.push({id,name,mimeType,kind,size,...context});
     }
-    return {refs,images};
+    return {refs,images,textAttachments};
   }
   // Streams validated image refs sequentially via Paseo 0.18+'s chunked file.upload.request
   // and tags each returned uploaded_file attachment with role="image" for native vision blocks.

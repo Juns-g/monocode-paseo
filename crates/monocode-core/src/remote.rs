@@ -462,6 +462,9 @@ fn supported_remote_method(method: &str) -> bool {
             | "paseo.sideQuestion.start"
             | "paseo.sideQuestion.get"
             | "paseo.sideQuestion.cancel"
+            | "paseo.backgroundWork.list"
+            | "paseo.backgroundWork.stop"
+            | "paseo.forkContext"
             | "paseo.worktrees"
             | "paseo.readImage"
             | "paseo.descendants"
@@ -972,6 +975,9 @@ mod tests {
             "paseo.sideQuestion.start",
             "paseo.sideQuestion.get",
             "paseo.sideQuestion.cancel",
+            "paseo.backgroundWork.list",
+            "paseo.backgroundWork.stop",
+            "paseo.forkContext",
             "paseo.worktrees",
             "paseo.readImage",
             "paseo.descendants",
