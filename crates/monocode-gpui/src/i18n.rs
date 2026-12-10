@@ -93,6 +93,7 @@ mod tests {
         for (file, source) in [
             ("resource_pressure.rs", include_str!("resource_pressure.rs")),
             ("shell/actions.rs", include_str!("shell/actions.rs")),
+            ("shell/footer_status.rs", include_str!("shell/footer_status.rs")),
         ] {
             let code = source
                 .split("#[cfg(test)]\nmod tests")

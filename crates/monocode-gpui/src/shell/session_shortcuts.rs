@@ -21,6 +21,7 @@ impl Shell {
             || self.action_dialog.is_some()
             || self.background_dialog.is_some()
             || self.resources.read(cx).is_open()
+            || self.global_agents_open
             || self.review_focused
             || self.dock_focused(window, cx).is_some()
         {

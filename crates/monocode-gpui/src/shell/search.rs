@@ -1,6 +1,9 @@
 use super::*;
-use crate::search::{Event, SearchView, Sources};
-use monocode_core::search::Target;
+use crate::{
+    i18n::t,
+    search::{CommandItem, Event, SearchView, Sources},
+};
+use monocode_core::search::{Scope, Target};
 
 pub(super) struct Open {
     pub(super) view: Entity<SearchView>,
@@ -178,12 +181,40 @@ impl Shell {
         }
     }
     pub(super) fn open_app_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.workspace.preferences.search_panel
+            || crate::paseo_host::project_ui(&self.workspace.preferences);
+        self.open_search(panel, window, cx);
+    }
+    pub(super) fn open_app_search_with_query(
+        &mut self,
+        query: String,
+        literal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_page() {
+            self.close_app_search(window, cx);
+        }
+        self.open_search(true, window, cx);
+        let view = &self.app_search.as_ref().unwrap().view;
+        let len = query.len();
+        view.update(cx, |view, cx| {
+            if literal {
+                view.set_literal_query(query, cx);
+            } else {
+                view.restore_draft((query, Scope::All), cx);
+            }
+            view.input
+                .update(cx, |input, cx| input.select_range(0..len, cx));
+        });
+    }
+    fn open_search(&mut self, panel: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(search) = &self.app_search {
             window.focus(&search.view.focus_handle(cx), cx);
             return;
         }
-        let panel = self.workspace.preferences.search_panel;
         self.close_menu(cx);
+        self.global_agents_open = false;
         if panel {
             if self.quick_open.is_some() {
                 self.close_quick_open(window, cx);
@@ -253,6 +284,7 @@ impl Shell {
                     live,
                     projects,
                     recent,
+                    commands: self.search_commands(cx),
                     classic: self.workspace.boxy_layout(),
                     panel,
                     logos: self
@@ -273,6 +305,10 @@ impl Shell {
             window,
             |this, _, event: &Event, window, cx| match event {
                 Event::Close => this.close_app_search(window, cx),
+                Event::RunCommand(id) => {
+                    this.close_app_search(window, cx);
+                    this.run_search_command(id, window, cx);
+                }
                 Event::Open(target, query) => {
                     this.close_app_search(window, cx);
                     match target {
@@ -323,6 +359,148 @@ impl Shell {
         self.persist(cx);
         self.invalidate_chrome(cx);
         cx.notify();
+    }
+    fn search_commands(&self, cx: &App) -> Vec<CommandItem> {
+        let paseo = crate::paseo_host::project_ui(&self.workspace.preferences);
+        let (counts, _) = self.global_agent_entries(cx);
+        #[rustfmt::skip]
+        let entries = [
+            ("new-chat", "New chat", "conversation session 新建对话 新建会话", Some("⌘N"), "plus"),
+            ("switch-model", "Switch Model…", "provider 模型 切换模型", Some("⌘."), "sparkles"),
+            ("global-agents", "Global agents", "active pending 全局 智能体 待处理", None, "bot"),
+            ("find-in-conversation", "Find in conversation", "find search 查找 搜索 对话", Some("⌘F"), "search"),
+            ("toggle-sidebar", "Toggle Sidebar", "sidebar 侧边栏", Some("⌘B"), "panel-left"),
+            ("toggle-panel", "Toggle files and changes", "panel git diff 文件 改动 变更 面板", Some("⌘⇧B"), "panel-right"),
+            ("toggle-terminal", "Toggle Terminal", "terminal shell 终端", Some("⌘J"), "terminal"),
+            ("split-right", "Split right", "split pane 分屏 拆分 向右", Some("⌘D"), "panel-right"),
+            ("split-down", "Split down", "split pane 分屏 拆分 向下", Some("⌘⇧D"), "panel-bottom"),
+            ("close-other-tabs", "Close Other Tabs", "close tabs 关闭 标签页", Some("⌘⌥T"), "close"),
+            ("archive-chat", "Archive conversation", "archive chat 归档 对话", Some("⌘⇧A"), "archive"),
+            ("toggle-sounds", "Toggle sounds", "sound mute audio 声音 静音 提示音", None, "bell-off"),
+            ("toggle-footer-actions", "Show footer actions", "footer actions 底栏 快捷命令", None, "zap"),
+            ("refresh-usage", "Refresh usage", "usage quota refresh 用量 配额 刷新", None, "gauge"),
+            ("refresh-hosts", "Refresh hosts", "host server refresh 宿主机 主机 刷新", None, "refresh-cw"),
+            ("open-settings", "Open settings", "preferences 打开设置 偏好设置", Some("⌘,"), "settings"),
+            ("switch-layout", "Switch workspace layout", "layout classic focused 布局 工作区", Some("⌘⇧L"), "dashboard"),
+            ("switch-workspace-style", "Switch rounded or boxy workspace", "layout style 圆角 方角 工作区 样式", Some("⌘⌥L"), "app-window"),
+        ];
+        let mut commands: Vec<_> = entries
+            .into_iter()
+            .filter(|(id, ..)| paseo || *id != "refresh-hosts")
+            .map(|(id, label, keywords, shortcut, icon)| CommandItem {
+                id: id.into(),
+                label: t(label),
+                keywords: format!("{label} {keywords}"),
+                shortcut: shortcut.map(str::to_owned),
+                icon,
+                command_only: matches!(id, "archive-chat" | "close-other-tabs"),
+                detail: match id {
+                    "global-agents" if counts.total() > 0 => Some(format!(
+                        "{} {} · {} {}",
+                        counts.working,
+                        t("Working"),
+                        counts.pending(),
+                        t("Pending"),
+                    )),
+                    "toggle-sounds" => Some(t(if self.workspace.preferences.sounds {
+                        "On"
+                    } else {
+                        "Off"
+                    })),
+                    "toggle-footer-actions" => Some(t(
+                        if self.workspace.preferences.show_footer_actions {
+                            "On"
+                        } else {
+                            "Off"
+                        },
+                    )),
+                    _ => None,
+                },
+            })
+            .collect();
+        if paseo {
+            commands.extend(self.paseo_hosts().into_iter().filter_map(|host| {
+                let server_id = host.server_id.filter(|id| host.enabled && !id.is_empty())?;
+                let name = if !host.is_remote && host.label == "Local Mac" {
+                    t("Local Mac")
+                } else {
+                    host.label
+                };
+                let status = match host.status.as_str() {
+                    _ if !host.is_remote => "Local",
+                    _ if self.paseo_connecting_host.as_deref() == Some(server_id.as_str()) => {
+                        "Connecting…"
+                    }
+                    "connecting" => "Connecting…",
+                    _ if host.connected => "Connected",
+                    "online" => "Online",
+                    _ => "Offline",
+                };
+                Some(CommandItem {
+                    id: format!("host:{server_id}"),
+                    label: t("Switch host: {name}").replace("{name}", &name),
+                    keywords: format!("switch host server 宿主机 主机 切换 {server_id}"),
+                    shortcut: None,
+                    icon: "globe",
+                    command_only: false,
+                    detail: Some(t(status)),
+                })
+            }));
+        }
+        commands
+    }
+    fn run_search_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let dispatch = |action: Box<dyn gpui::Action>, window: &mut Window, cx: &mut Context<Self>| {
+            let focus = self.focus.clone();
+            window.defer(cx, move |window, cx| {
+                focus.dispatch_action(action.as_ref(), window, cx);
+            });
+        };
+        match id {
+            "new-chat" => self.new_chat(cx),
+            "switch-model" => dispatch(Box::new(SwitchModel), window, cx),
+            "global-agents" => {
+                if self.settings.is_some() {
+                    self.close_settings(window, cx);
+                }
+                if self.app_view_open() {
+                    self.close_app_view(window, cx);
+                }
+                self.global_agents_open = true;
+                cx.notify();
+            }
+            "find-in-conversation" => self.open_conversation_find(window, cx),
+            "toggle-sidebar" => dispatch(Box::new(ToggleSidebar), window, cx),
+            "toggle-panel" => dispatch(Box::new(ToggleRightPanel), window, cx),
+            "toggle-terminal" => dispatch(Box::new(ToggleTerminal), window, cx),
+            "split-right" => dispatch(Box::new(SplitRight), window, cx),
+            "split-down" => dispatch(Box::new(SplitDown), window, cx),
+            "close-other-tabs" => dispatch(Box::new(CloseOtherTabs), window, cx),
+            "archive-chat" => {
+                self.archive_active_session(window, cx);
+                self.archive_shortcut_held = false;
+            }
+            "toggle-sounds" | "toggle-footer-actions" => {
+                let prefs = &mut self.workspace.preferences;
+                if id == "toggle-sounds" {
+                    prefs.sounds = !prefs.sounds;
+                } else {
+                    prefs.show_footer_actions = !prefs.show_footer_actions;
+                }
+                self.sync_settings(cx);
+                self.persist(cx);
+                cx.notify();
+            }
+            "refresh-usage" => self.usage_footer.update(cx, |f, cx| f.refresh(true, cx)),
+            "refresh-hosts" => self.refresh_paseo_hosts(cx),
+            "open-settings" => dispatch(Box::new(OpenSettings), window, cx),
+            "switch-layout" => dispatch(Box::new(ToggleLayout), window, cx),
+            "switch-workspace-style" => dispatch(Box::new(ToggleWorkspaceStyle), window, cx),
+            _ if let Some(server_id) = id.strip_prefix("host:") => {
+                self.switch_paseo_host(server_id.to_owned(), None, window, cx);
+            }
+            _ => {}
+        }
     }
     fn open_search_session(
         &mut self,
@@ -585,6 +763,141 @@ mod tests {
                 shell.open_app_search(w, cx);
                 assert!(shell.search_page());
                 assert_eq!(shell.active_title_tab(cx), Some(TitleTab::Search));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn paseo_command_center_prefills_and_runs_commands(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            input::bind(cx);
+            super::super::bind_keys(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (window, first, _) = crate::shell::tests::window(cx);
+        let project = "remote://cmdk-local/work/project";
+        window
+            .update(cx, |shell, w, cx| {
+                use serde_json::json;
+                assert!(!shell.workspace.preferences.search_panel);
+                shell.workspace.add_project(project);
+                shell.remote_details.insert(first, json!({"bucket": "running"}));
+                shell.workspace.preferences.extra.extend([
+                    (crate::paseo_host::PROJECT_SELECTION.into(), json!({})),
+                    ("paseo_environment".into(), json!("cmdk-local")),
+                    (crate::paseo_host::PASEO_HOSTS.into(), json!([
+                        {"serverId": "cmdk-local", "enabled": true, "label": "Test host"},
+                        {"serverId": "disabled", "enabled": false}
+                    ])),
+                ]);
+                let commands = shell.search_commands(cx);
+                assert!(commands
+                    .iter()
+                    .any(|cmd| cmd.id == "global-agents" && cmd.detail.is_some()));
+                assert!(!commands.iter().any(|cmd| cmd.id == "host:disabled"));
+                shell.open_app_search(w, cx);
+                assert!(shell.app_search.as_ref().unwrap().panel);
+                assert!(!shell.visible_tabs(cx).contains(&TitleTab::Search));
+                shell.close_app_search(w, cx);
+                shell.open_app_search_with_query("Replace me".into(), false, w, cx);
+                let search = shell.app_search.as_ref().unwrap();
+                assert!(search.panel && search.view.focus_handle(cx).is_focused(w));
+                assert_eq!(search.view.read(cx).draft(cx).0, "Replace me");
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_input(window.into(), "global agents");
+        cx.simulate_keystrokes(window.into(), "enter");
+        let original_sounds = window
+            .update(cx, |shell, w, cx| {
+                assert!(shell.global_agents_open && shell.app_search.is_none());
+                shell.open_app_search_with_query("静音".into(), false, w, cx);
+                shell.workspace.preferences.sounds
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "enter");
+        window
+            .update(cx, |shell, w, cx| {
+                assert_ne!(shell.workspace.preferences.sounds, original_sounds);
+                shell.open_app_search_with_query("> cmdk-local".into(), false, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "enter");
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.app_search.is_none());
+                assert_eq!(shell.workspace.project, project);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn command_center_and_conversation_find_bridge_both_directions(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            input::bind(cx);
+            super::super::bind_keys(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (window, first, _) = crate::shell::tests::window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.preferences.search_panel = true;
+                shell.open(first, w, cx);
+                shell.open_app_search_with_query("> find in conversation".into(), false, w, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("conversation-find-bar").is_some());
+        visual.simulate_input("> TODO");
+        visual.run_until_parked();
+        let global = visual.debug_bounds("conversation-find-global").unwrap();
+        visual.simulate_click(global.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("conversation-find-bar").is_none());
+        window
+            .update(visual, |shell, _, cx| {
+                let search = shell.app_search.as_ref().expect("global search opened");
+                assert!(search.panel);
+                assert_eq!(search.view.read(cx).draft(cx).0, "> TODO");
+                // Literal query from Cmd+F does NOT enter command-only mode.
+                assert!(!search.view.read(cx).is_command_mode());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn full_page_search_runs_workspace_command_without_dropping_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            input::bind(cx);
+            super::super::bind_keys(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (window, first, _) = crate::shell::tests::window(cx);
+        let before = window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.preferences.search_panel = false;
+                shell.open(first, w, cx);
+                let visible = shell.workspace.sidebar_visible;
+                shell.open_app_search(w, cx);
+                assert!(!shell.app_search.as_ref().unwrap().panel);
+                visible
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.simulate_input("> toggle sidebar");
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert!(shell.app_search.is_none());
+                assert_ne!(shell.workspace.sidebar_visible, before);
             })
             .unwrap();
     }

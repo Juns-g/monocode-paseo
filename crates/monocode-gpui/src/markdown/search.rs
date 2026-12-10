@@ -31,9 +31,56 @@ pub(crate) fn row_text(row: &MarkdownRow) -> String {
     }
 }
 pub(crate) fn mark_row(row: &mut MarkdownRow, query: &str, current: bool) {
+    mark_row_with(row, query.into(), current);
+}
+
+impl MarkdownRow {
+    pub(crate) fn matches_text(&self, matches: impl Fn(&str) -> bool) -> bool {
+        match &self.part {
+            Part::Table { cells, .. } => cells.iter().flatten().any(|runs| {
+                matches(&runs.iter().map(|run| run.text.as_str()).collect::<String>())
+            }),
+            _ => matches(&row_text(self)),
+        }
+    }
+
+    pub(crate) fn mark_exact(&mut self, query: &str, current: bool) {
+        mark_row_with(self, (query, true).into(), current);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LiteralQuery<'a>(&'a str, bool);
+
+impl<'a> From<&'a str> for LiteralQuery<'a> {
+    fn from(query: &'a str) -> Self {
+        Self(query, false)
+    }
+}
+
+impl<'a> From<(&'a str, bool)> for LiteralQuery<'a> {
+    fn from((query, exact): (&'a str, bool)) -> Self {
+        Self(query, exact)
+    }
+}
+
+impl LiteralQuery<'_> {
+    fn ranges(self, text: &str) -> Vec<Range<usize>> {
+        match self {
+            Self("", _) => Vec::new(),
+            Self(query, true) => text
+                .match_indices(query)
+                .map(|(at, s)| at..at + s.len())
+                .collect(),
+            Self(query, false) => monocode_core::search::literal_ranges(text, query),
+        }
+    }
+}
+
+fn mark_row_with(row: &mut MarkdownRow, query: LiteralQuery<'_>, current: bool) {
     let mark = |runs: &mut Vec<InlineRun>| {
         let text = runs.iter().map(|r| r.text.as_str()).collect::<String>();
-        let matches = monocode_core::search::literal_ranges(&text, query);
+        let matches = query.ranges(&text);
         if matches.is_empty() {
             return;
         }
@@ -77,13 +124,13 @@ pub(crate) fn mark_row(row: &mut MarkdownRow, query: &str, current: bool) {
     }
 }
 /// Compose matches with syntax colours without overlapping shaped text runs.
-pub(crate) fn mark_styles(
+pub(crate) fn mark_styles<'a>(
     text: &str,
     styles: Vec<(Range<usize>, HighlightStyle)>,
-    query: &str,
+    query: impl Into<LiteralQuery<'a>>,
     current: bool,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let matches = monocode_core::search::literal_ranges(text, query);
+    let matches = query.into().ranges(text);
     if matches.is_empty() {
         return styles;
     }

@@ -811,37 +811,46 @@ impl Shell {
                 ),
             )
             .map(|d| {
-                let pressure = self.pressure_chip(cx);
-                let terminal = self.terminal_footer(cx);
-                let between = pressure.is_some() && terminal.is_some();
-                d.children(pressure)
-                    .when(between, |d| {
-                        d.child(
-                            super::terminal_dock::footer_separator()
-                                .mr(px(super::terminal_dock::FOOTER_GAP + 3.))
-                                .when(!self.workspace.boxy_layout(), |d| d.mb(px(2.))),
-                        )
-                    })
-                    .children(terminal)
+                let classic = self.workspace.boxy_layout();
+                let mut right: Vec<AnyElement> = Vec::new();
+                if let Some(pressure) = self.pressure_chip(cx) {
+                    right.push(pressure);
+                }
+                if let Some(agents) = self.footer_agents_chip(cx) {
+                    right.push(agents);
+                }
+                if let Some(hosts) = self.footer_hosts_chip(cx) {
+                    right.push(hosts);
+                }
+                if let Some(terminal) = self.terminal_footer(cx) {
+                    right.push(terminal);
+                }
+                if right.is_empty() {
+                    return d;
+                }
+                let mut group = div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(super::terminal_dock::FOOTER_GAP))
+                    .when(!classic, |g| g.mr(px(6.)).pb(px(2.)));
+                for (ix, item) in right.into_iter().enumerate() {
+                    if ix > 0 {
+                        group = group.child(super::terminal_dock::footer_separator());
+                    }
+                    group = group.child(item);
+                }
+                d.child(group)
             })
     }
-    /// ResourcePressureNotice's chip, just before the terminal controls.
+    /// ResourcePressureNotice's chip, just before the right-hand footer controls.
     fn pressure_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.resources.read(cx).chip_shown() {
             return None;
         }
-        let classic = self.workspace.boxy_layout();
-        // The terminal group sits one footer gap on; alone, the chip takes its inset margin.
-        let alone = self.app_view_open() || self.workspace.project.is_empty();
         Some(
             div()
                 .flex_shrink_0()
-                .map(|d| match (classic, alone) {
-                    (true, true) => d,
-                    (true, false) => d.mr(px(super::terminal_dock::FOOTER_GAP)),
-                    (false, true) => d.mr(px(6.)).pb(px(2.)),
-                    (false, false) => d.mr(px(super::terminal_dock::FOOTER_GAP)).pb(px(2.)),
-                })
                 .child(self.resources.clone())
                 .into_any_element(),
         )

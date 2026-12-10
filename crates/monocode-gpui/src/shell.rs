@@ -1,5 +1,6 @@
 mod accounts;
 mod actions;
+mod footer_status;
 mod app_commands;
 mod app_views;
 mod automation_runs;
@@ -112,6 +113,7 @@ actions!(
         PreviousTab,
         ToggleSidebar,
         FocusSearch,
+        FindInConversation,
         FocusPrompt,
         SearchFiles,
         FocusNext,
@@ -222,7 +224,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
     // Scoped to the shell, so the focused composer, menus and pickers outrank
     // these: GPUI ranks an unscoped binding above every context.
     let context = Some("Workspace");
+    crate::conversation::bind_find_keys(cx, modifier);
     cx.bind_keys([
+        KeyBinding::new(
+            &format!("{modifier}-f"),
+            FindInConversation,
+            Some("Workspace && !Terminal"),
+        ),
         KeyBinding::new(&format!("{modifier}-n"), NewCodex, context),
         KeyBinding::new(&format!("{modifier}-t"), NewCodex, context),
         KeyBinding::new(&format!("{modifier}-shift-n"), NewClaude, context),
@@ -497,6 +505,8 @@ pub(crate) enum MenuTarget {
     RunningTerminals,
     /// The footer Actions button's list of saved commands.
     Actions,
+    /// The footer host connection status menu.
+    FooterHosts,
     /// The title strip's new-tab button, when terminals open in the title bar.
     NewTab,
 }
@@ -809,6 +819,9 @@ pub(crate) struct Shell {
     link_dialog: Option<session_groups::LinkDialog>,
     action_dialog: Option<actions::ActionDialog>,
     actions_anchor: AnchorSlot,
+    footer_hosts_anchor: AnchorSlot,
+    footer_agents_anchor: AnchorSlot,
+    global_agents_open: bool,
     new_tab_anchor: AnchorSlot,
     /// The dock terminal each action last ran in, by project and action id.
     action_terminals: HashMap<(String, String), gpui::WeakEntity<Terminal>>,
@@ -922,6 +935,7 @@ pub(crate) struct Shell {
     pending_review: Option<(i64, crate::review::ReviewTab)>,
     /// A descendant/ancestor Paseo agent jump requested from a conversation card.
     pending_paseo_agent_open: Option<crate::conversation::OpenPaseoAgent>,
+    pending_conversation_search: Option<String>,
     #[cfg(test)]
     paseo_agent_opens: Vec<crate::conversation::OpenPaseoAgent>,
     opening_paseo_agent: bool,
@@ -1259,6 +1273,9 @@ impl Shell {
             link_dialog: None,
             action_dialog: None,
             actions_anchor: AnchorSlot::default(),
+            footer_hosts_anchor: AnchorSlot::default(),
+            footer_agents_anchor: AnchorSlot::default(),
+            global_agents_open: false,
             new_tab_anchor: AnchorSlot::default(),
             action_terminals: HashMap::new(),
             deleting: HashSet::new(),
@@ -1351,6 +1368,7 @@ impl Shell {
             review_slide: None,
             pending_review: None,
             pending_paseo_agent_open: None,
+            pending_conversation_search: None,
             #[cfg(test)]
             paseo_agent_opens: Vec::new(),
             opening_paseo_agent: false,
@@ -1665,6 +1683,10 @@ impl Shell {
                 }
             }));
         self.observe_orchestration(&view, id, cx);
+        self.observations.push(cx.subscribe(&view, |this, _, event: &crate::conversation::OpenGlobalSearch, cx| {
+            this.pending_conversation_search = Some(event.0.clone());
+            cx.notify();
+        }));
         self.observe_session_folders(&view, id, cx);
         self.sessions.insert(id, view);
         if !self.order.contains(&id) {
@@ -4509,6 +4531,24 @@ impl Shell {
             window.focus(&self.focus, cx);
         }
     }
+    pub(super) fn open_conversation_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.app_view_open()
+            && self.settings.is_none()
+            && self.app_search.is_none()
+            && self.quick_open.is_none()
+            && !self.mono_active(cx)
+            && self.dock_focused(window, cx).is_none()
+            && !self
+                .active_review(cx)
+                .is_some_and(|r| r.read(cx).state.chat_hidden)
+            && let Some(pane) = self.workspace.active
+            && !self.workspace.terminal_panes.contains_key(&pane)
+            && let Some(view) = self.sessions.get(&self.workspace.session_for_pane(pane))
+        {
+            view.update(cx, |view, cx| view.open_find(window, cx));
+        }
+    }
+
     pub(crate) fn open(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.open_with(id, false, window, cx);
     }
@@ -5075,14 +5115,15 @@ impl Shell {
                         crate::paseo_host::PASEO_HOSTS.into(),
                         serde_json::to_value(&hosts).unwrap_or_default(),
                     );
-                    if this
+                    if let Some(target) = this
                         .menu
                         .as_ref()
-                        .is_some_and(|m| m.target == MenuTarget::Header)
+                        .map(|m| m.target.clone())
+                        .filter(|t| matches!(t, MenuTarget::Header | MenuTarget::FooterHosts))
                     {
                         let mut new_events = Vec::new();
                         let (_, items, _, _) =
-                            this.menu_items(&MenuTarget::Header, &mut new_events, window, cx);
+                            this.menu_items(&target, &mut new_events, window, cx);
                         if let Some(open) = &mut this.menu {
                             open._events = new_events;
                             open.menu
@@ -6382,14 +6423,15 @@ impl Shell {
                 cx.notify();
             }),
         );
-        let is_header = target == MenuTarget::Header;
+        let refresh_hosts = matches!(target, MenuTarget::Header | MenuTarget::FooterHosts);
+        self.global_agents_open = false;
         self.menu = Some(ShellMenu {
             target,
             anchor,
             menu,
             _events: events,
         });
-        if is_header {
+        if refresh_hosts {
             self.refresh_paseo_hosts(cx);
         }
         self.invalidate_chrome(cx);
@@ -6420,6 +6462,12 @@ impl Shell {
                 "Actions".into(),
                 self.actions_menu(),
                 200.,
+                MenuStyle::Explorer,
+            ),
+            MenuTarget::FooterHosts => (
+                crate::i18n::t("Hosts").into(),
+                self.footer_hosts_menu_items(),
+                240.,
                 MenuStyle::Explorer,
             ),
             MenuTarget::NewTab => (
@@ -6886,6 +6934,7 @@ impl Shell {
             MenuTarget::TerminalTab(ix) => self.run_terminal_tab_menu(ix, action, window, cx),
             MenuTarget::RunningTerminals => self.run_running_terminals_menu(action, window, cx),
             MenuTarget::Actions => self.run_actions_menu(action, window, cx),
+            MenuTarget::FooterHosts => self.run_footer_hosts_menu(action, window, cx),
             MenuTarget::NewTab => match action {
                 "terminal" => self.new_title_terminal(window, cx),
                 _ => self.new_chat(cx),
@@ -10843,6 +10892,9 @@ impl Render for Shell {
         if let Some(target) = self.pending_paseo_agent_open.take() {
             self.open_paseo_agent(target, window, cx);
         }
+        if let Some(query) = self.pending_conversation_search.take() {
+            self.open_app_search_with_query(query, true, window, cx);
+        }
         // Native fullscreen transitions resize the window, which redraws it.
         self.fullscreen = window.is_fullscreen();
         self.window_controls = corner_controls_width(window);
@@ -11169,6 +11221,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.open_quick_open(true, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &FindInConversation, w, cx| this.open_conversation_find(w, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(crate::settings::Section::General, window, cx)
             }))
@@ -11567,6 +11620,9 @@ impl Render for Shell {
                     .when(open.target == MenuTarget::Actions, |p| {
                         p.side(Side::Top).align(crate::popover::Align::End)
                     })
+                    .when(open.target == MenuTarget::FooterHosts, |p| {
+                        p.side(Side::Top).align(crate::popover::Align::End)
+                    })
                     .when(open.target == MenuTarget::RunningTerminals, |p| {
                         p.side(Side::Top).align(crate::popover::Align::End)
                     })
@@ -11581,6 +11637,7 @@ impl Render for Shell {
             .children(self.remote_project_modal(window, cx))
             .children(self.notice_modals(window, cx))
             .children(self.folder_picker_popover(window, cx))
+            .children(self.global_agents_popover(window, cx))
             .children(crate::accounts::get(cx))
             .children(
                 self.settings
@@ -12096,6 +12153,8 @@ mod tests {
                     shell.terminals[&project][0].read(cx).cwd,
                     dir.as_path().canonicalize().unwrap().to_str().unwrap()
                 );
+                assert!(shell.actions_button(cx).is_none());
+                shell.workspace.preferences.show_footer_actions = true;
                 assert!(shell.actions_button(cx).is_some());
                 let action = crate::workspace::ProjectAction {
                     id: "synthetic-action".into(),

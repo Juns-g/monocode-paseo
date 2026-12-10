@@ -162,6 +162,9 @@ impl Shell {
 
     /// The footer's split button: run the current action, or pick another.
     pub(super) fn actions_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.workspace.preferences.show_footer_actions {
+            return None;
+        }
         if self.workspace.project.starts_with("remote://") && self.allowed_terminal_cwd(cx).is_err()
         {
             return None;

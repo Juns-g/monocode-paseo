@@ -24,6 +24,12 @@ pub(crate) const BINDINGS: &[Binding] = &[
         when: "Always",
         fixed: false,
     },
+    Binding {
+        command: "App: Find in Conversation",
+        keys: "⌘F",
+        when: "Active chat or session",
+        fixed: false,
+    },
     #[cfg(target_os = "macos")]
     Binding {
         command: "App: Focus Prompt",

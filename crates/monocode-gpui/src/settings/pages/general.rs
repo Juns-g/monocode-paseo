@@ -172,6 +172,20 @@ impl SettingsView {
             )],
         ));
         workspace.push(self.row(
+            Some("show-footer-actions"),
+            false,
+            crate::i18n::t("Show footer actions"),
+            Some(crate::i18n::t("Show the quick Actions command button in the bottom bar.").into()),
+            vec![self.toggle(
+                "show-footer-actions",
+                "Show footer actions",
+                p.show_footer_actions,
+                false,
+                cx,
+                |this, on, cx| this.update(cx, |p| p.show_footer_actions = on),
+            )],
+        ));
+        workspace.push(self.row(
             Some("action-opens-terminal"),
             false,
             crate::i18n::t("Show terminal for actions"),

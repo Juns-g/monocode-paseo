@@ -1,6 +1,6 @@
-//! Global search, as the original full page (SearchView.tsx) or, when the
-//! `search_panel` preference is on, a floating command panel.
+//! Global search and commands in the original full page or a floating panel.
 use crate::{
+    i18n::t,
     input::{self, Input},
     runtime::{Database, locked},
     theme::*,
@@ -26,7 +26,17 @@ use std::{
 
 pub(crate) enum Event {
     Open(Target, String),
+    RunCommand(String),
     Close,
+}
+pub(crate) struct CommandItem {
+    pub id: String,
+    pub label: String,
+    pub keywords: String,
+    pub shortcut: Option<String>,
+    pub icon: &'static str,
+    pub detail: Option<String>,
+    pub command_only: bool,
 }
 #[derive(Default)]
 pub(crate) struct Sources {
@@ -35,6 +45,7 @@ pub(crate) struct Sources {
     pub projects: Vec<String>,
     pub recent: Vec<String>,
     pub logos: HashMap<String, String>,
+    pub commands: Vec<CommandItem>,
     pub classic: bool,
     pub panel: bool,
 }
@@ -47,6 +58,8 @@ pub(crate) struct SearchView {
     projects: Vec<String>,
     recent: Vec<String>,
     logos: HashMap<String, String>,
+    commands: Vec<CommandItem>,
+    command_hits: Vec<usize>,
     classic: bool,
     original_header: Option<f32>,
     /// Floating command panel; otherwise the original full page.
@@ -54,6 +67,7 @@ pub(crate) struct SearchView {
     files: Vec<monocode_core::files::ProjectFile>,
     scope: Scope,
     query: String,
+    literal_for: Option<String>,
     hits: Vec<Hit>,
     remote: Vec<Hit>,
     local: Vec<Hit>,
@@ -93,13 +107,20 @@ impl SearchView {
     ) -> Self {
         let input = cx.new(|cx| {
             if sources.panel {
-                Input::command_field("Search", "Search conversations, files, projects…", cx)
+                Input::command_field(
+                    t("Search"),
+                    t("Search conversations, files, projects, or > commands…"),
+                    cx,
+                )
             } else {
-                Input::field("Search", "Search everything...", content(0.4), cx)
+                Input::field(t("Search"), t("Search everything..."), content(0.4), cx)
             }
         });
         let changed = cx.subscribe(&input, |this, _, _: &input::Changed, cx| {
             this.query = this.input.read(cx).content.trim().to_owned();
+            if this.literal_for.as_deref() != Some(this.query.as_str()) {
+                this.literal_for = None;
+            }
             this.active = 0;
             this.refresh(cx);
         });
@@ -128,12 +149,15 @@ impl SearchView {
             projects: sources.projects,
             recent: sources.recent,
             logos: sources.logos,
+            commands: sources.commands,
+            command_hits: vec![],
             classic: sources.classic,
             original_header: None,
             panel: sources.panel,
             files: vec![],
             scope: Scope::All,
             query: String::new(),
+            literal_for: None,
             hits: vec![],
             remote: vec![],
             local: vec![],
@@ -152,8 +176,9 @@ impl SearchView {
             debounce: None,
             _changed: changed,
         };
-        // Recent conversations show at once; recent files join once listed.
+        // Commands and recent conversations show at once; recent files join once listed.
         if view.panel {
+            view.command_hits = view.match_commands();
             view.hits = view.suggestions();
         }
         view
@@ -175,9 +200,20 @@ impl SearchView {
         (self.input.read(cx).content.to_string(), self.scope)
     }
     pub(crate) fn restore_draft(&mut self, draft: (String, Scope), cx: &mut Context<Self>) {
+        self.literal_for = None;
         self.scope = draft.1;
         self.input
             .update(cx, |input, cx| input.set_text(draft.0, cx));
+    }
+    pub(crate) fn set_literal_query(&mut self, query: String, cx: &mut Context<Self>) {
+        let trimmed = query.trim().to_owned();
+        self.scope = Scope::All;
+        self.literal_for = Some(trimmed.clone());
+        self.input
+            .update(cx, |input, cx| input.set_text(query, cx));
+        self.query = trimmed;
+        self.active = 0;
+        self.refresh(cx);
     }
     pub(crate) fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         self.scope = scope;
@@ -203,7 +239,11 @@ impl SearchView {
         }
     }
     fn refresh_live(&mut self, cx: &mut Context<Self>) {
-        if self.query.is_empty() || !self.scope.sessions() || self.live_task.is_some() {
+        if self.query.is_empty()
+            || self.query.starts_with('>')
+            || !self.scope.sessions()
+            || self.live_task.is_some()
+        {
             return;
         }
         let check = self.cancel.clone();
@@ -246,8 +286,70 @@ impl SearchView {
             });
         }));
     }
+    #[cfg(test)]
+    pub(crate) fn is_command_mode(&self) -> bool {
+        self.command_mode()
+    }
+    fn command_mode(&self) -> bool {
+        self.literal_for.is_none() && self.scope == Scope::All && self.query.starts_with('>')
+    }
+    fn commands_first(&self) -> bool {
+        self.command_mode() || self.query.is_empty() || self.hits.is_empty()
+    }
+    fn match_commands(&self) -> Vec<usize> {
+        let command_only = self.command_mode();
+        let (query, limit) = if command_only {
+            (
+                self.query.strip_prefix('>').unwrap_or("").trim(),
+                usize::MAX,
+            )
+        } else if self.literal_for.is_none()
+            && self.scope == Scope::All
+            && (self.panel || !self.query.is_empty())
+        {
+            (self.query.as_str(), 6)
+        } else {
+            return vec![];
+        };
+        let query = query.to_lowercase();
+        self.commands
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| {
+                (command_only || !command.command_only)
+                    && (query.is_empty()
+                        || [&command.label, &command.keywords]
+                            .into_iter()
+                            .chain(command.detail.as_ref())
+                            .any(|text| text.to_lowercase().contains(&query)))
+            })
+            .map(|(ix, _)| ix)
+            .take(limit)
+            .collect()
+    }
+    fn result_count(&self) -> usize {
+        self.command_hits.len() + self.hits.len()
+    }
+    fn item_at(&self, ix: usize) -> Option<Result<&CommandItem, &Hit>> {
+        if self.commands_first() {
+            if let Some(&command_ix) = self.command_hits.get(ix) {
+                Some(Ok(&self.commands[command_ix]))
+            } else {
+                self.hits.get(ix - self.command_hits.len()).map(Err)
+            }
+        } else if let Some(hit) = self.hits.get(ix) {
+            Some(Err(hit))
+        } else {
+            self.command_hits
+                .get(ix - self.hits.len())
+                .map(|&command_ix| Ok(&self.commands[command_ix]))
+        }
+    }
     fn rank(&mut self, cx: &mut Context<Self>) {
-        self.hits = if self.query.is_empty() {
+        self.command_hits = self.match_commands();
+        self.hits = if self.command_mode() {
+            vec![]
+        } else if self.query.is_empty() {
             if self.panel {
                 self.suggestions()
             } else {
@@ -265,7 +367,7 @@ impl SearchView {
                 self.scope,
             )
         };
-        if self.active >= self.hits.len() {
+        if self.active >= self.result_count() {
             self.active = 0;
         }
         self.pointer = None;
@@ -281,11 +383,12 @@ impl SearchView {
         self.content.clear();
         self.error = None;
         self.truncated = (false, false);
-        self.sessions_loading = !self.query.is_empty() && self.scope.sessions();
-        self.files_loading = !self.query.is_empty() && self.scope.files();
+        let searching = !self.query.is_empty() && !self.command_mode();
+        self.sessions_loading = searching && self.scope.sessions();
+        self.files_loading = searching && self.scope.files();
         self.rank(cx);
         self.scroll.set_offset(point(px(0.), px(0.)));
-        if self.query.is_empty() {
+        if !searching {
             return;
         }
         self.debounce = Some(cx.spawn(async move |this, cx| {
@@ -388,10 +491,11 @@ impl SearchView {
         }
     }
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.input.read(cx).is_composing() || self.hits.is_empty() {
+        let count = self.result_count();
+        if self.input.read(cx).is_composing() || count == 0 {
             return;
         }
-        self.active = (self.active as isize + delta).rem_euclid(self.hits.len() as isize) as usize;
+        self.active = (self.active as isize + delta).rem_euclid(count as isize) as usize;
         self.pointer = None;
         self.scroll.scroll_to_item(self.child_index(self.active));
         cx.notify();
@@ -400,8 +504,10 @@ impl SearchView {
         if self.input.read(cx).is_composing() {
             return;
         }
-        if let Some(hit) = self.hits.get(ix) {
-            cx.emit(Event::Open(hit.target.clone(), self.query.clone()));
+        match self.item_at(ix) {
+            Some(Ok(command)) => cx.emit(Event::RunCommand(command.id.clone())),
+            Some(Err(hit)) => cx.emit(Event::Open(hit.target.clone(), self.query.clone())),
+            None => {}
         }
     }
 }
@@ -509,6 +615,18 @@ fn section(target: &Target, suggesting: bool) -> &'static str {
         (Target::Project(_), _) => "Projects",
     }
 }
+fn section_heading(heading: &str, first: bool) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .px(px(10.))
+        .pt(px(if first { 6. } else { 12. }))
+        .pb(px(5.))
+        .text_size(px(11.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(content(0.42))
+        .child(t(heading))
+        .into_any_element()
+}
 fn keycap(text: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .min_w(px(18.))
@@ -531,7 +649,7 @@ fn hint(keys: &[&'static str], label: &'static str) -> gpui::Div {
         .items_center()
         .gap(px(4.))
         .children(keys.iter().map(|k| keycap(*k)))
-        .child(div().pl(px(2.)).child(label))
+        .child(div().pl(px(2.)).child(t(label)))
 }
 fn empty_message(text: String) -> AnyElement {
     div()
@@ -619,21 +737,64 @@ impl SearchView {
     fn child_index(&self, ix: usize) -> usize {
         let suggesting = self.query.is_empty();
         let mut child = usize::from(self.truncated.0 || self.truncated.1);
-        if !self.panel {
-            return child + ix;
-        }
-        let mut last = None;
-        for (i, hit) in self.hits.iter().enumerate().take(ix + 1) {
-            let heading = section(&hit.target, suggesting);
-            if last != Some(heading) {
-                child += 1;
-                last = Some(heading);
+        let commands = self.command_hits.len();
+        let hits_children = |count: usize| -> usize {
+            if !self.panel {
+                return count;
             }
-            if i < ix {
-                child += 1;
+            let mut n = 0;
+            let mut last = None;
+            for hit in self.hits.iter().take(count) {
+                let heading = section(&hit.target, suggesting);
+                if last != Some(heading) {
+                    n += 1;
+                    last = Some(heading);
+                }
+                n += 1;
             }
+            n
+        };
+        if self.commands_first() {
+            if ix < commands {
+                return child + 1 + ix;
+            }
+            child += commands + usize::from(commands > 0);
+            let hit_ix = ix - commands;
+            if !self.panel {
+                return child + hit_ix;
+            }
+            let mut last = None;
+            for (i, hit) in self.hits.iter().enumerate().take(hit_ix + 1) {
+                let heading = section(&hit.target, suggesting);
+                if last != Some(heading) {
+                    child += 1;
+                    last = Some(heading);
+                }
+                if i < hit_ix {
+                    child += 1;
+                }
+            }
+            child
+        } else if ix < self.hits.len() {
+            if !self.panel {
+                return child + ix;
+            }
+            let mut last = None;
+            for (i, hit) in self.hits.iter().enumerate().take(ix + 1) {
+                let heading = section(&hit.target, suggesting);
+                if last != Some(heading) {
+                    child += 1;
+                    last = Some(heading);
+                }
+                if i < ix {
+                    child += 1;
+                }
+            }
+            child
+        } else {
+            child += hits_children(self.hits.len());
+            child + 1 + (ix - self.hits.len())
         }
-        child
     }
     fn cycle_scope(&mut self, delta: isize, cx: &mut Context<Self>) {
         let ix = Scope::ALL
@@ -643,8 +804,15 @@ impl SearchView {
         let next = (ix + delta).rem_euclid(Scope::ALL.len() as isize) as usize;
         self.select_scope(Scope::ALL[next].0, cx);
     }
-    fn row(&self, ix: usize, hit: &Hit, cx: &mut Context<Self>) -> AnyElement {
-        let active = self.active == ix;
+    fn command_rows(&self, offset: usize, first: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.command_hits.is_empty() {
+            return vec![];
+        }
+        std::iter::once(section_heading("Commands", first))
+            .chain((0..self.command_hits.len()).map(|i| self.row(offset + i, cx)))
+            .collect()
+    }
+    fn hit_content(&self, hit: &Hit) -> (AnyElement, StyledText) {
         let mark = match &hit.target {
             Target::Conversation(_) => provider_icon(&hit.provider, 14.).into_any_element(),
             Target::Message { .. } => icon("message-square", 14.)
@@ -680,13 +848,31 @@ impl SearchView {
                 )
             }),
         );
+        (mark, text)
+    }
+    fn row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let (mark, text, title, detail, shortcut) = match self.item_at(ix).expect("valid row index")
+        {
+            Ok(command) => (
+                icon(command.icon, 14.).into_any_element(),
+                StyledText::new(command.label.clone()),
+                command.label.as_str(),
+                command.detail.as_deref().unwrap_or_default(),
+                command.shortcut.as_deref(),
+            ),
+            Err(hit) => {
+                let (mark, text) = self.hit_content(hit);
+                (mark, text, hit.title.as_str(), hit.meta.as_str(), None)
+            }
+        };
+        let active = self.active == ix;
         let selection = if is_light() { 0.07 } else { 0.09 };
         div()
             .id(("app-search-row", ix))
             .debug_selector(move || format!("app-search-row-{ix}"))
             .role(Role::ListItem)
             .aria_selected(active)
-            .aria_label(format!("{} {}", hit.title, hit.meta))
+            .aria_label(format!("{title} {detail}"))
             .h(px(38.))
             .w_full()
             .flex_shrink_0()
@@ -738,9 +924,11 @@ impl SearchView {
                     .truncate()
                     .text_size(px(12.))
                     .text_color(content(if active { 0.5 } else { 0.38 }))
-                    .child(hit.meta.clone()),
+                    .child(detail.to_owned()),
             )
-            .when(active, |d| d.child(keycap("↵")))
+            .when_some(shortcut.or(active.then_some("↵")), |d, key| {
+                d.child(keycap(key.to_owned()))
+            })
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 if this.pointer.is_some_and(|old| old != event.position) && this.active != ix {
                     this.active = ix;
@@ -765,11 +953,19 @@ impl Render for SearchView {
 impl SearchView {
     /// The original page: a title-strip field, scope tabs and full-height rows.
     fn render_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let commands_first = self.commands_first();
+        let hit_offset = if commands_first {
+            self.command_hits.len()
+        } else {
+            0
+        };
+        let command_offset = if commands_first { 0 } else { self.hits.len() };
         let rows: Vec<_> = self
             .hits
             .iter()
             .enumerate()
             .map(|(ix, hit)| {
+                let ix = ix + hit_offset;
                 let mark = match &hit.target {
                     Target::Conversation(_) => provider_icon(&hit.provider, 14.).into_any_element(),
                     Target::Message { .. } => icon("message-square", 14.)
@@ -990,15 +1186,29 @@ impl SearchView {
                                 .child("Results limited to the first matches"),
                         )
                     })
-                    .children(rows)
-                    .when(self.hits.is_empty() && !loading, |d| {
+                    .map(|d| {
+                        let commands =
+                            self.command_rows(command_offset, commands_first || self.hits.is_empty(), cx);
+                        if commands_first {
+                            d.children(commands).children(rows)
+                        } else {
+                            d.children(rows).children(commands)
+                        }
+                    })
+                    .when(self.result_count() == 0 && !loading, |d| {
                         d.child(
                             div()
                                 .px_2()
                                 .py_1p5()
                                 .text_size(px(12.))
                                 .text_color(content(0.5))
-                                .child(self.error.clone().unwrap_or_else(|| "No results".into())),
+                                .child(self.error.clone().unwrap_or_else(|| {
+                                    t(if self.command_mode() {
+                                        "No matching commands"
+                                    } else {
+                                        "No results"
+                                    })
+                                })),
                         )
                     })
                     .into_any_element()
@@ -1006,6 +1216,7 @@ impl SearchView {
     }
     fn render_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let suggesting = self.query.is_empty();
+        let commands_first = self.commands_first();
         let mut list: Vec<AnyElement> = vec![];
         if self.truncated.0 || self.truncated.1 {
             list.push(
@@ -1014,40 +1225,37 @@ impl SearchView {
                     .pt_1()
                     .text_size(px(11.))
                     .text_color(content(0.4))
-                    .child("Showing the first matches")
+                    .child(t("Showing the first matches"))
                     .into_any_element(),
             );
         }
+        let hit_offset = if commands_first {
+            list.extend(self.command_rows(0, true, cx));
+            self.command_hits.len()
+        } else {
+            0
+        };
         let mut last = None;
-        let hits = std::mem::take(&mut self.hits);
-        for (ix, hit) in hits.iter().enumerate() {
+        for (i, hit) in self.hits.iter().enumerate() {
+            let ix = i + hit_offset;
             let heading = section(&hit.target, suggesting);
             if last != Some(heading) {
                 last = Some(heading);
-                list.push(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(10.))
-                        .pt(px(if ix == 0 { 6. } else { 12. }))
-                        .pb(px(5.))
-                        .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(content(0.42))
-                        .child(heading)
-                        .into_any_element(),
-                );
+                list.push(section_heading(heading, ix == 0));
             }
-            list.push(self.row(ix, hit, cx));
+            list.push(self.row(ix, cx));
         }
-        self.hits = hits;
+        if !commands_first {
+            list.extend(self.command_rows(self.hits.len(), self.hits.is_empty(), cx));
+        }
         let loading = self.sessions_loading || self.files_loading;
-        let count = self.hits.len();
+        let count = self.result_count();
         div()
             .id("app-search")
             .key_context("Workspace")
             .debug_selector(|| "app-search".into())
             .role(Role::Dialog)
-            .aria_label("Search")
+            .aria_label(t("Search"))
             .w_full()
             .flex()
             .flex_col()
@@ -1132,7 +1340,7 @@ impl SearchView {
                                     .id(("app-search-scope", ix))
                                     .debug_selector(move || format!("app-search-scope-{ix}"))
                                     .role(Role::Button)
-                                    .aria_label(label)
+                                    .aria_label(t(label))
                                     .aria_selected(selected)
                                     .cursor_pointer()
                                     .h(px(26.))
@@ -1160,7 +1368,7 @@ impl SearchView {
                                     } else {
                                         content(0.45)
                                     }))
-                                    .child(label)
+                                    .child(t(label))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_scope(scope, cx);
                                     }))
@@ -1171,7 +1379,7 @@ impl SearchView {
                 div()
                     .id("app-search-results")
                     .role(Role::ListBox)
-                    .aria_label("Search results")
+                    .aria_label(t("Search results"))
                     .h(px(400.))
                     .px(px(8.))
                     .py(px(6.))
@@ -1180,16 +1388,18 @@ impl SearchView {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(list)
-                    .when(self.hits.is_empty() && !(loading && !suggesting), |d| {
+                    .when(count == 0 && !(loading && !suggesting), |d| {
                         d.child(empty_message(if suggesting {
-                            match self.scope {
-                                Scope::Projects => "No projects yet".into(),
-                                _ => "Type to search conversations, files and projects".into(),
-                            }
+                            t(match self.scope {
+                                Scope::Projects => "No projects yet",
+                                _ => "Type to search conversations, files and projects",
+                            })
+                        } else if self.command_mode() {
+                            t("No matching commands")
                         } else {
-                            self.error
-                                .clone()
-                                .unwrap_or_else(|| format!("No results for “{}”", self.query))
+                            self.error.clone().unwrap_or_else(|| {
+                                t("No results for “{query}”").replace("{query}", &self.query)
+                            })
                         }))
                     }),
             )
@@ -1210,10 +1420,10 @@ impl SearchView {
                     .child(hint(&["⇥"], "Switch scope"))
                     .child(div().flex_1())
                     .when(!suggesting && count > 0, |d| {
-                        d.child(format!(
-                            "{count} result{}",
-                            if count == 1 { "" } else { "s" }
-                        ))
+                        d.child(
+                            t(if count == 1 { "{count} result" } else { "{count} results" })
+                                .replace("{count}", &count.to_string()),
+                        )
                     }),
             )
     }
@@ -1408,10 +1618,12 @@ mod tests {
     }
     #[gpui::test]
     fn search_panel_suggests_recent_work_and_tabs_through_scopes(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let mut session = store.create("codex", "/project").unwrap();
         session.title = "Recent work".into();
         session.has_messages = true;
+        let picked = Rc::new(RefCell::new(Vec::new()));
         let window = cx.update(|cx| {
             input::bind(cx);
             crate::shell::bind_keys(cx);
@@ -1423,6 +1635,17 @@ mod tests {
                         Sources {
                             summaries: vec![session],
                             panel: true,
+                            commands: (0..8)
+                                .map(|ix| CommandItem {
+                                    id: ix.to_string(),
+                                    label: if ix == 0 { "查找" } else { "Other" }.into(),
+                                    keywords: "recent".into(),
+                                    shortcut: None,
+                                    icon: "search",
+                                    detail: (ix == 0).then(|| "Detail".into()),
+                                    command_only: ix == 7,
+                                })
+                                .collect(),
                             ..Default::default()
                         },
                         cx,
@@ -1433,6 +1656,18 @@ mod tests {
             })
             .unwrap()
         });
+        let _events = window
+            .update(cx, |_, _, cx| {
+                let picked = picked.clone();
+                cx.subscribe(&cx.entity(), move |_, _, event: &Event, _| {
+                    picked.borrow_mut().push(match event {
+                        Event::RunCommand(id) => id.clone(),
+                        Event::Open(Target::Conversation(_), _) => "conversation".into(),
+                        _ => return,
+                    });
+                })
+            })
+            .unwrap();
         cx.run_until_parked();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
@@ -1446,6 +1681,7 @@ mod tests {
         );
         window
             .update(visual, |view, _, _| {
+                assert_eq!(view.command_hits.len(), 6);
                 assert!(matches!(
                     view.hits.as_slice(),
                     [Hit {
@@ -1455,6 +1691,8 @@ mod tests {
                 ));
             })
             .unwrap();
+        visual.simulate_keystrokes("enter");
+        assert_eq!(*picked.borrow(), ["0"]);
         visual.simulate_keystrokes("tab");
         window
             .update(visual, |view, _, _| {
@@ -1464,6 +1702,40 @@ mod tests {
         visual.simulate_keystrokes("shift-tab");
         window
             .update(visual, |view, _, _| assert_eq!(view.scope, Scope::All))
+            .unwrap();
+        for (query, commands, hits) in [
+            ("ReCeNt", 6, 1),
+            ("  > ", 8, 0),
+            ("> 查找", 1, 0),
+            ("> DeTaIl", 1, 0),
+        ] {
+            window
+                .update(visual, |view, _, cx| {
+                    view.input.update(cx, |input, cx| input.set_text(query.into(), cx));
+                })
+                .unwrap();
+            visual.run_until_parked();
+            window
+                .update(visual, |view, _, _| {
+                    assert_eq!((view.command_hits.len(), view.hits.len()), (commands, hits));
+                    assert_eq!(view.debounce.is_some(), hits > 0);
+                })
+                .unwrap();
+            if hits > 0 {
+                // Non-empty queries with search hits rank hits before commands so Enter never fires a command unexpectedly.
+                visual.simulate_keystrokes("enter up enter");
+                assert_eq!(*picked.borrow(), ["0", "conversation", "5"]);
+            }
+        }
+        // Switching away from All scope disables `>` command mode so literal `>` queries work.
+        window
+            .update(visual, |view, _, cx| {
+                view.input
+                    .update(cx, |input, cx| input.set_text("> 查找".into(), cx));
+                view.select_scope(Scope::Conversations, cx);
+                assert!(!view.command_mode());
+                assert!(view.command_hits.is_empty());
+            })
             .unwrap();
     }
 }

@@ -237,7 +237,7 @@ impl UsageFooter {
             cx.notify();
         }
     }
-    fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.paseo_mode {
             self.refresh_paseo(force, cx);
             return;

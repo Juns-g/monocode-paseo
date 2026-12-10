@@ -966,14 +966,13 @@ impl Shell {
             .flex_shrink_0()
             .items_center()
             .gap(px(FOOTER_GAP))
-            .when(!classic, |d| d.mr(px(6.)).pb(px(2.)))
             .text_size(px(11.))
             .children(actions);
         // The right panel's Terminal tab, or title bar terminal tabs, take
         // over the footer's terminal controls.
         if self.terminal_in_panel(cx) || self.terminal_in_title() {
             self.live_mark = None;
-            return Some(group.into_any_element());
+            return has_actions.then(|| group.into_any_element());
         }
         if running.is_empty() {
             self.live_mark = None;

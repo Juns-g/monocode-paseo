@@ -744,6 +744,7 @@ pub(crate) struct TranscriptView {
     /// Finished replies fold their work under "worked for".
     fold_work: bool,
     search_match: Option<(usize, String)>,
+    exact_search_query: Option<String>,
     highlights: HashMap<u64, Option<Arc<HighlightedDocument>>>,
     highlighting: HashSet<u64>,
     highlight_queue: VecDeque<Arc<Fence>>,
@@ -847,27 +848,97 @@ impl TranscriptView {
             self.load_older_history(cx);
             return;
         }
-        let start = self
+        self.focus_search_match(row, query, false, cx);
+    }
+
+    pub(crate) fn find_fingerprint(&self) -> (usize, usize, usize) {
+        (
+            self.history_start,
+            self.source.len(),
+            self.source.last().map_or(0, |r| r.text.len()),
+        )
+    }
+
+    pub(crate) fn find_matching_rows(&self, query: &str, case_sensitive: bool) -> Vec<usize> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let matches = |text: &str| {
+            if case_sensitive {
+                text.contains(query)
+            } else {
+                !monocode_core::search::literal_ranges(text, query).is_empty()
+            }
+        };
+        let mut hits = Vec::new();
+        let mut start = self.history_start;
+        for rows in self.source[start..].chunk_by(|_, next| !next.first) {
+            let text: String = rows.iter().map(|row| row.text.as_str()).collect();
+            let hit = match rows[0].role.as_str() {
+                "user" => {
+                    let (display, _) = attachments::message(&self.source, start + rows.len(), &text);
+                    matches(display.as_deref().unwrap_or(&text))
+                }
+                "assistant" => crate::markdown_model::parse_full(&text).blocks.iter().any(|block| {
+                    markdown::rows(&block.block).iter().any(|row| row.matches_text(matches))
+                }),
+                "tool" => serde_json::from_str::<ToolCall>(&text).is_ok_and(|tool| {
+                    let shown = tool.presentation();
+                    matches(&tool.output)
+                        || matches(&tool.input_detail())
+                        || shown.command.as_deref().is_some_and(matches)
+                        || matches(&shown.action)
+                        || matches(&shown.target)
+                }),
+                _ => false,
+            };
+            if hit {
+                hits.push(start);
+            }
+            start += rows.len();
+        }
+        hits
+    }
+
+    pub(crate) fn focus_search_match(
+        &mut self,
+        row: usize,
+        query: &str,
+        case_sensitive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (start, turn) = self
             .messages
             .iter()
             .rev()
             .find(|m| m.start <= row)
-            .map(|m| m.start)
-            .unwrap_or(row);
-        let turn = self
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.start <= row)
-            .map(|m| m.turn)
-            .unwrap_or(0);
-        self.search_match = Some((start, query.to_owned()));
+            .map_or((row, 0), |m| (m.start, m.turn));
+        // Saved-search renderers take a case-insensitive query. Keep their
+        // source anchor, but send exact queries only to case-aware renderers.
+        let default_query = if case_sensitive { "" } else { query };
+        self.search_match = Some((start, default_query.into()));
+        self.exact_search_query = case_sensitive.then(|| query.to_owned());
+        self.history_search = None;
         self.expanded.insert(start);
         self.expanded_prompts.insert(start);
         self.work_folds.insert(turn, true);
         for message in &self.messages {
             if message.turn == turn {
                 self.phases.insert(message.start, true);
+            }
+        }
+        if self.source.get(start).is_some_and(|r| r.role == "tool") {
+            let mut end = start + 1;
+            while end < self.source.len() && !self.source[end].first {
+                end += 1;
+            }
+            let text: String = self.source[start..end]
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect();
+            if let Ok(tool) = serde_json::from_str::<ToolCall>(&text) {
+                let key = format!("tool-detail:{start}:{}", tool.id);
+                self.toggle_agent_part(key, true, start, cx);
             }
         }
         self.list.pause_following_tail();
@@ -880,14 +951,22 @@ impl TranscriptView {
         };
         let matching = candidates()
             .find(|(_, r)| {
+                let matches = |text: &str| {
+                    if case_sensitive {
+                        text.contains(query)
+                    } else {
+                        !monocode_core::search::literal_ranges(text, query).is_empty()
+                    }
+                };
                 let text = match &r.body {
+                    Body::Markdown(md) if case_sensitive => return md.matches_text(matches),
                     Body::Markdown(md) => markdown::row_text(md),
                     Body::Plain(text) => text.to_string(),
                     Body::Interjection(note) => note.text.clone(),
                     Body::Tool { .. } => query.to_owned(),
                     _ => String::new(),
                 };
-                !monocode_core::search::literal_ranges(&text, query).is_empty()
+                matches(&text)
             })
             .map(|(ix, _)| ix);
         if let Some(item_ix) = matching.or_else(|| candidates().next().map(|(ix, _)| ix)) {
@@ -897,6 +976,40 @@ impl TranscriptView {
             });
         }
         cx.notify();
+    }
+
+    pub(crate) fn clear_search_match(&mut self, cx: &mut Context<Self>) {
+        self.history_search = None;
+        self.exact_search_query = None;
+        if self.search_match.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn exact_search_query(&self) -> Option<&str> {
+        self.search_match.as_ref()?;
+        self.exact_search_query.as_deref()
+    }
+
+    fn is_current_search_match(&self, start: usize) -> bool {
+        self.search_match
+            .as_ref()
+            .is_some_and(|(row, _)| *row == start)
+    }
+
+    fn search_style_query(&self) -> (&str, bool) {
+        if let Some(query) = self.exact_search_query() {
+            (query, true)
+        } else {
+            (self.search_match.as_ref().map_or("", |(_, q)| q.as_str()), false)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_match_for_test(&self) -> Option<(usize, &str)> {
+        self.search_match
+            .as_ref()
+            .map(|(row, query)| (*row, self.exact_search_query().unwrap_or(query)))
     }
     /// The rows of the store's window, numbered as the store numbers them.
     /// Older pages above it are read-only and never part of a save.
@@ -2650,6 +2763,7 @@ impl TranscriptView {
             collapse_groups: false,
             fold_work: true,
             search_match: None,
+            exact_search_query: None,
             highlights: HashMap::new(),
             highlighting: HashSet::new(),
             highlight_queue: VecDeque::new(),
@@ -5291,6 +5405,9 @@ impl TranscriptView {
                 div()
                     .relative()
                     .w_full()
+                    .when(self.is_current_search_match(message_start), |d| {
+                        d.rounded_md().bg(accent_color().opacity(0.16))
+                    })
                     .when(group.is_some(), |d| {
                         d.pl(px(crate::activity::TILE_RAIL_INDENT))
                             .child(crate::activity::tile_rail(tail))
@@ -5374,7 +5491,16 @@ impl TranscriptView {
             }
             Body::Markdown(ref md) => {
                 let prepared = self.markdown_cache.get(row.key, md);
-                let md = &prepared.row;
+                let current = self.is_current_search_match(message_start);
+                let exact = self.exact_search_query();
+                let marked = exact.map(|query| {
+                    let mut md = (*prepared.row).clone();
+                    md.mark_exact(query, current);
+                    md
+                });
+                let md = marked.as_ref().unwrap_or(&prepared.row);
+                let exact_code_hit = current && matches!(md.part, Part::Code { .. })
+                    && exact.is_some_and(|query| md.matches_text(|text| text.contains(query)));
                 let body = if let Part::Code { fence, lines } = &md.part {
                     self.code(fence.clone(), lines.clone(), ix, cx)
                 } else if let Part::Visual { id, caption } = &md.part {
@@ -5397,11 +5523,12 @@ impl TranscriptView {
                         } else {
                             self.text_selection(row.key, message_start, !user && !error, cx)
                         },
-                        Some(&prepared),
+                        marked.is_none().then_some(&prepared),
                     )
                     .into_any_element()
                 };
                 div()
+                    .when(exact_code_hit, |d| d.rounded_md().bg(accent_color().opacity(0.16)))
                     .when(self.mono, |d| {
                         let key = row.key;
                         d.debug_selector(move || format!("mono-prose-{}-{}", key.0, key.1))
@@ -5472,6 +5599,9 @@ impl TranscriptView {
                         || self.clamped_prompts.contains(&message_start)
                         || self.prompt_lines(&text, window) > 4);
                 let bubble = div()
+                    .when(link.is_some() && self.is_current_search_match(message_start)
+                        && self.exact_search_query().is_some_and(|query| text.contains(query)),
+                        |d| d.bg(accent_color().opacity(0.16)))
                     .when(photo_body.is_none(), |d| d.w_full())
                     .relative()
                     .flex()
@@ -5553,12 +5683,8 @@ impl TranscriptView {
                                             .with_highlights(markdown::mark_styles(
                                                 &text,
                                                 vec![],
-                                                self.search_match
-                                                    .as_ref()
-                                                    .map_or("", |(_, q)| q.as_str()),
-                                                self.search_match.as_ref().is_some_and(
-                                                    |(start, _)| *start == message_start,
-                                                ),
+                                                self.search_style_query(),
+                                                self.is_current_search_match(message_start),
                                             ));
                                         let layout = styled.layout().clone();
                                         let child = styled.into_any_element();

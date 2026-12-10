@@ -8,6 +8,7 @@ mod commands;
 pub(crate) mod composer_features;
 mod composer_shelf;
 mod edit_last_turn;
+mod find;
 mod follow_up;
 pub(crate) mod git_actions;
 mod history;
@@ -42,6 +43,7 @@ use crate::{
     transcript::TranscriptView,
 };
 pub(crate) use accounts::UsageResumed;
+pub(crate) use find::{OpenGlobalSearch, bind_find_keys};
 pub(crate) use paseo_descendants::{CrossHostChild, DescendantsChanged, OpenPaseoAgent};
 use gpui::{
     AnyElement, Context, CursorStyle, Entity, EventEmitter, Focusable, MouseButton, Role,
@@ -146,6 +148,7 @@ pub(crate) struct Conversation {
     remote_plans: remote_plans::State,
     store: Database,
     pub(crate) transcript: Entity<TranscriptView>,
+    find: Option<find::Find>,
     _column_events: Subscription,
     pub(crate) review: Entity<crate::session_review::SessionReview>,
     _review_events: Subscription,
@@ -341,7 +344,8 @@ impl Conversation {
         }
     }
     pub(crate) fn archive_shortcut_blocked(&self, cx: &gpui::App) -> bool {
-        self.menu.is_some()
+        self.find.is_some()
+            || self.menu.is_some()
             || self.response_menu.is_some()
             || self.git_picker.is_some()
             || self.needs_approval()
@@ -624,6 +628,7 @@ impl Conversation {
             submission_generation: 0,
             mono_ui: mono::ChatState::default(),
             transcript,
+            find: None,
             _column_events: column_events,
             review,
             _review_events: review_events,
@@ -3953,6 +3958,7 @@ impl Conversation {
                         d.child(div().flex_grow(1.).flex_shrink(1.).flex_basis(px(18.)))
                     }),
             )
+            .children(self.find_bar(cx))
             .into_any()
     }
 }
@@ -4513,6 +4519,7 @@ impl Render for Conversation {
                                     .child(pill),
                             )
                     }))
+                    .children(self.find_bar(cx))
             })
             .child(
                 div()
