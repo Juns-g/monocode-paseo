@@ -2,6 +2,8 @@ use super::*;
 use std::path::PathBuf;
 
 pub(super) const LARGE_PASTE_BYTES: usize = 32 * 1024;
+pub(super) const PASEO_MAX_TEXT_ATTACHMENT_BYTES: u64 = 2 * 1024 * 1024;
+const PASEO_TEXT_ATTACHMENT_SIZE_ERROR: &str = "Paseo text attachments must be 2 MB or smaller.";
 
 pub(super) fn has_txt_extension(path: &std::path::Path) -> bool {
     path.extension()
@@ -233,6 +235,11 @@ impl Conversation {
             cx.notify();
             return true;
         }
+        if paseo && text.as_ref().is_some_and(|text| text.len() as u64 > PASEO_MAX_TEXT_ATTACHMENT_BYTES) {
+            self.attachment_error = Some(crate::i18n::t(PASEO_TEXT_ATTACHMENT_SIZE_ERROR));
+            cx.notify();
+            return true;
+        }
         if self.attaching {
             if text.is_some() {
                 self.attachment_error = Some(crate::i18n::t(
@@ -341,7 +348,15 @@ impl Conversation {
         all.extend(incoming.iter().cloned());
         self.attaching = true;
         let invalid_text = crate::i18n::t("Paseo requires .txt attachments to be UTF-8 plain text.");
+        let text_too_large = crate::i18n::t(PASEO_TEXT_ATTACHMENT_SIZE_ERROR);
         let work = cx.background_executor().spawn(async move {
+            if paseo && allow_text {
+                for path in incoming.iter().filter(|path| has_txt_extension(path)) {
+                    if std::fs::metadata(path).is_ok_and(|file| file.len() > PASEO_MAX_TEXT_ATTACHMENT_BYTES) {
+                        return Err(text_too_large);
+                    }
+                }
+            }
             monocode_core::composer::validate_attachments(&all)?;
             if paseo && allow_text {
                 for path in incoming.iter().filter(|path| has_txt_extension(path)) {
@@ -795,6 +810,32 @@ mod tests {
                 assert_eq!(view.input.read(cx).content.as_ref(), large);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn paseo_rejects_oversized_text_before_adding_or_persisting_it(cx: &mut TestAppContext) {
+        let window = composer(cx);
+        let file = std::env::temp_dir().join(format!("large-{}.TXT", monocode_core::mono::new_id()));
+        let bytes = 3 * 1024 * 1024;
+        cx.write_to_clipboard(ClipboardItem::new_string("界".repeat(bytes / 3)));
+        std::fs::File::create(&file).unwrap().set_len(bytes as u64).unwrap();
+        window.update(cx, |view, _, cx| {
+            view.summary.cwd = "remote://fixture/test-project".into();
+            view.remote_state.capabilities.extend(["paseo.configure", "paseo.text-attachments"].map(str::to_owned));
+            assert!(view.paste_attachments(cx));
+            assert!(!view.attaching);
+            assert!(view.pasted_text_summaries.is_empty());
+            assert!(view.attachments.is_empty());
+            assert_eq!(view.attachment_error.as_deref(), Some(PASEO_TEXT_ATTACHMENT_SIZE_ERROR));
+            view.attachment_error = None;
+            view.add_attachments(vec![file.clone()], cx);
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |view, _, _| {
+            assert!(view.attachments.is_empty());
+            assert_eq!(view.attachment_error.as_deref(), Some(PASEO_TEXT_ATTACHMENT_SIZE_ERROR));
+        }).unwrap();
+        std::fs::remove_file(file).unwrap();
     }
 
     #[gpui::test]
