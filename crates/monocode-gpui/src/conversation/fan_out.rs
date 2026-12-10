@@ -118,18 +118,31 @@ impl Conversation {
         if !self.has_fan_out() {
             return Ok(None);
         }
-        let first = &self.fan_out.targets[0];
-        let picked = ModelPicked(first.kind, first.model.clone());
-        if !self.apply_model_pick(&picked, cx) {
-            return Err(());
+        let per_model_worktree = self.fan_out_worktrees();
+        let source_workspace_id = self.settings.remote_workspace_id.clone();
+        let source_worktree_cwd = self.settings.worktree_cwd.clone();
+        let replace_source_with_first = per_model_worktree
+            && source_worktree_cwd.as_ref().is_none_or(|cwd| cwd == &self.summary.cwd)
+            && source_workspace_id.is_none()
+            && self.settings.remote_worktree.is_none();
+        if !replace_source_with_first {
+            let first = &self.fan_out.targets[0];
+            let picked = ModelPicked(first.kind, first.model.clone());
+            if !self.apply_model_pick(&picked, cx) {
+                return Err(());
+            }
         }
         Ok(Some(FanOutPrompt {
             source_session_id: self.summary.id,
             cwd: self.summary.cwd.clone(),
+            source_workspace_id,
+            source_worktree_cwd,
+            replace_source_with_first,
             prompt: prompt.to_owned(),
             attachments: self.attachments.clone(),
-            targets: self.fan_out.targets[1..].to_vec(),
-            per_model_worktree: self.fan_out_worktrees(),
+            targets: self.fan_out.targets[usize::from(!replace_source_with_first)..].to_vec(),
+            per_model_worktree,
+            fork_context: self.fork_context.clone(),
         }))
     }
 
@@ -182,12 +195,68 @@ mod tests {
     use std::sync::Mutex;
 
     #[gpui::test]
+    fn fan_out_root_worktree_replaces_source_and_keeps_fork_context(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+        let summary = store.create("codex", "/repo").unwrap();
+        let events = Arc::new(Mutex::new(Vec::<FanOutPrompt>::new()));
+        let seen = events.clone();
+        let window = cx.open_window(size(px(900.), px(680.)), |_, cx| {
+            let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+            view.loaded = true;
+            view.fan_out.targets = vec![
+                FanOutTarget { kind: Kind::Codex, model: Some("first".into()) },
+                FanOutTarget { kind: Kind::Codex, model: Some("second".into()) },
+            ];
+            view.fan_out.per_model_worktree = Some(true);
+            cx.subscribe(&cx.entity(), move |_, _, event: &FanOutPrompt, _| {
+                seen.lock().unwrap().push(event.clone());
+            }).detach();
+            view
+        });
+        window.update(cx, |view, _, cx| {
+            view.fork_context = Some(ForkContextSeed {
+                title: None, text: "source history".into(), item_count: 2,
+                source_provider: "codex".into(), is_remote_paseo: false,
+            });
+            view.settings.worktree_cwd = Some("/repo/selected".into());
+            view.fan_out.per_model_worktree = Some(false);
+            let same = view.fan_out_prompt("compare", cx).unwrap().unwrap();
+            assert_eq!(same.source_worktree_cwd.as_deref(), Some("/repo/selected"));
+            assert_eq!(same.targets.len(), 1);
+            assert!(!same.replace_source_with_first);
+            assert_eq!(same.fork_context.unwrap().text, "source history");
+
+            view.settings.worktree_cwd = None;
+            view.fan_out.per_model_worktree = Some(true);
+            view.attachments.push(PathBuf::from("/fixture/notes.txt"));
+            view.input.update(cx, |input, cx| input.set_text("compare".into(), cx));
+            view.send(cx);
+            assert!(!view.summary.has_messages);
+            assert!(!view.busy);
+            assert!(view.input.read(cx).content.is_empty());
+            assert!(view.attachments.is_empty());
+        }).unwrap();
+        let events = events.lock().unwrap();
+        let [event] = events.as_slice() else { panic!("expected one comparison request") };
+        assert!(event.replace_source_with_first);
+        assert_eq!(event.targets.len(), 2);
+        assert_eq!(event.targets[0].model.as_deref(), Some("first"));
+        assert_eq!(event.targets[1].model.as_deref(), Some("second"));
+        assert_eq!(event.attachments, [PathBuf::from("/fixture/notes.txt")]);
+        assert_eq!(event.fork_context.as_ref().unwrap().text, "source history");
+    }
+
+    #[gpui::test]
     fn fan_out_auto_sends_after_load_and_attachment_validation(cx: &mut TestAppContext) {
         let file = std::env::temp_dir().join(format!("fan-out-{}.txt", monocode_core::mono::new_id()));
         std::fs::write(&file, "attachment").unwrap();
         let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
         let project = store.remember_remote_project("env", &json!({"id":"paseo:/repo","cwd":"/repo"})).unwrap();
         let summary = store.create("codex", &project.key).unwrap();
+        store.configure_agent(summary.id, "codex", &Settings {
+            remote_workspace_id: Some("selected-workspace".into()),
+            ..Default::default()
+        }).unwrap();
         let summary_id = summary.id;
         let commands = Arc::new(Mutex::new(Vec::<Value>::new()));
         let seen = commands.clone();
@@ -236,7 +305,7 @@ mod tests {
             assert!(!view.loaded);
             assert!(view.fan_out_worktrees());
             // Explicit choice is retained when the async Git result arrives.
-            view.fan_out.per_model_worktree = Some(true);
+            view.fan_out.per_model_worktree = Some(false);
             view.submit_fan_out_prompt("Compare this".into(), vec![file.clone()], cx);
             assert!(view.pending_fan_out_send.is_some());
         }).unwrap();
@@ -246,6 +315,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "{commands:?}");
         let create = commands.iter().find(|cmd| cmd["type"] == "create").unwrap();
         assert_eq!(create["model"], "codex:gpt-6.1-sol");
+        assert_eq!(create["workspaceId"], "selected-workspace");
         assert_eq!(sent[0]["text"], "Compare this");
         assert_eq!(sent[0]["attachments"][0]["kind"], "text");
         assert_eq!(sent[0]["attachments"][0]["name"], file.file_name().unwrap().to_str().unwrap());
@@ -257,7 +327,9 @@ mod tests {
         assert_eq!(event.targets[0].kind, Kind::from_id("claude"));
         assert_eq!(event.prompt, "Compare this");
         assert_eq!(event.attachments, [file.clone()]);
-        assert!(event.per_model_worktree);
+        assert!(!event.per_model_worktree);
+        assert!(!event.replace_source_with_first);
+        assert_eq!(event.source_workspace_id.as_deref(), Some("selected-workspace"));
         window.update(visual, |view, _, _| {
             assert!(view.fan_out.targets.is_empty());
             assert!(view.pending_fan_out_send.is_none());

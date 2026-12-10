@@ -298,7 +298,7 @@ fn dispatch_outbox(
 const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 const ATTACHMENT_CHUNK_BYTES: usize = 512 * 1024;
 
-fn attachment_type(path: &std::path::Path) -> (&'static str, &'static str) {
+fn attachment_type(path: &std::path::Path, supports_text_attachments: bool) -> (&'static str, &'static str) {
     match path
         .extension()
         .and_then(|s| s.to_str())
@@ -313,16 +313,18 @@ fn attachment_type(path: &std::path::Path) -> (&'static str, &'static str) {
         "wav" => ("audio/wav", "audio"),
         "mp3" => ("audio/mpeg", "audio"),
         "m4a" => ("audio/mp4", "audio"),
-        "txt" => ("text/plain", "text"),
+        "txt" if supports_text_attachments => ("text/plain", "text"),
+        "txt" => ("text/plain", "file"),
         "pdf" => ("application/pdf", "file"),
         _ => ("application/octet-stream", "file"),
     }
 }
 /// Reserves host references locally so the whole send can be journaled before
 /// any attachment bytes leave this desktop. The local paths never go on wire.
-fn prepare_attachments(
+fn prepare_attachments_for_host(
     files: &[std::path::PathBuf],
     command_id: &str,
+    supports_text_attachments: bool,
 ) -> Result<(Vec<Value>, Vec<RemoteUpload>), String> {
     if files.len() > 20 {
         return Err("Too many attachments (20 maximum)".into());
@@ -348,9 +350,9 @@ fn prepare_attachments(
             .filter(|name| !name.trim().is_empty() && name.encode_utf16().count() <= 255)
             .ok_or("Invalid attachment file name")?;
         let id = monocode_core::remote::protocol::new_attachment_id();
-        let (mime, kind) = attachment_type(path);
+        let (mime, kind) = attachment_type(path, supports_text_attachments);
         let mut reference = json!({"id":id,"name":name,"size":size,"mimeType":mime,"kind":kind});
-        if mime == "text/plain" && name.starts_with("paseo-fork-context-") {
+        if kind == "text" && name.starts_with("paseo-fork-context-") {
             reference["contextKind"] = json!("chat_history");
         }
         references.push(reference);
@@ -369,6 +371,7 @@ fn prepare_for_session(
     environment: &str,
     files: &[std::path::PathBuf],
     command_id: &str,
+    supports_text_attachments: bool,
 ) -> Result<(Vec<Value>, Vec<RemoteUpload>), String> {
     if files.len() > 20 {
         return Err("Too many attachments (20 maximum)".into());
@@ -398,9 +401,12 @@ fn prepare_for_session(
             for key in ["id", "name", "mimeType", "kind", "size"] {
                 reference[key] = file[key].clone();
             }
+            if !supports_text_attachments && reference["kind"] == "text" {
+                reference["kind"] = json!("file");
+            }
             references.push(reference);
         } else {
-            let (files, pending) = prepare_attachments(std::slice::from_ref(path), command_id)?;
+            let (files, pending) = prepare_attachments_for_host(std::slice::from_ref(path), command_id, supports_text_attachments)?;
             references.extend(files);
             uploads.extend(pending);
         }
@@ -595,14 +601,20 @@ pub(crate) fn run_with_client(
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
 ) {
-    run_reporting(client, summary, prompt, settings, controls, store, cancel, tx, false, |update, _| update);
+    run_reporting(client, summary, prompt, settings, controls, store, cancel, tx, false, |update, _| update, || {});
 }
 
 pub(crate) struct PaseoSnapshot {
     pub(crate) machine: String,
     pub(crate) id: String,
     pub(crate) session: Value,
-    pub(crate) boundaries: Vec<(usize, String)>,
+    pub(crate) rewind_message_ids: Vec<(usize, String)>,
+    pub(crate) fork_rows: Vec<Option<crate::transcript::PaseoForkRow>>,
+}
+
+pub(crate) enum TurnEvent {
+    Accepted,
+    Update(Box<Update>, Option<PaseoSnapshot>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -614,10 +626,15 @@ pub(crate) fn run_observing(
     controls: std::sync::mpsc::Receiver<Control>,
     store: Database,
     cancel: Arc<AtomicBool>,
-    tx: async_channel::Sender<(Update, Option<PaseoSnapshot>)>,
+    tx: async_channel::Sender<TurnEvent>,
     observes_paseo: bool,
 ) {
-    run_reporting(client, summary, prompt, settings, controls, store, cancel, tx, observes_paseo, |update, snapshot| (update, snapshot));
+    let receipt = tx.clone();
+    run_reporting(
+        client, summary, prompt, settings, controls, store, cancel, tx, observes_paseo,
+        |update, snapshot| TurnEvent::Update(Box::new(update), snapshot),
+        move || { let _ = receipt.send_blocking(TurnEvent::Accepted); },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -632,6 +649,7 @@ fn run_reporting<T>(
     tx: async_channel::Sender<T>,
     observes_paseo: bool,
     report: impl Fn(Update, Option<PaseoSnapshot>) -> T,
+    accepted: impl FnOnce(),
 ) {
     let mut latest_rows = Vec::new();
     let mut paseo_followups = false;
@@ -651,29 +669,6 @@ fn run_reporting<T>(
             .take()
             .unwrap_or_else(|| json!({"type":"send"}));
         let attaching = action["type"] == "attach";
-        let capabilities = if crate::paseo_host::active() || action["paseoFollowUps"] == true {
-            Some(
-                client.request(
-                    &binding.machine(&client)?.id,
-                    "environment.describe",
-                    json!({}),
-                )?["capabilities"]
-                    .clone(),
-            )
-        } else {
-            None
-        };
-        let has = |name: &str| {
-            capabilities
-                .as_ref()
-                .and_then(Value::as_array)
-                .is_some_and(|caps| caps.iter().any(|c| c == name))
-        };
-        let paseo = has("paseo.steer");
-        // A paged Paseo host slides its bounded window; track it in memory only.
-        let windowed = paseo && has("paseo.history-pages");
-        paseo_followups = paseo;
-        let mut initial_deliveries = Vec::new();
         let retrying = action["type"] == "retry";
         if !attaching
             && let Some(recovery) = binding
@@ -687,6 +682,30 @@ fn run_reporting<T>(
                 .into());
         }
         let machine = binding.machine(&client)?;
+        let descriptor = if (!attaching && !retrying) || observes_paseo
+            || crate::paseo_host::active() || action["paseoFollowUps"] == true
+        {
+            Some(
+                client.request(
+                    &machine.id,
+                    "environment.describe",
+                    json!({}),
+                )?,
+            )
+        } else {
+            None
+        };
+        let has = |name: &str| {
+            descriptor
+                .as_ref()
+                .and_then(|desc| desc["capabilities"].as_array())
+                .is_some_and(|caps| caps.iter().any(|c| c == name))
+        };
+        let paseo = has("paseo.steer");
+        // A paged Paseo host slides its bounded window; track it in memory only.
+        let windowed = paseo && has("paseo.history-pages");
+        paseo_followups = paseo;
+        let mut initial_deliveries = Vec::new();
         if !attaching && !retrying {
             if !binding.outbox.is_empty() {
                 return Err("A remote command needs confirmation. Choose Retry before sending another message.".into());
@@ -783,6 +802,7 @@ fn run_reporting<T>(
                     send["commandId"]
                         .as_str()
                         .ok_or("Remote command identity is missing")?,
+                    has("paseo.text-attachments"),
                 )?;
                 send["attachments"] = json!(references);
                 binding.uploads.extend(uploads);
@@ -802,8 +822,7 @@ fn run_reporting<T>(
             binding.summary.has_messages = true;
             binding.summary.updated_at = monocode_core::time::now_ms();
             journal(&store, &binding)?;
-            let descriptor = client.request(&machine.id, "environment.describe", json!({}))?;
-            if !descriptor["providers"].as_array().is_some_and(|providers| {
+            if !descriptor.as_ref().and_then(|desc| desc["providers"].as_array()).is_some_and(|providers| {
                 providers
                     .iter()
                     .any(|provider| provider.as_str() == Some(&summary.provider))
@@ -817,6 +836,9 @@ fn run_reporting<T>(
         if !attaching {
             upload_pending(&client, &machine.id, &store, &mut binding)?;
             let receipts = dispatch_outbox(&client, &machine.id, &store, &mut binding)?;
+            if !receipts.is_empty() {
+                accepted();
+            }
             if paseo {
                 initial_deliveries = receipts
                     .iter()
@@ -865,25 +887,33 @@ fn run_reporting<T>(
                     &id,
                 );
                 let (history, turns) = monocode_core::store::Store::project_remote_history(&projected)?;
+                let page = windowed.then(|| crate::conversation::remote::PagedWindow::from_snapshot(
+                    &projected, &client, &machine.id, &binding.project.environment_id, &id,
+                )).transpose()?;
                 if observes_paseo {
                     let session = &snapshot["session"];
+                    let fork_rows = if let Some(page) = &page {
+                        crate::conversation::remote::paseo_fork_rows(&projected, &page.layout)
+                    } else {
+                        let layout = monocode_core::store::Store::remote_window_layout(&projected)?;
+                        crate::conversation::remote::paseo_fork_rows(&projected, &layout)
+                    };
                     observation = Some(PaseoSnapshot {
                         machine: machine.id.clone(),
                         id: id.clone(),
                         session: json!({
                             "paseoSideQuestions": session["paseoSideQuestions"],
                             "paseoBackgroundWork": session["paseoBackgroundWork"],
-                            "paseoWorkspaceId": session["paseoWorkspaceId"],
+                            "paseoBackgroundWorkCount": session["paseoBackgroundWorkCount"],
+                            "paseoWorkspaceId": snapshot["paseoWorkspaceId"],
                         }),
-                        boundaries: turns.into_iter().filter_map(|(row, info)| {
+                        rewind_message_ids: turns.into_iter().filter_map(|(row, info)| {
                             info.paseo_message_id.map(|id| (row, id))
                         }).collect(),
+                        fork_rows,
                     });
                 }
-                if windowed {
-                    let page = crate::conversation::remote::PagedWindow::from_snapshot(
-                        &projected, &client, &machine.id, &binding.project.environment_id, &id,
-                    )?;
+                if let Some(page) = page {
                     let layout = &page.layout;
                     // Rows that slid out of the host window's front leave `latest_rows`
                     // first, so `start` is relative to the slid window.
@@ -1103,6 +1133,14 @@ mod tests;
 pub(crate) use tests::Host as TestHost;
 
 #[cfg(test)]
+fn prepare_attachments(
+    files: &[std::path::PathBuf],
+    command_id: &str,
+) -> Result<(Vec<Value>, Vec<RemoteUpload>), String> {
+    prepare_attachments_for_host(files, command_id, false)
+}
+
+#[cfg(test)]
 #[test]
 fn paseo_fork_context_and_plain_text_use_the_attachment_wire_contract() {
     let root = std::env::temp_dir().join(monocode_core::mono::new_id());
@@ -1115,7 +1153,8 @@ fn paseo_fork_context_and_plain_text_use_the_attachment_wire_contract() {
     for file in &files {
         std::fs::write(file, "seed").unwrap();
     }
-    let (references, uploads) = prepare_attachments(&files, "test-command").unwrap();
+    let (references, uploads) = prepare_attachments_for_host(&files, "test-command", true).unwrap();
+    let (ordinary, ordinary_uploads) = prepare_attachments(&files, "test-command").unwrap();
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(references[0]["kind"], "text");
     assert_eq!(references[0]["mimeType"], "text/plain");
@@ -1129,4 +1168,13 @@ fn paseo_fork_context_and_plain_text_use_the_attachment_wire_contract() {
         "contextKind": "chat_history",
     }));
     assert!(references[2].get("contextKind").is_none());
+    for (index, name) in ["notes.TXT", "paseo-fork-context-test.txt"].into_iter().enumerate() {
+        assert_eq!(ordinary[index], json!({
+            "id": ordinary_uploads[index].id,
+            "name": name,
+            "size": 4,
+            "mimeType": "text/plain",
+            "kind": "file",
+        }));
+    }
 }

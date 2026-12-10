@@ -29,7 +29,6 @@ pub(crate) enum Request {
     },
     ForkFromTurn {
         turn: usize,
-        message_id: Option<String>,
         row_end: usize,
     },
     Draft {

@@ -31,6 +31,7 @@ impl Item {
 pub(super) struct State {
     items: Vec<Item>,
     listed: bool,
+    snapshot_needs_list: bool,
     loading: bool,
     version: u64,
     connection: u64,
@@ -46,18 +47,26 @@ impl State {
     }
 
     pub(super) fn sync(&mut self, session: &Value) {
-        if let Some(items) = session.get("paseoBackgroundWork")
-            && let Ok(items) = serde_json::from_value(items.clone())
-            && items != self.items
-        {
+        let items = session.get("paseoBackgroundWork")
+            .and_then(|items| serde_json::from_value::<Vec<Item>>(items.clone()).ok())
+            .filter(|items| !items.is_empty() || session["paseoBackgroundWorkCount"].as_u64().unwrap_or(0) == 0);
+        if let Some(items) = items {
+            self.snapshot_needs_list = false;
+            if items != self.items {
+                self.version = self.version.wrapping_add(1);
+                self.replace(items);
+            }
+        } else if !self.snapshot_needs_list {
+            self.snapshot_needs_list = true;
+            self.listed = false;
             self.version = self.version.wrapping_add(1);
-            self.replace(items);
         }
     }
 
     pub(super) fn disconnect(&mut self) {
         self.connection = self.connection.wrapping_add(1);
         self.listed = false;
+        self.snapshot_needs_list = false;
         self.loading = false;
         self.stopping.clear();
     }
@@ -101,6 +110,9 @@ impl Conversation {
                     Err(error) => {
                         state.error = Some(t("Could not load background work: {error}").replace("{error}", &error));
                     }
+                }
+                if !state.listed {
+                    this.refresh_background_work(false, cx);
                 }
                 cx.notify();
             });
@@ -270,6 +282,8 @@ mod tests {
                 "paseoBackgroundWork":[item]}
         });
         let current = Arc::new(Mutex::new(snapshot.clone()));
+        let listed = Arc::new(Mutex::new(json!([item])));
+        let live_items = listed.clone();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let server_snapshot = current.clone();
         let seen = calls.clone();
@@ -288,7 +302,7 @@ mod tests {
                 },
                 "paseo.backgroundWork.list" => {
                     seen.lock().unwrap().push(request["params"].clone());
-                    Some(json!({"items":server_snapshot.lock().unwrap()["session"]["paseoBackgroundWork"]}))
+                    Some(json!({"items":*live_items.lock().unwrap()}))
                 }
                 "paseo.backgroundWork.stop" => {
                     seen.lock().unwrap().push(request["params"].clone());
@@ -377,5 +391,28 @@ mod tests {
         }).unwrap();
         visual.run_until_parked();
         assert_eq!(calls.lock().unwrap().len(), 4);
+        for (revision, stale) in [(3, Value::Null), (4, json!([]))] {
+            // A short sidecar reconnect can be invisible to the desktop transport.
+            window.update(visual, |view, _, _| {
+                view.remote_state.background_work.sync(&json!({"paseoBackgroundWork":[]}));
+            }).unwrap();
+            {
+                let mut snapshot = current.lock().unwrap();
+                snapshot["revision"] = json!(revision);
+                let session = snapshot["session"].as_object_mut().unwrap();
+                session.insert("paseoBackgroundWorkCount".into(), json!(1));
+                if stale.is_null() {
+                    session.remove("paseoBackgroundWork");
+                } else {
+                    session.insert("paseoBackgroundWork".into(), stale);
+                }
+            }
+            window.update(visual, |view, _, cx| view.refresh_remote_snapshot(cx)).unwrap();
+            visual.run_until_parked();
+            window.update(visual, |view, _, _| {
+                assert_eq!(view.remote_state.background_work.items[0].id, "job");
+            }).unwrap();
+        }
+        assert_eq!(calls.lock().unwrap().len(), 6);
     }
 }

@@ -154,6 +154,10 @@ pub(crate) enum ComposerNavigation {
         model: Option<String>,
     },
 }
+enum PostSendNavigation {
+    Turn(u64),
+    FollowUp(String),
+}
 pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
 /// The review card asked to open the session's recorded changes.
 pub(crate) struct OpenSessionChanges(pub(crate) crate::review::ReviewTab);
@@ -162,6 +166,8 @@ pub(crate) struct Conversation {
     fork_confirmation: Option<fork::Confirmation>,
     forking: bool,
     fork_context: Option<ForkContextSeed>,
+    pending_fork_context: Option<fork::PendingContext>,
+    pending_post_send_nav: Option<(PostSendNavigation, ComposerNavigation)>,
     fan_out: fan_out::State,
     pending_fan_out_send: Option<(String, Vec<std::path::PathBuf>)>,
     fan_out_waiting_for_attachments: Option<Vec<std::path::PathBuf>>,
@@ -658,6 +664,8 @@ impl Conversation {
             fork_confirmation: None,
             forking: false,
             fork_context: None,
+            pending_fork_context: None,
+            pending_post_send_nav: None,
             fan_out: Default::default(),
             pending_fan_out_send: None,
             fan_out_waiting_for_attachments: None,
@@ -973,10 +981,11 @@ impl Conversation {
             return;
         }
         let was_has_messages = self.summary.has_messages;
+        let generation = self.submission_generation;
         if !self.send_follow_up(false, cx) {
             return;
         }
-        cx.emit(if was_has_messages {
+        let nav = if was_has_messages {
             ComposerNavigation::JumpNextPending {
                 exclude: self.summary.id,
             }
@@ -987,7 +996,20 @@ impl Conversation {
                 provider: self.summary.provider.clone(),
                 model: self.model.clone(),
             }
-        });
+        };
+        if self.is_remote() {
+            let submission = if self.submission_generation != generation {
+                Some(PostSendNavigation::Turn(self.submission_generation))
+            } else {
+                self.follow_ups.state.messages.last()
+                    .map(|message| PostSendNavigation::FollowUp(message.id.clone()))
+            };
+            if let Some(submission) = submission {
+                self.pending_post_send_nav = Some((submission, nav));
+            }
+        } else {
+            cx.emit(nav);
+        }
     }
     /// `invert` sends a mid-turn message the opposite way from the follow-up
     /// preference: queued when it steers, steering when it queues.
@@ -1140,6 +1162,13 @@ impl Conversation {
         self.orchestration_plan = None;
         self.orchestration_error = None;
         cx.emit(UserSubmitted);
+        if let Some(fan_out) = fan_out.as_ref().filter(|event| event.replace_source_with_first) {
+            self.attachments.clear();
+            self.fan_out.targets.clear();
+            cx.emit(fan_out.clone());
+            cx.notify();
+            return false;
+        }
         let generation = self.submission_generation;
         self.launch_prompt(prompt, cx);
         if self.busy && mode.is_some() {
@@ -1224,15 +1253,22 @@ impl Conversation {
             self.account_unavailable(cx);
             return;
         }
-        if self.settings.remote_action.is_none()
-            && !self.completion.read(cx).paseo_command(&prompt)
-            && let Err(error) = self.consume_fork_context()
-        {
-            self.input.update(cx, |input, cx| input.set_text(prompt, cx));
-            self.status = error;
-            cx.notify();
-            return;
-        }
+        let use_fork = self.settings.remote_action.is_none()
+            && !self.completion.read(cx).paseo_command(&prompt);
+        let fork_attachment = if use_fork {
+            match self.prepare_fork_attachment() {
+                Ok(path) => path,
+                Err(error) => {
+                    self.input.update(cx, |input, cx| input.set_text(prompt, cx));
+                    self.status = error;
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let local_fork = use_fork && !self.is_remote() && self.fork_context.is_some();
         self.settings.usage_limit = None;
         self.attach_account(cx);
         let worktree_message = if prompt.trim().is_empty() {
@@ -1278,6 +1314,12 @@ impl Conversation {
             || self.settings.orchestrator
             || self.settings.access == AccessMode::ReadOnly;
         let mut settings = self.settings.clone();
+        if local_fork && let Some(seed) = &self.fork_context {
+            settings.handoff = Some(monocode_core::agent::Handoff {
+                from: seed.source_provider.clone(),
+                brief: seed.text.clone(),
+            });
+        }
         if self.paseo_follow_ups() {
             settings
                 .remote_action
@@ -1329,6 +1371,14 @@ impl Conversation {
             .is_some_and(|action| action["planBlockId"].is_string())
         {
             settings.attachments.clear();
+        }
+        if let Some(path) = fork_attachment && let Some(seed) = self.fork_context.take() {
+            self.pending_fork_context = Some(fork::PendingContext {
+                seed,
+                prompt: prompt.clone(),
+                attachments: settings.attachments.clone(),
+            });
+            settings.attachments.push(path);
         }
         self.preparing_worktree = settings.new_worktree && settings.worktree_cwd.is_none();
         if self.preparing_worktree {
@@ -1384,13 +1434,19 @@ impl Conversation {
             .detach();
         cx.spawn(async move |this, cx| {
             loop {
-                let received = if remote_worker {
-                    remote_rx.recv().await
+                use crate::runtime::remote::TurnEvent;
+                let (update, snapshot) = if remote_worker {
+                    match remote_rx.recv().await {
+                        Ok(TurnEvent::Update(update, snapshot)) => (*update, snapshot),
+                        Ok(TurnEvent::Accepted) => {
+                            let _ = this.update(cx, |this, cx| this.remote_send_accepted(generation, cx));
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
                 } else {
-                    rx.recv().await.map(|update| (update, None))
-                };
-                let Ok((update, snapshot)) = received else {
-                    break;
+                    let Ok(update) = rx.recv().await else { break };
+                    (update, None)
                 };
                 // Land each update on the spinners' 30Hz beat: the reply then
                 // redraws in their frames instead of adding frames of its own.
@@ -1408,6 +1464,9 @@ impl Conversation {
                         // Ignore streaming notifications after the user stops.
                         if stopping && !finished {
                             return;
+                        }
+                        if local_fork && (update.turn_ready || finished && !stopping && update.status == "Ready") {
+                            this.fork_context = None;
                         }
                         let source_selected = this.summary.provider == source_provider
                             && this.settings.account.id == source_account;
@@ -1445,16 +1504,17 @@ impl Conversation {
                         let boundaries = snapshot.map(|snapshot| {
                             this.remote_state.unbound = false;
                             this.sync_paseo_session(&snapshot.machine, &snapshot.id, &snapshot.session, cx);
-                            snapshot.boundaries
+                            (snapshot.rewind_message_ids, snapshot.fork_rows)
                         });
                         this.transcript.update(cx, |v, cx| {
                             if let Some(window) = update.window {
                                 v.align_remote_window(window.layout, window.before);
-                                v.set_remote_pager(window.pager);
+                                v.set_paseo_history_pager(window.pager);
                             }
                             v.patch(update.start, update.rows, cx);
-                            if let Some(boundaries) = boundaries {
-                                v.set_paseo_fork_boundaries(boundaries);
+                            if let Some((rewind_message_ids, fork_rows)) = boundaries {
+                                v.set_paseo_rewind_message_ids(rewind_message_ids);
+                                v.set_paseo_fork_rows(fork_rows);
                             }
                             if stopping {
                                 v.stop_streaming(cx);
@@ -1537,6 +1597,7 @@ impl Conversation {
                             this.follow_ups.ready = true;
                         }
                         for id in update.follow_up_delivered {
+                            this.settle_follow_up_navigation(&id, true, cx);
                             if this.settings.mono.is_some() {
                                 this.mono_message_delivered(id, cx);
                             } else {
@@ -1552,6 +1613,7 @@ impl Conversation {
                             }
                         }
                         for (id, error) in update.follow_up_errors {
+                            this.settle_follow_up_navigation(&id, false, cx);
                             if this.settings.mono.is_some() {
                                 this.mono_message_failed(id, error);
                             } else {
@@ -1559,6 +1621,7 @@ impl Conversation {
                             }
                         }
                         if let Some(id) = update.delivered {
+                            this.settle_follow_up_navigation(&id, true, cx);
                             if this.settings.mono.is_some() {
                                 this.mono_message_delivered(id, cx);
                             } else {
@@ -1652,6 +1715,7 @@ impl Conversation {
                         }
                         if finished {
                             if this.is_remote() {
+                                this.remote_send_finished();
                                 this.settings.remote_action = None;
                                 this.remote_state.refreshing = false;
                             }
@@ -2065,7 +2129,7 @@ impl Conversation {
                     quoted.push('\n');
                 }
                 quoted.push('\n');
-                self.open_btw(quoted, true, cx);
+                self.open_btw_question(quoted, true, false, cx);
             }
             ResponseRequest::EditLastTurn { turn } => self.begin_edit_last_turn(*turn, window, cx),
             ResponseRequest::PaseoRewind {
@@ -2083,8 +2147,8 @@ impl Conversation {
                     cx,
                 );
             }
-            ResponseRequest::ForkFromTurn { turn, message_id, row_end } => {
-                self.confirm_fork(*turn, message_id.clone(), *row_end, window, cx);
+            ResponseRequest::ForkFromTurn { turn, row_end } => {
+                self.confirm_fork(*turn, *row_end, window, cx);
             }
             ResponseRequest::Draft { send } => self.draft_action(*send, cx),
             ResponseRequest::SaveNote {
@@ -3383,6 +3447,7 @@ impl Conversation {
             return;
         }
         self.stopping = true;
+        self.pending_post_send_nav = None;
         self.busy = false;
         self.follow_ups.resuming = false;
         self.follow_ups.continuations.clear();

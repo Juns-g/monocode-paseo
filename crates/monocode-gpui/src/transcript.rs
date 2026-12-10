@@ -11,6 +11,31 @@ mod live_turn_tests;
 #[cfg(test)]
 mod window_tests;
 pub(crate) use history::{HistoryPager, PreparedHistory, WindowLayout};
+
+#[derive(Clone)]
+pub(crate) struct PaseoForkRow {
+    pub(crate) cursor: Option<(String, u64)>,
+    pub(crate) assistant_id: Option<String>,
+    pub(crate) start: Option<u64>,
+}
+
+pub(crate) enum PaseoForkBoundary {
+    Cursor(String, u64),
+    AssistantMessage(String),
+}
+
+type PaseoForkRows = Vec<Option<PaseoForkRow>>;
+type PaseoHistoryPage = (monocode_core::store::HistoryPage, PaseoForkRows);
+pub(crate) type PaseoHistoryPager =
+    (String, Arc<dyn Fn(i64) -> Result<PaseoHistoryPage, String> + Send + Sync>);
+
+#[derive(Default)]
+struct PaseoForkRowsState {
+    rows: PaseoForkRows,
+    before: Option<i64>,
+    epoch: Option<String>,
+    pages: Arc<std::sync::Mutex<HashMap<i64, (Option<i64>, PaseoForkRows)>>>,
+}
 mod links;
 mod live_phase;
 mod mascot;
@@ -693,6 +718,7 @@ pub(crate) struct TranscriptView {
     history_failed: bool,
     /// The Paseo host window's layout, for sliding it over older rows.
     remote_window: history::RemoteWindow,
+    paseo_fork_rows: PaseoForkRowsState,
     history_search: Option<(usize, String)>,
     prepared_parsers: HashMap<usize, MarkdownParser>,
     mono: bool,
@@ -1469,7 +1495,6 @@ impl TranscriptView {
         let row_end = (start + 1..self.source.len())
             .find(|&i| self.source[i].first && self.source[i].is_prompt())
             .unwrap_or(self.source.len()) - 1;
-        let fork_message_id = paseo_message_id.clone();
         let paseo_truncated = turn_info.is_some_and(|info| info.paseo_truncated);
         let has_attachments = self.source.get(end).is_some_and(|r| {
             r.role == monocode_core::transcript::attachments::ROLE
@@ -1526,7 +1551,6 @@ impl TranscriptView {
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(ResponseRequest::ForkFromTurn {
                             turn: start,
-                            message_id: fork_message_id.clone(),
                             row_end,
                         });
                     })),
@@ -2756,6 +2780,7 @@ impl TranscriptView {
             history_pager: None,
             history_failed: false,
             remote_window: history::RemoteWindow::default(),
+            paseo_fork_rows: PaseoForkRowsState::default(),
             history_search: None,
             prepared_parsers: HashMap::new(),
             mono: false,
@@ -2873,10 +2898,60 @@ impl TranscriptView {
             cx.notify();
         }
     }
-    pub(crate) fn set_paseo_fork_boundaries(&mut self, boundaries: Vec<(usize, String)>) {
+    pub(crate) fn set_paseo_rewind_message_ids(&mut self, boundaries: Vec<(usize, String)>) {
         for (row, message_id) in boundaries {
             self.turns.entry(self.base + row).or_default().paseo_message_id = Some(message_id);
         }
+    }
+
+    pub(crate) fn set_paseo_history_pager(&mut self, pager: Option<PaseoHistoryPager>) {
+        let pager = pager.map(|(epoch, read)| {
+            let state = &mut self.paseo_fork_rows;
+            if state.epoch.as_ref() != Some(&epoch) {
+                state.epoch = Some(epoch);
+                state.pages = Default::default();
+            }
+            let pages = state.pages.clone();
+            Arc::new(move |before, all| {
+                if all {
+                    return Err("Older Paseo history pages load as you scroll".into());
+                }
+                let (page, boundaries) = read(before)?;
+                if let Ok(mut pages) = pages.lock() {
+                    pages.insert(before, (page.before, boundaries));
+                }
+                Ok(page)
+            }) as HistoryPager
+        });
+        self.set_remote_pager(pager);
+    }
+
+    pub(crate) fn set_paseo_fork_rows(&mut self, rows: PaseoForkRows) {
+        let state = &mut self.paseo_fork_rows;
+        state.rows.resize_with(self.base, || None);
+        state.rows.extend(rows);
+        state.before = self.history_before;
+    }
+
+    pub(crate) fn paseo_fork_boundary(&self, start: usize, end: usize) -> Option<PaseoForkBoundary> {
+        let rows = &self.paseo_fork_rows.rows;
+        let turn = rows.get(start..=end.min(rows.len().checked_sub(1)?))?;
+        // A tool that runs in the background can fold an update from after the next prompt.
+        let next_start = rows.get(end + 1..).and_then(|rows| {
+            rows.iter().flatten().find_map(|row| row.start)
+        });
+        turn.iter().rev().flatten().find_map(|row| {
+            let (epoch, seq) = row.cursor.as_ref()?;
+            next_start.is_none_or(|next| *seq < next)
+                .then(|| PaseoForkBoundary::Cursor(epoch.clone(), *seq))
+        }).or_else(|| {
+            turn.iter().rev().flatten().find_map(|row| {
+                if row.cursor.as_ref().zip(next_start).is_some_and(|((_, end), next)| *end >= next) {
+                    return None;
+                }
+                row.assistant_id.clone().map(PaseoForkBoundary::AssistantMessage)
+            })
+        })
     }
 
     pub(crate) fn set_fork_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -3402,6 +3477,19 @@ impl TranscriptView {
         self.rebuild(start, cx);
     }
     fn rebuild(&mut self, start: usize, cx: &mut Context<Self>) {
+        let state = &mut self.paseo_fork_rows;
+        // The history reader and its row metadata arrive together. Only prepend metadata
+        // after the transcript accepts the page and advances its history cursor.
+        if state.before != self.history_before {
+            if let Some(before) = state.before
+                && let Ok(mut pages) = state.pages.lock()
+                && let Some((next, rows)) = pages.remove(&before)
+                && next == self.history_before && self.base >= rows.len()
+            {
+                state.rows.splice(..0, rows);
+            }
+            state.before = self.history_before;
+        }
         self.rebuild_rows(start, cx);
         cx.notify();
     }

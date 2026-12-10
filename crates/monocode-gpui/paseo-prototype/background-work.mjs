@@ -1,16 +1,15 @@
-const EMPTY_ITEMS=[];
-
 export class PaseoBackgroundWork {
   constructor(host,onChange){
     this.host=host;
     this.onChange=onChange;
     this.byAgent=new Map();
+    this.listing=new Map();
     this.sequence=0;
     this.observation=null;
   }
   features(){return this.host.client.getLastServerInfoMessage()?.features;}
   items(agentId){
-    if(this.features()?.agentBackgroundWork===true)return this.byAgent.get(agentId)?.items??EMPTY_ITEMS;
+    if(this.features()?.agentBackgroundWork===true)return this.byAgent.get(agentId)?.items;
   }
   normalize(items){
     const supportsStop=this.features()?.agentBackgroundWorkStop===true;
@@ -42,12 +41,27 @@ export class PaseoBackgroundWork {
         this.replace(agentId,this.normalize(items),++this.sequence);
       },
     });
+    void this.resync(observation);
+  }
+  async resync(observation){
+    for(const sessionId of [...this.host.histories.keys()]){
+      if(this.observation!==observation)return;
+      await this.list({sessionId}).catch(()=>{});
+    }
   }
   async list({sessionId}){
     this.host.identity();
     if(this.features()?.agentBackgroundWork!==true)throw Error('Update the host to see background work.');
-    const {agent}=await this.host.target(sessionId);
+    const listing=this.listing;
+    if(!listing.has(sessionId)){
+      const request=this.fetch(sessionId).finally(()=>listing.delete(sessionId));
+      listing.set(sessionId,request);
+    }
+    return listing.get(sessionId);
+  }
+  async fetch(sessionId){
     const cache=this.byAgent,sequence=++this.sequence;
+    const {agent}=await this.host.target(sessionId);
     const items=this.normalize(await this.host.client.listAgentBackgroundWork(agent.id));
     this.host.identity();
     // Keep a newer push or list that arrived while the list RPC was in flight.
@@ -66,6 +80,7 @@ export class PaseoBackgroundWork {
     const observation=this.observation;
     this.observation=null;
     this.byAgent=new Map();
+    this.listing=new Map();
     observation?.release().catch(()=>{});
   }
 }

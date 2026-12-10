@@ -53,6 +53,15 @@ function withTimeout(promise, ms, message) {
   ]).finally(() => clearTimeout(timer));
 }
 
+function sshTarget(connection) {
+  if (typeof connection !== 'string' || !connection.startsWith('ssh://')) return {};
+  try {
+    const {username, hostname, port} = new URL(connection);
+    if (username && hostname) return {sshTarget: `ssh://${username}@${hostname}${port ? `:${port}` : ''}`};
+  } catch {}
+  return {};
+}
+
 const FAILURE_STATUS_MS = 30000;
 // SDK/socket errors may quote the target; the saved connection (pairing offer) must never leave this process.
 export function redactConnection(message, connection) {
@@ -177,6 +186,7 @@ export class HostRegistry {
             enabled: Boolean(h.enabled),
             status,
             targetDescription: h.targetDescription ?? '',
+            ...sshTarget(h.connection),
             lastOnlineAt: origin?.lastOnlineAt ?? h.lastOnlineAt ?? null,
             error: recentFailure?.error ?? (connected ? null : origin?.error ?? null),
             connected,
@@ -191,6 +201,7 @@ export class HostRegistry {
       return {supported: false, self: fallbackSelf, hosts: []};
     }
     const dir = await this.originDirectory(force);
+    const registrations = new Map((this.readSavedHosts?.() ?? []).map(row => [row.registrationId, row]));
     const self = {
       serverId: dir?.self?.serverId || fallbackSelf.serverId,
       label: dir?.self?.label || fallbackSelf.label,
@@ -212,6 +223,7 @@ export class HostRegistry {
           enabled: Boolean(h.enabled),
           status: h.status,
           targetDescription: h.targetDescription ?? '',
+          ...sshTarget(registrations.get(h.registrationId)?.connection),
           lastOnlineAt: h.lastOnlineAt ?? null,
           error: h.error ?? null,
           connected,

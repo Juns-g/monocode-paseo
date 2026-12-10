@@ -276,20 +276,31 @@ fn descendant_summary(counts: &DescendantCounts) -> (gpui::Hsla, String) {
     (status_color(status, false), t(key).replace("{count}", &count.to_string()))
 }
 
-fn finished_subagents(nodes: &[DescendantNode]) -> Vec<String> {
-    fn visit(nodes: &[DescendantNode], seen: &mut HashSet<String>, ids: &mut Vec<String>) {
+fn finished_subagents(nodes: &[DescendantNode]) -> Vec<ArchiveSubagentTarget> {
+    fn visit<'a>(
+        nodes: &'a [DescendantNode],
+        seen: &mut HashSet<(&'a str, &'a str)>,
+        targets: &mut Vec<ArchiveSubagentTarget>,
+    ) -> bool {
+        let mut has_active = false;
         for node in nodes {
-            if node.status == "done" && !node.archived && !node.needs_input
-                && seen.insert(node.agent_id.clone())
+            let has_active_children = visit(&node.children, seen, targets);
+            has_active |= !node.archived || has_active_children;
+            if matches!(node.status.as_str(), "done" | "idle")
+                && !node.archived && !node.needs_input && !has_active_children
+                && seen.insert((&node.server_id, &node.agent_id))
             {
-                ids.push(node.agent_id.clone());
+                targets.push(ArchiveSubagentTarget {
+                    server_id: (!node.server_id.is_empty()).then(|| node.server_id.clone()),
+                    agent_id: node.agent_id.clone(),
+                });
             }
-            visit(&node.children, seen, ids);
         }
+        has_active
     }
-    let mut ids = Vec::new();
-    visit(nodes, &mut HashSet::new(), &mut ids);
-    ids
+    let mut targets = Vec::new();
+    visit(nodes, &mut HashSet::new(), &mut targets);
+    targets
 }
 
 fn status_color(status: &str, archived: bool) -> gpui::Hsla {
@@ -506,17 +517,17 @@ impl Conversation {
         let root_server = &tree.root.server_id;
         let counts = &tree.counts;
         let include_archived = state.show_archived || counts.active == 0;
-        let remote_agent_ids = finished_subagents(&tree.children);
+        let targets = finished_subagents(&tree.children);
         let header = div()
             .flex().items_center().flex_wrap().gap_1().flex_shrink_0().px_3().py_2()
             .child(div().flex_1().font_weight(gpui::FontWeight::MEDIUM).child(t("Subagents")))
-            .when(!remote_agent_ids.is_empty(), |d| {
+            .when(!targets.is_empty(), |d| {
                 d.child(tool_pill("paseo-archive-finished", "Archive finished")
                     .debug_selector(|| "paseo-archive-finished".into())
                     .child(t("Archive finished"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_paseo_panel(cx);
-                        cx.emit(ArchiveSubagentsRequest { targets: remote_agent_ids.iter().cloned().map(|agent_id| crate::conversation::ArchiveSubagentTarget { server_id: None, agent_id }).collect() });
+                        cx.emit(ArchiveSubagentsRequest { targets: targets.clone() });
                     })))
             })
             .when(counts.archived > 0 && counts.active > 0, |d| {
@@ -921,16 +932,23 @@ mod tests {
     fn capsule_summary_and_archive_include_nested_finished_subagents() {
         let tree = parse_tree(json!({
             "children": [
-                {"agentId":"parent","status":"running","children":[
-                    {"agentId":"finished","status":"done","archived":false},
-                    {"agentId":"archived","status":"done","archived":true}
+                {"serverId":"local","agentId":"parent","status":"done","children":[
+                    {"agentId":"archived","status":"done","archived":true,"children":[
+                        {"serverId":"remote","agentId":"finished","status":"done"}
+                    ]}
+                ]},
+                {"serverId":"local","agentId":"finished","status":"idle","children":[
+                    {"agentId":"old","archived":true}
                 ]},
                 {"agentId":"attention","status":"attention","needsInput":true},
                 {"agentId":"failed","status":"error"}
             ],
             "counts":{"total":5,"active":4,"running":1,"done":1,"archived":1}
         })).unwrap();
-        assert_eq!(finished_subagents(&tree.children), ["finished"]);
+        assert_eq!(finished_subagents(&tree.children), [
+            ArchiveSubagentTarget { server_id: Some("remote".into()), agent_id: "finished".into() },
+            ArchiveSubagentTarget { server_id: Some("local".into()), agent_id: "finished".into() },
+        ]);
         assert_eq!(descendant_summary(&tree.counts).1, "1 running");
         let archived = DescendantCounts { total: 2, archived: 2, ..Default::default() };
         assert_eq!(descendant_summary(&archived).1, "all archived");

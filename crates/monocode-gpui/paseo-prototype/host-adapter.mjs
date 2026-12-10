@@ -3,7 +3,7 @@ import {deriveAgentStateBucket} from 'paseo-source/packages/protocol/src/agent-s
 import {createHash} from 'node:crypto';
 import {readFileSync,writeFileSync,renameSync,mkdirSync,realpathSync,statSync} from 'node:fs';
 import {join,isAbsolute,resolve,dirname,basename} from 'node:path';
-import {Controller,STEER_ATTACHMENTS_ERROR,boundedEntries,joinEntries} from './controller.mjs';
+import {Controller,STEER_ATTACHMENTS_ERROR,boundedEntries,isBusy,joinEntries} from './controller.mjs';
 import {parseQuestionFormQuestions} from 'paseo-source/packages/app/src/components/question-form-card-core.ts';
 import {fullAccessMode,nativeModel,nativeSettings,configuration} from './configuration.mjs';
 import {SyncTransfers} from '../../../host/sync-transfer.ts';
@@ -183,6 +183,8 @@ export function projectBlocks(page,entries=page.displayEntries??page.entries,req
       prompt=null;
     }
     const block={id:`${page.epoch}:${entry.seqStart}`,role,text:item.text??item.message??'',sentAt:at};
+    if(Number.isSafeInteger(entry.seqEnd))block.paseoCursor={epoch:page.epoch,seq:entry.seqEnd};
+    if(role==='assistant'&&item.messageId)block.paseoMessageId=item.messageId;
     // Turns no prompt started (agent notices, heartbeats, autonomous continuations) stamp their own metrics: keep them off the prompt's turn.
     if(entry.turnMetrics?.length&&!(prompt?.providerTurnId&&entry.turnId&&entry.turnId!==prompt.providerTurnId)){
       block.paseoTurnMetrics=projectMetrics(entry.turnMetrics);
@@ -634,7 +636,9 @@ export class PaseoHost {
       paseoRewindModes:supportedRewindModes(entry.agent,this.client.getLastServerInfoMessage()),
       historyWindow:{epoch:page.epoch,before:!tripped&&h.page?.hasOlder&&h.entries.length?h.entries[0].seqStart:null}};
     const backgroundWork=this.backgroundWork.items(id);
-    if(backgroundWork)session.paseoBackgroundWork=backgroundWork;
+    if(backgroundWork!==undefined)session.paseoBackgroundWork=backgroundWork;
+    if(this.backgroundWork.features()?.agentBackgroundWork===true)
+      session.paseoBackgroundWorkCount=Number(entry.agent.backgroundWork?.count??0);
     if(entry.agent.sessionMetrics?.length)session.paseoSessionMetrics=projectMetrics(entry.agent.sessionMetrics);
     const nextInput=s.status==='running'?null:nextInputToken(h.entries,id);
     if(nextInput)session.paseoNextInput={token:nextInput};
@@ -1284,8 +1288,25 @@ export class PaseoHost {
     }
     if(method==='sessions.syncChunk')return {result:this.transfers.chunk(p.sessionId,p.transfer,p.offset)};
     if(method==='commands.dispatch')return {result:await this.command(p)};
-    if(method==='sessions.update'){
-      const e=await this.target(p.sessionId);if(e.projectId!==p.projectId)throw Error('Wrong project');
+    if(method==='sessions.update'||method==='paseo.archiveIfIdle'){
+      const onlyIdle=method==='paseo.archiveIfIdle';
+      let e=await this.target(p.sessionId); // Revalidates identity and fetches live agent state.
+      if(onlyIdle){
+        if(e.agent.archivedAt)return {result:{archived:false,alreadyArchived:true}};
+        if(isBusy(e.agent))return {result:{archived:false,reason:'busy'}};
+        // The sidebar directory can exclude older agents. Query all live children by label, across workspaces.
+        const children=await this.client.fetchAgentHistory({
+          filter:{includeArchived:false,labels:{'paseo.parent-agent-id':e.agent.id}},page:{limit:1},
+        });
+        this.identity();
+        if(children.entries.some(({agent})=>!agent.archivedAt&&agent.labels?.['paseo.parent-agent-id']===e.agent.id))
+          return {result:{archived:false,reason:'has_active_children'}};
+        e=await this.target(p.sessionId);
+        if(e.agent.archivedAt)return {result:{archived:false,alreadyArchived:true}};
+        if(isBusy(e.agent))return {result:{archived:false,reason:'busy'}};
+        p={sessionId:e.agent.id,projectId:e.projectId,archived:true};
+      }
+      if(e.projectId!==p.projectId)throw Error('Wrong project');
       // Exactly one field per operation avoids partial multi-field mutations.
       if(Object.keys(p).filter(k=>!['sessionId','projectId'].includes(k)).length!==1)throw Error('One supported session change required');
       const agent=e.agent,anchor=e.paseoWorkspaceAnchorId===agent.id;
@@ -1364,7 +1385,7 @@ export class PaseoHost {
         if(touchedWorkspaces.has(row.agent.workspaceId??row.agent.id))this.bumpAgentMutation(row.agent.id,false);
       }
       this.directoryAt=Date.now();
-      return {result:summary(e,e.projectId)};
+      return {result:onlyIdle?{archived:true,sessionId:agent.id}:summary(e,e.projectId)};
     }
     if(method==='paseo.checkCleanup'){
       const attempt=this.attempts.values[p.commandId];

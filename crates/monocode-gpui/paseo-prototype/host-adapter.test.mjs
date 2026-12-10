@@ -129,12 +129,15 @@ test('actual native Blocks retain all prose, tool state, stable ids, user timest
   const page={epoch:'e',agent:{status:'idle'},entries:[
     {seqStart:1,timestamp:1000,item:{type:'user_message',text:'question'}},
     {seqStart:2,timestamp:2000,item:{type:'reasoning',text:'thinking'}},
-    {seqStart:3,timestamp:3000,item:{type:'tool_call',callId:'c',name:'read',status:'failed',detail:{type:'read',filePath:'a.rs',content:'x'}}},
-    {seqStart:4,timestamp:4000,item:{type:'assistant_message',text:'report'}},
+    {seqStart:3,seqEnd:8,timestamp:3000,item:{type:'tool_call',callId:'c',name:'read',status:'failed',detail:{type:'read',filePath:'a.rs',content:'x'}}},
+    {seqStart:4,seqEnd:4,timestamp:4000,item:{type:'assistant_message',text:'report',messageId:'assistant-id'}},
     {seqStart:5,timestamp:5000,item:{type:'assistant_message',text:'follow-up'}}]};
   const blocks=projectBlocks(page);assert.deepEqual(blocks.map(b=>b.role),['user','reasoning','tool','assistant','assistant']);
   assert.equal(blocks[0].startedAt,1000);assert.equal(blocks[0].durationMs,4000);assert.equal(blocks[2].tool.status,'failed');
   assert.equal(blocks[2].tool.nativeName,'read');assert.deepEqual(JSON.parse(blocks[2].tool.nativeInput),{filePath:'a.rs'});
+  assert.equal(blocks[0].paseoCursor,undefined);
+  assert.deepEqual(blocks[2].paseoCursor,{epoch:'e',seq:8});
+  assert.equal(blocks[3].paseoMessageId,'assistant-id');
   assert.deepEqual(blocks.map(b=>b.id),projectBlocks(page).map(b=>b.id));
 });
 test('snapshot, unchanged and delta all traverse production adapter; identity mismatch refuses',async()=>{
@@ -1405,7 +1408,7 @@ test('projectBlocks emits paseoMessageId preferring providerMessageId and preser
     {seqStart:4,seqEnd:4,timestamp:4000,item:{type:'user_message',text:'legacy-no-id'}}]});
   assert.equal(blocks[0].paseoMessageId,'prov-1');
   assert.equal(blocks[0].paseoTruncated,undefined);
-  assert.equal(blocks[1].paseoMessageId,undefined);
+  assert.equal(blocks[1].paseoMessageId,'asst-1');
   assert.equal(blocks[2].paseoMessageId,'msg-huge');
   assert.equal(blocks[2].paseoTruncated,true);
   assert.equal(blocks[3].paseoMessageId,undefined);
@@ -2724,6 +2727,7 @@ test('background work observations update only their session revision, beat stal
   const f=fixture(),observers=[];let releases=0;try{
     const features={agentBackgroundWork:false,agentBackgroundWorkStop:true};
     f.client.getLastServerInfoMessage=()=>({serverId:SERVER,features});
+    f.a.backgroundWork={count:1};
     f.client.observeAgentBackgroundWork=()=>({
       subscribe:observer=>observers.push(observer),
       release:async()=>{releases++;},
@@ -2737,7 +2741,8 @@ test('background work observations update only their session revision, beat stal
     assert.equal(observers.length,1);
     const sync=async revision=>(await f.host.request('sessions.sync',{sessionId:'a',revision})).result;
     const first=await sync(),{directoryAt,directoryGeneration}=f.host;
-    assert.deepEqual(first.value.session.paseoBackgroundWork,[]);
+    assert.equal(first.value.session.paseoBackgroundWork,undefined);
+    assert.equal(first.value.session.paseoBackgroundWorkCount,1);
     const work={id:'shell-1',kind:'shell',description:null,command:'sleep 5',startedAt:f.a.updatedAt,canStop:true,stopToken:'token'};
     const push=(agentId,items,observer=observers.at(-1))=>observer.update({type:'agent.background_work.update',payload:{agentId,items}});
     push('other',[work]);
@@ -2763,13 +2768,52 @@ test('background work observations update only their session revision, beat stal
     assert.equal(f.host.directoryAt,directoryAt);
     assert.equal(f.host.directoryGeneration,directoryGeneration);
 
+    let reconnectList;
+    const reconnectStarted=new Promise(started=>{
+      f.client.listAgentBackgroundWork=id=>new Promise(resolve=>{reconnectList=resolve;started(id);});
+    });
     connect();
     assert.equal(releases,1);
     assert.equal(observers.length,2);
     push('a',[work],observers[0]);
-    assert.equal((await sync(cleared.value.revision)).kind,'unchanged');
+    assert.equal(await reconnectStarted,'a');
+    const disconnected=await sync(cleared.value.revision);
+    assert.equal(disconnected.value.session.paseoBackgroundWork,undefined);
+    assert.equal(disconnected.value.session.paseoBackgroundWorkCount,1);
+    const listing=f.host.backgroundWork.listing.get('a');
+    reconnectList([work]);
+    await listing;
+    const restored=await sync(disconnected.value.revision);
+    assert.deepEqual(restored.value.session.paseoBackgroundWork,[work]);
     f.host.close();
     assert.equal(releases,2);
+  }finally{f.close();}
+});
+
+test('archiveIfIdle checks the live agent and the full labeled child directory before archiving',async()=>{
+  const f=fixture(),archives=[],queries=[];try{
+    await f.host.directory();
+    const history=f.client.fetchAgentHistory;
+    let child={id:'older-child',workspaceId:'another-workspace',labels:{'paseo.parent-agent-id':'a'}};
+    f.client.fetchAgentHistory=async params=>{
+      if(!params.filter.labels)return history(params);
+      queries.push(params);
+      return {entries:child?[{agent:child}]:[]};
+    };
+    f.client.archiveAgent=async id=>{archives.push(id);f.a.archivedAt=f.a.updatedAt;return {archivedAt:f.a.archivedAt};};
+    const archive=async()=>(await f.host.request('paseo.archiveIfIdle',{sessionId:'a'})).result;
+    f.client.fetchAgent=async id=>({agent:{...f.a,id,status:'running'}});
+    assert.deepEqual(await archive(),{archived:false,reason:'busy'});
+    assert.equal(queries.length,0);
+    f.client.fetchAgent=async id=>({agent:{...f.a,id}});
+    assert.deepEqual(await archive(),{archived:false,reason:'has_active_children'});
+    assert.deepEqual(queries[0].filter,{includeArchived:false,labels:{'paseo.parent-agent-id':'a'}});
+    assert.deepEqual(archives,[]);
+    child={...child,archivedAt:f.a.updatedAt};
+    assert.deepEqual(await archive(),{archived:true,sessionId:'a'});
+    assert.equal(f.host.entries.get('a').agent.archivedAt,f.a.updatedAt);
+    assert.deepEqual(await archive(),{archived:false,alreadyArchived:true});
+    assert.deepEqual(archives,['a']);
   }finally{f.close();}
 });
 

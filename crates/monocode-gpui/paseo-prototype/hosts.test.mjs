@@ -8,6 +8,25 @@ import {HostRegistry,hostStateDirectory} from './hosts.mjs';
 
 const TOKEN = 'A'.repeat(43);
 
+test('host list preserves the SSH username from its saved registration without exposing secrets', async () => {
+  const rows = [
+    {registrationId:'ssh',serverId:'ssh-host',enabled:true,targetDescription:'ssh://fixture:22 (daemon port 6973)',
+      connection:'ssh://agent@fixture:22?daemonPort=6973&password=secret'},
+    {registrationId:'relay',serverId:'relay-host',enabled:true,connection:'https://fixture/#offer=secret'},
+  ];
+  const origin = makeOrigin({hosts: rows.map(({connection,...row}) => row)});
+  for (const transport of ['auto', 'routed']) {
+    const registry = new HostRegistry({
+      originClient:origin,baseDirectory:tmpdir(),token:TOKEN,transport,
+      readSavedHosts:()=>rows,createAdapter:()=>{},createServer:()=>{},createRoutedClient:()=>{},
+    });
+    const listing = await registry.list();
+    assert.equal(listing.hosts[0].sshTarget,'ssh://agent@fixture:22');
+    assert.equal(listing.hosts[1].sshTarget,undefined);
+    assert.doesNotMatch(JSON.stringify(listing),/secret|daemonPort/);
+  }
+});
+
 function makeOrigin({
   serverId = 'local-mac-server',
   hostname = 'MacBook-Pro',

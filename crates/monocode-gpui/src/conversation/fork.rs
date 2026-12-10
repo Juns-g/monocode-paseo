@@ -1,14 +1,23 @@
 use super::*;
-use crate::{i18n::t, modal};
+use crate::{i18n::t, modal, transcript::PaseoForkBoundary};
 use serde::Deserialize;
 use serde_json::json;
 
 pub(super) struct Confirmation {
     excerpt: String,
-    message_id: Option<String>,
+    boundary: Option<PaseoForkBoundary>,
+    row_end: usize,
     local_seed: Option<ForkContextSeed>,
     focus: gpui::FocusHandle,
 }
+
+pub(super) struct PendingContext {
+    pub(super) seed: ForkContextSeed,
+    pub(super) prompt: String,
+    pub(super) attachments: Vec<std::path::PathBuf>,
+}
+
+const MISSING_BOUNDARY: &str = "Selected turn has no Paseo fork boundary.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,7 +44,6 @@ impl Conversation {
     pub(super) fn confirm_fork(
         &mut self,
         turn: usize,
-        message_id: Option<String>,
         row_end: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -43,10 +51,17 @@ impl Conversation {
         if self.forking || !self.can_fork(cx) {
             return;
         }
-        let rows = self.transcript.read(cx).history_rows();
+        let transcript = self.transcript.read(cx);
+        let rows = transcript.history_rows();
         let Some((through, prompt)) = rows.get(..=row_end).zip(rows.get(turn)) else {
             return;
         };
+        let boundary = self.is_remote().then(|| transcript.paseo_fork_boundary(turn, row_end)).flatten();
+        if self.is_remote() && boundary.is_none() && through.len() < rows.len() {
+            self.status = t(MISSING_BOUNDARY);
+            cx.notify();
+            return;
+        }
         let trimmed = prompt.text.trim();
         let mut chars = trimmed.chars();
         let mut excerpt: String = chars.by_ref().take(160).collect();
@@ -56,7 +71,8 @@ impl Conversation {
         let focus = cx.focus_handle();
         self.fork_confirmation = Some(Confirmation {
             excerpt,
-            message_id,
+            boundary,
+            row_end,
             local_seed: (!self.is_remote()).then(|| ForkContextSeed {
                 title: Some(self.summary.title.clone()),
                 text: monocode_core::response::handoff(through),
@@ -107,6 +123,13 @@ impl Conversation {
             emit(seed, None, cx);
             return;
         }
+        if confirmation.boundary.is_none()
+            && confirmation.row_end + 1 != self.transcript.read(cx).history_rows().len()
+        {
+            self.status = t(MISSING_BOUNDARY);
+            cx.notify();
+            return;
+        }
         let Some(client) = self.remote_state.client.clone() else {
             return;
         };
@@ -121,8 +144,14 @@ impl Conversation {
             let machine = remote.machine(&client)?;
             let session_id = remote.session_id.ok_or("Missing remote session")?;
             let mut params = json!({"sessionId": session_id});
-            if let Some(message_id) = confirmation.message_id {
-                params["boundaryMessageId"] = json!(message_id);
+            match confirmation.boundary {
+                Some(PaseoForkBoundary::Cursor(epoch, seq)) => {
+                    params["boundaryCursor"] = json!({"epoch":epoch,"seq":seq});
+                }
+                Some(PaseoForkBoundary::AssistantMessage(id)) => {
+                    params["boundaryMessageId"] = json!(id);
+                }
+                None => {}
             }
             let result = client.request(&machine.id, "paseo.forkContext", params)?;
             let source_workspace_id = if source_workspace_id.is_none() && !new_worktree {
@@ -230,37 +259,31 @@ impl Conversation {
         )
     }
 
-    pub(super) fn consume_fork_context(&mut self) -> Result<(), String> {
+    pub(super) fn prepare_fork_attachment(&self) -> Result<Option<std::path::PathBuf>, String> {
         let Some(seed) = self.fork_context.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
-        if seed.is_remote_paseo {
-            if !self.paseo_allows_text_attachments()
-                || !self.remote_state.capabilities.contains("attachments.upload")
-            {
-                return Err(t("This Paseo host cannot send forked context as a text attachment."));
-            }
-            let dir = locked(&self.store)?
-                .thread_attachments_dir(self.summary.id)?
-                .unwrap_or_else(|| std::env::temp_dir().join("monocode-attachments"));
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let path = dir.join(format!("paseo-fork-context-{}.txt", monocode_core::mono::new_id()));
-            std::fs::write(&path, &seed.text).map_err(|e| e.to_string())?;
-            self.attachments.push(path);
-            if let Err(error) = monocode_core::composer::validate_attachments(&self.attachments) {
-                if let Some(path) = self.attachments.pop() {
-                    let _ = std::fs::remove_file(path);
-                }
-                return Err(error);
-            }
-        } else {
-            self.settings.handoff = Some(monocode_core::agent::Handoff {
-                from: seed.source_provider.clone(),
-                brief: seed.text.clone(),
-            });
+        if !seed.is_remote_paseo {
+            return Ok(None);
         }
-        self.fork_context = None;
-        Ok(())
+        if !self.paseo_allows_text_attachments()
+            || !self.remote_state.capabilities.contains("attachments.upload")
+        {
+            return Err(t("This Paseo host cannot send forked context as a text attachment."));
+        }
+        let dir = locked(&self.store)?
+            .thread_attachments_dir(self.summary.id)?
+            .unwrap_or_else(|| std::env::temp_dir().join("monocode-attachments"));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("paseo-fork-context-{}.txt", monocode_core::mono::new_id()));
+        std::fs::write(&path, &seed.text).map_err(|e| e.to_string())?;
+        let mut attachments = self.attachments.clone();
+        attachments.push(path.clone());
+        if let Err(error) = monocode_core::composer::validate_attachments(&attachments) {
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+        Ok(Some(path))
     }
 }
 
@@ -320,9 +343,35 @@ mod tests {
             assert_eq!(view.transcript.read(cx).history_rows()[3].text, "Later answer");
             assert!(view.settings.handoff.is_none());
             view.apply_fork_context(request.seed.clone(), cx);
-            view.consume_fork_context().unwrap();
-            assert!(view.fork_context.is_none());
-            assert_eq!(view.settings.handoff.as_ref().unwrap().brief, request.seed.text);
+            assert!(view.prepare_fork_attachment().unwrap().is_none());
+            assert_eq!(view.fork_context.as_ref().unwrap().text, request.seed.text);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn local_fork_keeps_context_after_provider_startup_failure(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+        let missing_cwd = std::env::temp_dir().join(monocode_core::mono::new_id());
+        let summary = store.create("codex", missing_cwd.to_str().unwrap()).unwrap();
+        let window = cx.open_window(size(px(900.), px(680.)), |_, cx| {
+            let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+            view.loaded = true;
+            view.apply_fork_context(ForkContextSeed {
+                title: None, text: "Earlier conversation".into(), item_count: 2,
+                source_provider: "codex".into(), is_remote_paseo: false,
+            }, cx);
+            view
+        });
+        window.update(cx, |view, _, cx| {
+            view.input.update(cx, |input, cx| input.set_text("Continue".into(), cx));
+            view.send(cx);
+            assert!(view.busy);
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |view, _, _| {
+            assert!(!view.busy);
+            assert_ne!(view.status, "Ready");
+            assert_eq!(view.fork_context.as_ref().unwrap().text, "Earlier conversation");
         }).unwrap();
     }
 
@@ -331,8 +380,13 @@ mod tests {
         let snapshot = json!({
             "projectId":"paseo:/repo", "revision":1, "status":"idle", "updatedAt":100,
             "session":{"id":"parent", "harness":"codex", "title":"Source", "blocks":[
-                {"id":"m1","role":"user","text":"Original prompt","paseoMessageId":"boundary"},
-                {"id":"m2","role":"assistant","text":"Original reply"}
+                {"id":"epoch:1","role":"user","text":"Original prompt","paseoMessageId":"user-only"},
+                {"id":"epoch:2","role":"assistant","text":"Original reply","paseoMessageId":"assistant-id","paseoCursor":{"epoch":"epoch","seq":3}},
+                {"id":"epoch:4","role":"user","text":"Later prompt","paseoMessageId":"later-user"},
+                {"id":"epoch:5","role":"assistant","text":"Later reply","paseoMessageId":"crossed-boundary","paseoCursor":{"epoch":"epoch","seq":7}},
+                {"id":"epoch:6","role":"user","text":"Fallback prompt"},
+                {"id":"epoch:7","role":"assistant","text":"Fallback reply","paseoMessageId":"fallback-assistant"},
+                {"id":"epoch:8","role":"user","text":"Latest prompt"}
             ]}
         });
         let hosted = snapshot.clone();
@@ -371,16 +425,34 @@ mod tests {
             view
         });
         cx.run_until_parked();
-        window.update(cx, |view, window, cx| {
+        let (fallback, latest) = window.update(cx, |view, window, cx| {
             view.busy = true;
             assert!(view.can_fork(cx));
-            view.confirm_fork(0, Some("boundary".into()), 1, window, cx);
+            let prompts: Vec<_> = view.transcript.read(cx).history_rows().iter().enumerate()
+                .filter_map(|(index, row)| (row.first && row.is_prompt()).then_some(index))
+                .collect();
+            let [first, later, fallback, latest] = prompts.try_into().unwrap();
+            view.confirm_fork(later, fallback - 1, window, cx);
+            assert!(view.fork_confirmation.is_none());
+            assert_eq!(view.status, MISSING_BOUNDARY);
+            view.fork_session(false, window, cx);
+            view.confirm_fork(first, later - 1, window, cx);
+            view.fork_session(false, window, cx);
+            (fallback, latest)
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |view, window, cx| {
+            view.confirm_fork(fallback, latest - 1, window, cx);
             view.fork_session(false, window, cx);
         }).unwrap();
         cx.run_until_parked();
-        assert_eq!(*fork_calls.lock().unwrap(), [json!({"sessionId":"parent","boundaryMessageId":"boundary"})]);
+        assert_eq!(*fork_calls.lock().unwrap(), [
+            json!({"sessionId":"parent","boundaryCursor":{"epoch":"epoch","seq":3}}),
+            json!({"sessionId":"parent","boundaryMessageId":"fallback-assistant"}),
+        ]);
         let events = events.lock().unwrap();
-        let [request] = events.as_slice() else { panic!("expected exactly one fork: {events:?}") };
+        let [request, fallback] = events.as_slice() else { panic!("expected two forks: {events:?}") };
+        assert_eq!(fallback.source_workspace_id, request.source_workspace_id);
         assert_eq!(request.source_session_id, source_id);
         assert_eq!(request.source_workspace_id.as_deref(), Some("source-workspace"));
         assert_eq!(request.seed.title.as_deref(), Some("Fork title"));
@@ -391,7 +463,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn paseo_fork_context_attachment_survives_send_guard_and_consumes_once(cx: &mut TestAppContext) {
+    fn paseo_fork_context_attachment_preparation_keeps_seed_until_submission(cx: &mut TestAppContext) {
         let directory = std::env::temp_dir().join(monocode_core::mono::new_id());
         std::fs::create_dir_all(&directory).unwrap();
         let store = monocode_core::store::Store::open(&directory.join("native.db")).unwrap();
@@ -408,17 +480,16 @@ mod tests {
                     title: None, text: "Original chat history".into(), item_count: 2,
                     source_provider: "codex".into(), is_remote_paseo: true,
                 }, cx);
-                assert!(view.consume_fork_context().is_err());
+                assert!(view.prepare_fork_attachment().is_err());
                 assert!(view.fork_context.is_some());
                 view.remote_state.capabilities.insert("paseo.text-attachments".into());
-                view.consume_fork_context().unwrap();
-                view.consume_fork_context().unwrap();
-                assert!(view.fork_context.is_none());
-                assert_eq!(view.attachments.len(), 1);
-                let path = &view.attachments[0];
+                let path = view.prepare_fork_attachment().unwrap().unwrap();
+                assert!(view.fork_context.is_some());
+                assert!(view.attachments.is_empty());
                 assert_eq!(path.parent(), Some(attachment_dir.as_path()));
                 assert!(path.file_name().unwrap().to_str().unwrap().starts_with("paseo-fork-context-"));
-                assert_eq!(std::fs::read_to_string(path).unwrap(), "Original chat history");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "Original chat history");
+                view.attachments.push(path);
                 assert!(!view.remote_send_guard(cx));
                 view.remote_state.capabilities.remove("paseo.text-attachments");
                 assert!(view.remote_send_guard(cx));

@@ -2036,6 +2036,16 @@ impl Conversation {
         })
     }
     pub(super) fn open_btw(&mut self, text: String, draft: bool, cx: &mut Context<Self>) -> bool {
+        self.open_btw_question(text, draft, true, cx)
+    }
+
+    pub(super) fn open_btw_question(
+        &mut self,
+        text: String,
+        draft: bool,
+        clear_composer: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.attaching || !self.attachments.is_empty() || self.input.read(cx).is_composing() {
             return false;
         }
@@ -2074,9 +2084,11 @@ impl Conversation {
         }
         self.completion
             .update(cx, |completion, cx| completion.dismiss(cx));
-        self.input.update(cx, |input, cx| {
-            input.take(cx);
-        });
+        if clear_composer {
+            self.input.update(cx, |input, cx| {
+                input.take(cx);
+            });
+        }
         cx.notify();
         true
     }
@@ -2269,6 +2281,24 @@ mod paseo_tests {
         view.input
             .update(cx, |input, cx| input.set_text(command.into(), cx));
         view.send(cx);
+    }
+
+    #[gpui::test]
+    fn paseo_btw_selection_keeps_the_main_draft_and_typed_command_clears_it(cx: &mut gpui::TestAppContext) {
+        let fixture = Fixture::new(true, true);
+        let window = cx.open_window(size(px(900.), px(600.)), |_, cx| fixture.conversation(cx));
+        cx.run_until_parked();
+        window.update(cx, |view, _, cx| {
+            let draft = "Unsent main draft\nwith trailing whitespace  ";
+            view.input.update(cx, |input, cx| input.set_text(draft.into(), cx));
+            assert!(view.open_btw_question("> selected excerpt".into(), true, false, cx));
+            assert_eq!(view.input.read(cx).content.as_ref(), draft);
+            let sheet = view.btw.as_ref().unwrap();
+            assert_eq!(sheet.read(cx).input.read(cx).content.as_ref(), "> selected excerpt");
+            view.input.update(cx, |input, cx| input.set_text("/btw typed question".into(), cx));
+            view.open_typed_btw(cx);
+            assert!(view.input.read(cx).content.is_empty());
+        }).unwrap();
     }
 
     #[gpui::test]

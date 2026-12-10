@@ -34,6 +34,7 @@ pub(super) struct State {
     pub(super) worktree_info_loading: bool,
     pub(super) worktree_form: std::cell::RefCell<Option<gpui::WeakEntity<PaseoWorktreeForm>>>,
     error: Option<String>,
+    send_error: Option<String>,
     rejected: Option<Value>,
     snapshot: Option<Value>,
     pub(super) capabilities: std::collections::HashSet<String>,
@@ -317,6 +318,7 @@ pub(crate) struct OpenHistory {
     history: Option<(
         crate::transcript::PreparedHistory,
         HashMap<usize, monocode_core::agent::TurnInfo>,
+        Vec<Option<crate::transcript::PaseoForkRow>>,
     )>,
     /// A `paseo.history-pages` host's window: its blocks' rows and older cursor.
     window: Option<PagedWindow>,
@@ -329,7 +331,29 @@ pub(crate) struct OpenHistory {
 pub(crate) struct PagedWindow {
     pub(crate) layout: crate::transcript::WindowLayout,
     pub(crate) before: Option<i64>,
-    pub(crate) pager: Option<crate::transcript::HistoryPager>,
+    pub(crate) pager: Option<crate::transcript::PaseoHistoryPager>,
+}
+
+pub(crate) fn paseo_fork_rows(
+    snapshot: &Value,
+    layout: &crate::transcript::WindowLayout,
+) -> Vec<Option<crate::transcript::PaseoForkRow>> {
+    let mut rows = Vec::new();
+    for (block, (id, len)) in snapshot["session"]["blocks"].as_array().into_iter().flatten().zip(layout) {
+        if *len == 0 {
+            continue;
+        }
+        let cursor = block.get("paseoCursor").and_then(|cursor| {
+            Some((cursor["epoch"].as_str()?.to_owned(), cursor["seq"].as_u64()?))
+        });
+        let assistant_id = (block["role"] == "assistant")
+            .then(|| block["paseoMessageId"].as_str().filter(|id| !id.trim().is_empty()).map(str::to_owned))
+            .flatten();
+        let start = id.rsplit_once(':').and_then(|(_, seq)| seq.parse().ok());
+        rows.resize_with(rows.len() + len - 1, || None);
+        rows.push(Some(crate::transcript::PaseoForkRow { cursor, assistant_id, start }));
+    }
+    rows
 }
 
 impl PagedWindow {
@@ -364,11 +388,8 @@ fn history_pager(
     environment: String,
     session: String,
     epoch: String,
-) -> crate::transcript::HistoryPager {
-    Arc::new(move |before, all| {
-        if all {
-            return Err("Older Paseo history pages load as you scroll".into());
-        }
+) -> crate::transcript::PaseoHistoryPager {
+    (epoch.clone(), Arc::new(move |before| {
         let page = client.request(
             &machine,
             "sessions.historyBefore",
@@ -380,12 +401,14 @@ fn history_pager(
         let mut wrapper = json!({"session":{"blocks":page["blocks"]}});
         monocode_core::remote::attachments::qualify_snapshot(&mut wrapper, &environment, &session);
         let (history, turns) = monocode_core::store::Store::project_remote_history(&wrapper)?;
-        Ok(monocode_core::store::HistoryPage {
+        let layout = monocode_core::store::Store::remote_window_layout(&wrapper)?;
+        let boundaries = paseo_fork_rows(&wrapper, &layout);
+        Ok((monocode_core::store::HistoryPage {
             rows: history.rows,
             turns,
             before: page["before"].as_i64(),
-        })
-    })
+        }, boundaries))
+    }))
 }
 struct OpenTimings {
     started: std::time::Instant,
@@ -572,13 +595,22 @@ pub(crate) fn prepare_remote_open_with(
                 id,
             )?);
         }
+        let boundaries = if let Some(snapshot) = &qualified {
+            if let Some(window) = &window {
+                paseo_fork_rows(snapshot, &window.layout)
+            } else {
+                paseo_fork_rows(snapshot, &monocode_core::store::Store::remote_window_layout(snapshot)?)
+            }
+        } else {
+            Vec::new()
+        };
         let prepared = crate::transcript::PreparedHistory::new(history.rows, false);
         timings.mark("prepareMs");
-        Some((prepared, turns))
+        Some((prepared, turns, boundaries))
     } else {
         None
     };
-    let rows = history.as_ref().map_or(0, |(h, _)| h.row_count());
+    let rows = history.as_ref().map_or(0, |(h, _, _)| h.row_count());
     let mut timings = timings.finish();
     timings["rows"] = json!(rows);
     Ok(OpenHistory {
@@ -855,7 +887,8 @@ impl Conversation {
                         this.remote_state.error = remote
                             .rejected
                             .as_ref()
-                            .and_then(|rejected| rejected["error"].as_str().map(str::to_owned));
+                            .and_then(|rejected| rejected["error"].as_str().map(str::to_owned))
+                            .or_else(|| this.remote_state.send_error.clone());
                         this.remote_state.rejected = remote.rejected;
                         this.remote_state.pending = !remote.outbox.is_empty()
                             || this.remote_state.legacy_recovery_error().is_some();
@@ -880,7 +913,7 @@ impl Conversation {
                             this.settings = settings;
                             this.model = this.settings.model.clone();
                         }
-                        if let Some((history, turns)) = history {
+                        if let Some((history, turns, boundaries)) = history {
                             let preserve = this
                                 .remote_state
                                 .capabilities
@@ -893,7 +926,7 @@ impl Conversation {
                                 match window {
                                     Some(window) => {
                                         view.install_remote_window(history, window.layout, window.before, cx);
-                                        view.set_remote_pager(window.pager);
+                                        view.set_paseo_history_pager(window.pager);
                                         // The window's base is only known once it is installed.
                                         view.set_turns(turns);
                                     }
@@ -902,6 +935,7 @@ impl Conversation {
                                         view.install_prepared_history(history, cx);
                                     }
                                 }
+                                view.set_paseo_fork_rows(boundaries);
                             });
                         }
                         if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
@@ -910,7 +944,7 @@ impl Conversation {
                         }
                         this.loaded = true;
                         this.history_unloaded = false;
-                        this.status = "Ready".into();
+                        this.status = this.remote_state.error.clone().unwrap_or_else(|| "Ready".into());
                         let running = snapshot.as_ref().is_some_and(|s| s["status"] == "running");
                         if let Some(snapshot) = &snapshot {
                             this.remote_state.session_metrics = snapshot["session"].get("paseoSessionMetrics")
@@ -949,6 +983,9 @@ impl Conversation {
                         }
                         if let Some((snapshot, session_id)) = snapshot.as_ref().zip(remote.session_id.as_deref()) {
                             this.sync_paseo_session(&machine_id, session_id, &snapshot["session"], cx);
+                            if let Some(workspace) = snapshot["paseoWorkspaceId"].as_str() {
+                                this.remote_state.workspace_id = Some(workspace.into());
+                            }
                         }
                         this.remote_state.snapshot = snapshot;
                         this.sync_transcript_actions(cx);
@@ -1010,6 +1047,40 @@ impl Conversation {
         self.remote_state.workspace_id = session["paseoWorkspaceId"].as_str().map(str::to_owned);
         self.remote_state.background_work.sync(session);
         self.refresh_background_work(false, cx);
+    }
+
+    pub(super) fn remote_send_accepted(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.submission_generation != generation {
+            return;
+        }
+        self.pending_fork_context = None;
+        self.remote_state.send_error = None;
+        if matches!(self.pending_post_send_nav.as_ref(), Some((PostSendNavigation::Turn(sent), _)) if *sent == generation)
+            && let Some((_, nav)) = self.pending_post_send_nav.take()
+            && !self.stopping
+        {
+            cx.emit(nav);
+        }
+    }
+
+    pub(super) fn remote_send_finished(&mut self) {
+        let had_navigation = matches!(self.pending_post_send_nav, Some((PostSendNavigation::Turn(_), _)));
+        if had_navigation {
+            self.pending_post_send_nav = None;
+        }
+        if (had_navigation || self.pending_fork_context.is_some()) && self.status != "Ready" {
+            self.remote_state.send_error = Some(self.status.clone());
+            self.remote_state.error = Some(self.status.clone());
+        }
+    }
+
+    pub(super) fn settle_follow_up_navigation(&mut self, id: &str, accepted: bool, cx: &mut Context<Self>) {
+        if matches!(self.pending_post_send_nav.as_ref(), Some((PostSendNavigation::FollowUp(sent), _)) if sent == id)
+            && let Some((_, nav)) = self.pending_post_send_nav.take()
+            && accepted && !self.stopping
+        {
+            cx.emit(nav);
+        }
     }
 
     fn install_remote_draft(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
@@ -1201,16 +1272,19 @@ impl Conversation {
         }
         let legacy = self.remote_state.legacy_recovery_error();
         // A rejected settings-only command (a model the host couldn't confirm) has no message to put back.
-        let restorable = self
+        let restore_fork = self.pending_fork_context.is_some() && !self.remote_state.pending;
+        let restorable = restore_fork || self
             .remote_state
             .rejected
             .as_ref()
             .is_none_or(|rejected| rejected_message(rejected).is_some());
+        let restore = self.remote_state.rejected.is_some() || restore_fork;
+        let button = if restore {"Restore message"} else {"Retry"};
         Some(div().mx_2().my_2().p_3().rounded_lg().bg(content(0.04)).flex().items_center().gap_2()
             .child(div().flex_1().min_w_0().text_size(px(12.)).debug_selector(|| "remote-notice-text".into()).child(if let Some(error) = legacy {error.to_owned()} else if self.remote_state.pending {"A remote command needs confirmation. Retry uses its original command ID.".to_owned()} else {self.remote_state.error.clone().unwrap_or_default()}))
             .when(legacy.is_none() && restorable, |d| d
-            .child(crate::settings::widgets::secondary_button("remote-retry",if self.remote_state.rejected.is_some() {"Restore message"} else {"Retry"},true,false).debug_selector(|| "remote-retry".into()).child(if self.remote_state.rejected.is_some() {"Restore message"} else {"Retry"}).on_click(cx.listener(|this,_,_,cx| {
-                if this.remote_state.rejected.is_some() { this.restore_remote_message(cx); } else {this.retry_remote(cx);}
+            .child(crate::settings::widgets::secondary_button("remote-retry",button,true,false).debug_selector(|| "remote-retry".into()).child(button).on_click(cx.listener(move |this,_,_,cx| {
+                if restore { this.restore_remote_message(cx); } else {this.retry_remote(cx);}
             })))).into_any_element())
     }
     fn retry_remote(&mut self, cx: &mut Context<Self>) {
@@ -1445,7 +1519,11 @@ impl Conversation {
             cx.notify();
             return;
         }
-        if let Some(rejected) = self.remote_state.rejected.as_ref() {
+        if let Some(fork) = self.pending_fork_context.take() {
+            self.input.update(cx, |input, cx| input.set_text(fork.prompt, cx));
+            self.attachments = fork.attachments;
+            self.fork_context = Some(fork.seed);
+        } else if let Some(rejected) = self.remote_state.rejected.as_ref() {
             if let Some(message) = rejected_message(rejected) {
                 let text = if message["type"] == "compact" {
                     "/compact"
@@ -1838,6 +1916,106 @@ mod rewind_tests {
         Mutex,
         atomic::{AtomicU64, Ordering},
     };
+
+    #[gpui::test]
+    fn paseo_fork_rejected_send_restores_context_and_waits_for_accepted_navigation(cx: &mut TestAppContext) {
+        let sends = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recorded = sends.clone();
+        let host = crate::runtime::remote::TestHost::with_capabilities(
+            vec!["paseo.configure", "paseo.steer", "paseo.text-attachments", "attachments.upload", "sessions.sync"],
+            move |request| {
+                let params = &request["params"];
+                match request["method"].as_str().unwrap() {
+                    "commands.dispatch" => {
+                        if params["type"] == "send" {
+                            let mut sends = recorded.lock().unwrap();
+                            sends.push(params.clone());
+                            if sends.len() != 2 {
+                                return Some(json!({"error":"Provider rejected send"}));
+                            }
+                        }
+                        Some(json!({"sessionId":"agent","commandId":params["commandId"],"revision":3}))
+                    }
+                    "attachments.upload" => Some(json!({"offset":params["size"]})),
+                    "sessions.sync" => {
+                        let blocks = if recorded.lock().unwrap().len() >= 2 {
+                            json!([{"id":"accepted","role":"user","text":"Continue from fork"}])
+                        } else { json!([]) };
+                        Some(json!({"kind":"snapshot","value":{
+                            "projectId":"paseo:/repo","revision":3,"status":"idle","updatedAt":100,
+                            "session":{"id":"agent","harness":"codex","title":"Fork","blocks":blocks}
+                        }}))
+                    }
+                    "models.list" => Some(json!({"models":{},"errors":{}})),
+                    _ => None,
+                }
+            },
+        );
+        let root = std::env::temp_dir().join(monocode_core::mono::new_id());
+        std::fs::create_dir_all(&root).unwrap();
+        let store = monocode_core::store::Store::open(&root.join("native.db")).unwrap();
+        let project = store.remember_remote_project("env", &json!({"id":"paseo:/repo","cwd":"/repo"})).unwrap();
+        let summary = store.create("codex", &project.key).unwrap();
+        let nav = Arc::new(AtomicU64::new(0));
+        let seen = nav.clone();
+        let window = cx.open_window(size(px(900.),px(680.)), |_, cx| {
+            let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+            view.remote_state.client = Some(host.client.clone());
+            view.model = Some("gpt-6.1-sol".into());
+            cx.subscribe(&cx.entity(), move |_, _, _: &ComposerNavigation, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }).detach();
+            view.load(cx);
+            view
+        });
+        cx.run_until_parked();
+        window.update(cx, |view, _, cx| {
+            view.model = Some("gpt-6.1-sol".into());
+            view.apply_fork_context(ForkContextSeed {
+                title: None, text: "Full fork history".into(), item_count: 2,
+                source_provider: "codex".into(), is_remote_paseo: true,
+            }, cx);
+            view.input.update(cx, |input, cx| input.set_text("Continue from fork".into(), cx));
+            view.send_and_next(cx);
+            assert!(view.pending_post_send_nav.is_some());
+            assert_eq!(nav.load(Ordering::SeqCst), 0);
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |view, _, cx| {
+            assert_eq!(nav.load(Ordering::SeqCst), 0);
+            assert!(view.pending_post_send_nav.is_none());
+            assert!(view.remote_state.rejected.is_some());
+            view.restore_remote_message(cx);
+            assert_eq!(view.input.read(cx).content.as_ref(), "Continue from fork");
+            assert_eq!(view.fork_context.as_ref().unwrap().text, "Full fork history");
+            assert!(view.attachments.is_empty());
+            view.send_and_next(cx);
+            assert_eq!(nav.load(Ordering::SeqCst), 0);
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |view, _, cx| {
+            assert_eq!(nav.load(Ordering::SeqCst), 1);
+            assert!(view.pending_fork_context.is_none());
+            assert!(view.fork_context.is_none());
+            view.input.update(cx, |input, cx| input.set_text("Rejected follow-up".into(), cx));
+            view.send_and_next(cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(nav.load(Ordering::SeqCst), 1);
+        window.update(cx, |view, _, _| {
+            assert!(view.pending_post_send_nav.is_none());
+            assert!(view.remote_state.error.as_deref().unwrap().contains("Provider rejected send"));
+        }).unwrap();
+        let sends = sends.lock().unwrap();
+        assert_eq!(sends.len(), 3);
+        for send in &sends[..2] {
+            assert_eq!(send["text"], "Continue from fork");
+            assert_eq!(send["attachments"][0]["contextKind"], "chat_history");
+            assert_eq!(send["attachments"][0]["size"], "Full fork history".len());
+            assert_eq!(send["attachments"].as_array().unwrap().len(), 1);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn paseo_rewind_projects_message_ids_for_text_and_attachment_turns() {
