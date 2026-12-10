@@ -10,7 +10,7 @@ pub(super) struct EditingMenu {
 }
 
 impl Input {
-    fn editing_menu_items(&self, clipboard: bool) -> Vec<MenuItem> {
+    fn editing_menu_items(&self, clipboard: bool, clipboard_text: bool) -> Vec<MenuItem> {
         let modifier = if cfg!(target_os = "macos") {
             "⌘"
         } else {
@@ -46,6 +46,14 @@ impl Input {
             // Dispatch Paste through the focused field's ancestors, just as
             // the shortcut does: composers also accept clipboard images.
             action("paste", "Paste", "V", clipboard && !self.read_only),
+            MenuAction::new("paste-plain", crate::i18n::t("Paste as plain text"))
+                .shortcut(if cfg!(target_os = "macos") {
+                    "⌘⇧V"
+                } else {
+                    "Ctrl+Shift+V"
+                })
+                .disabled(!clipboard_text || self.read_only)
+                .into(),
             MenuItem::Separator,
             action("select-all", "Select All", "A", !self.content.is_empty()),
         ]);
@@ -68,7 +76,13 @@ impl Input {
         if self.selection.is_empty() || !self.selection.contains(&index) {
             self.move_to(index, cx);
         }
-        let items = self.editing_menu_items(cx.read_from_clipboard().is_some());
+        let clipboard = cx.read_from_clipboard();
+        let clipboard_text = clipboard.as_ref().is_some_and(|item| {
+            item.entries()
+                .iter()
+                .any(|entry| matches!(entry, gpui::ClipboardEntry::String(_)))
+        });
+        let items = self.editing_menu_items(clipboard.is_some(), clipboard_text);
         let menu = cx.new(|cx| Menu::new("Text editing", items, window, cx));
         let events = cx.subscribe_in(&menu, window, |this, _, event, window, cx| {
             this.context_menu = None;
@@ -79,6 +93,7 @@ impl Input {
                     "cut" => Box::new(Cut),
                     "copy" => Box::new(Copy),
                     "paste" => Box::new(Paste),
+                    "paste-plain" => Box::new(PastePlain),
                     "select-all" => Box::new(SelectAll),
                     _ => return,
                 };
@@ -114,9 +129,9 @@ mod tests {
         cx.update(|cx| {
             let input = cx.new(Input::new);
             input.update(cx, |input, _| {
-                let enabled = |input: &Input, clipboard| {
+                let enabled = |input: &Input, clipboard, clipboard_text| {
                     input
-                        .editing_menu_items(clipboard)
+                        .editing_menu_items(clipboard, clipboard_text)
                         .iter()
                         .filter_map(|item| match item {
                             MenuItem::Action(action) if !action.disabled => {
@@ -126,18 +141,25 @@ mod tests {
                         })
                         .collect::<Vec<_>>()
                 };
-                assert!(enabled(input, false).is_empty());
+                assert!(enabled(input, false, false).is_empty());
                 input.content = "hello".into();
                 input.selection = 0..5;
-                assert_eq!(enabled(input, true), ["cut", "copy", "paste", "select-all"]);
+                assert_eq!(
+                    enabled(input, true, true),
+                    ["cut", "copy", "paste", "paste-plain", "select-all"]
+                );
+                assert_eq!(
+                    enabled(input, true, false),
+                    ["cut", "copy", "paste", "select-all"]
+                );
                 input.read_only = true;
-                assert_eq!(enabled(input, true), ["copy", "select-all"]);
+                assert_eq!(enabled(input, true, true), ["copy", "select-all"]);
                 input.secret = true;
                 input.read_only = false;
-                assert_eq!(enabled(input, true), ["paste", "select-all"]);
+                assert_eq!(enabled(input, true, true), ["paste", "paste-plain", "select-all"]);
                 input.secret = false;
                 input.selection = 5..5;
-                assert_eq!(enabled(input, false), ["select-all"]);
+                assert_eq!(enabled(input, false, false), ["select-all"]);
             });
         });
     }

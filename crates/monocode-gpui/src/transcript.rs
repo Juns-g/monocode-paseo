@@ -664,6 +664,7 @@ impl PhaseLayout {
 
 pub(crate) struct TranscriptView {
     selection: selection::Selection,
+    btw_enabled: bool,
     selection_focus: Option<gpui::FocusHandle>,
     links: links::State,
     work_item_cards: user_links::Cards,
@@ -2710,6 +2711,7 @@ impl TranscriptView {
     pub(crate) fn new() -> Self {
         Self {
             selection: Default::default(),
+            btw_enabled: false,
             selection_focus: None,
             links: Default::default(),
             work_item_cards: Default::default(),
@@ -2843,6 +2845,12 @@ impl TranscriptView {
     pub(crate) fn set_paseo_rewind_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.paseo_rewind_enabled != enabled {
             self.paseo_rewind_enabled = enabled;
+            cx.notify();
+        }
+    }
+    pub(crate) fn set_btw_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.btw_enabled != enabled {
+            self.btw_enabled = enabled;
             cx.notify();
         }
     }
