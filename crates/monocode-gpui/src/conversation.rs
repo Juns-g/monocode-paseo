@@ -4903,7 +4903,7 @@ fn paseo_capsule(id: &'static str) -> gpui::Stateful<gpui::Div> {
         .text_color(content(0.75))
 }
 
-fn paseo_popover_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+fn paseo_popover_button(id: &'static str, label: &'static str, danger: bool) -> gpui::Stateful<gpui::Div> {
     let pill = div()
         .id(id)
         .role(Role::Button)
@@ -4922,7 +4922,13 @@ fn paseo_popover_button(id: &'static str, label: &'static str) -> gpui::Stateful
         .text_size(px(11.))
         .line_height(px(14.))
         .text_color(content(0.78))
-        .hover(|s| s.bg(content(0.14)).text_color(content(0.95)))
+        .hover(move |s| {
+            if danger {
+                s.bg(tint(0xf43f5e, 0.16)).text_color(gpui::rgb(0xf87171))
+            } else {
+                s.bg(content(0.14)).text_color(content(0.95))
+            }
+        })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     #[cfg(test)]
     let pill = pill.debug_selector(move || id.into());

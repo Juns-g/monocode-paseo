@@ -524,7 +524,7 @@ impl Conversation {
             .child(div().flex_1().font_weight(gpui::FontWeight::MEDIUM).text_color(content(0.88))
                 .child(t("{count} subagents").replace("{count}", &counts.total.to_string())))
             .when(!targets.is_empty(), |d| {
-                d.child(paseo_popover_button("paseo-archive-finished", "Archive finished")
+                d.child(paseo_popover_button("paseo-archive-finished", "Archive finished", false)
                     .debug_selector(|| "paseo-archive-finished".into())
                     .child(t("Archive finished"))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -533,7 +533,7 @@ impl Conversation {
                     })))
             })
             .when(counts.archived > 0 && counts.active > 0, |d| {
-                d.child(paseo_popover_button("paseo-descendants-archived-toggle", "Show archived")
+                d.child(paseo_popover_button("paseo-descendants-archived-toggle", "Show archived", false)
                     .aria_toggled(if include_archived { gpui::Toggled::True } else { gpui::Toggled::False })
                     .when(include_archived, |d| d.bg(content(0.14)).text_color(content(0.95)))
                     .child(t("Archived {count}").replace("{count}", &counts.archived.to_string()))

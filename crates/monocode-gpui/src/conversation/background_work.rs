@@ -233,10 +233,9 @@ impl Conversation {
                         d.child(if stopping {
                             div().text_size(px(11.)).text_color(content(0.45)).child(t("Stopping…")).into_any_element()
                         } else {
-                            paseo_popover_button("paseo-background-work-stop", "Stop")
+                            paseo_popover_button("paseo-background-work-stop", "Stop", true)
                                 .id(SharedString::from(format!("paseo-background-work-stop-{id}")))
                                 .debug_selector(|| "paseo-background-work-stop".into())
-                                .hover(|s| s.bg(tint(0xf43f5e, 0.16)).text_color(gpui::rgb(0xf87171)))
                                 .child(t("Stop"))
                                 .on_click(cx.listener(move |this, _, _, cx| this.stop_background_work(id.clone(), cx)))
                                 .into_any_element()
