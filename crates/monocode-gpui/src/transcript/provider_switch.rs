@@ -43,7 +43,7 @@ impl TranscriptView {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(COLUMN))
+                        .max_w(px(self.column()))
                         .px(px(crate::theme::COLUMN_PAD))
                         .pt_5()
                         .pb_3()

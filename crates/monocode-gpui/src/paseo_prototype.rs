@@ -856,6 +856,7 @@ impl Prototype {
             .into_any_element()
     }
     fn composer(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let column = self.transcript.read(cx).column();
         let stop = self.agent["activeTurn"]["turnId"].is_string();
         let ready =
             self.status == "connected" && !self.busy() && self.sending.is_none() && !self.uncertain;
@@ -865,7 +866,7 @@ impl Prototype {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        div().w_full().max_w(px(COLUMN)).flex().flex_col().px(px(10.)).pb(px(6.))
+        div().w_full().max_w(px(column)).flex().flex_col().px(px(10.)).pb(px(6.))
             .children(permissions.into_iter().enumerate().map(|(request_ix,permission)|{
                 let request=permission["id"].as_str().unwrap_or("").to_owned();let actions=permission["actions"].as_array().cloned().unwrap_or_default();
                 div().mb_2().p_3().rounded_lg().bg(content(0.07)).text_size(px(12.))
@@ -1379,7 +1380,11 @@ mod tests {
             cx.debug_bounds("main-pane-frame").unwrap().top(),
             px(TITLE_BAR_HEIGHT)
         );
-        assert!(cx.debug_bounds("composer-box").unwrap().size.width <= px(COLUMN));
+        assert!(cx.debug_bounds("composer-box").unwrap().size.width
+                <= px(column_for(f32::from(
+                    cx.debug_bounds("main-pane-frame").unwrap().size.width
+                )))
+        );
         let blank = cx.debug_bounds("paseo-tab-drag-blank").unwrap();
         assert!(blank.size.width >= px(24.));
         assert!(blank.left() >= cx.debug_bounds("paseo-tab-1").unwrap().right());

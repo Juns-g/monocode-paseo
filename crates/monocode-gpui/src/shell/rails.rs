@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 /// RevealHeight's `reveal-height-in` and `reveal-height-out`.
 const OPEN: Duration = Duration::from_millis(240);
 const CLOSE: Duration = Duration::from_millis(180);
+/// Children a Paseo parent shows before the rest fold into one row.
+const PASEO_CHILD_LIMIT: usize = 3;
 
 #[derive(Default)]
 pub(crate) struct Rails {
@@ -17,9 +19,13 @@ pub(crate) struct Rails {
     open_tasks: HashSet<(i64, usize)>,
     /// Explicit disclosure choices for Paseo parent sessions in this window.
     pub(super) paseo_disclosures: HashMap<i64, bool>,
+    /// Paseo parents whose full child list is shown rather than the first few.
+    pub(super) paseo_show_all: HashSet<i64>,
     /// This frame's /operator groups, and the sessions they took from the list.
     pub(super) started: HashMap<i64, Vec<i64>>,
     pub(super) children: HashSet<i64>,
+    /// Children on other hosts, by the open parent whose tree names them.
+    pub(super) virtuals: HashMap<i64, Vec<crate::conversation::CrossHostChild>>,
     frames: Option<gpui::Task<()>>,
 }
 /// Counts of a collapsed parent's children by status bucket.
@@ -117,6 +123,26 @@ impl Motion {
     }
 }
 
+/// A child on a Paseo parent's rail: a listed session, or the `ix`th child on
+/// another host that the parent's tree names.
+#[derive(Clone, Copy)]
+pub(super) enum ChildEntry {
+    Real(i64),
+    Virtual(usize),
+}
+fn cross_host_bucket(child: &crate::conversation::CrossHostChild) -> crate::paseo_host::StatusBucket {
+    use crate::paseo_host::StatusBucket;
+    if child.needs_input {
+        return StatusBucket::NeedsInput;
+    }
+    match child.status.as_str() {
+        "error" => StatusBucket::Failed,
+        "attention" => StatusBucket::Attention,
+        "running" => StatusBucket::Working,
+        _ => StatusBucket::Done,
+    }
+}
+
 /// What hangs under a sidebar row.
 pub(crate) enum Rail {
     /// Sessions this /operator thread started, newest first.
@@ -146,7 +172,14 @@ impl Shell {
     /// groupStartedSessions: each listed session another started joins the
     /// listed session at the top of its chain; one whose caller is not listed
     /// stays where it is.
-    pub(super) fn started_groups(&self, ids: &[i64]) -> (HashMap<i64, Vec<i64>>, HashSet<i64>) {
+    /// Under the Paseo UI a parent's children from other projects join its
+    /// group too, though they are not listed in `project`.
+    pub(super) fn started_groups(
+        &self,
+        project: &str,
+        ids: &[i64],
+        cx: &App,
+    ) -> (HashMap<i64, Vec<i64>>, HashSet<i64>) {
         let listed: HashSet<i64> = ids.iter().copied().collect();
         let caller = |id: i64| {
             self.started_by
@@ -170,6 +203,13 @@ impl Shell {
             children.insert(id);
             groups.entry(root).or_default().push(id);
         }
+        if crate::paseo_host::project_ui(&self.workspace.preferences) {
+            for id in self.cross_project_children(project, &listed, cx) {
+                if let Some(parent) = caller(id) {
+                    groups.entry(parent).or_default().push(id);
+                }
+            }
+        }
         (groups, children)
     }
     /// Orchestrated workers live on their lead's rail, never in the list.
@@ -186,7 +226,7 @@ impl Shell {
         }
         started
             .get(&id)
-            .filter(|c| !c.is_empty())
+            .filter(|c| !c.is_empty() || self.rails.virtuals.contains_key(&id))
             .map(|c| Rail::Started(c.clone()))
     }
     fn rail_open(&self, id: i64, rail: &Rail, cx: &App) -> bool {
@@ -236,6 +276,157 @@ impl Shell {
         }
         summary
     }
+    /// A parent's collapsed badge: its listed children and those on other hosts.
+    pub(super) fn rail_summary(&self, id: i64, children: &[i64], cx: &App) -> ChildRailSummary {
+        let mut summary = self.child_rail_summary(children, cx);
+        for child in self.rails.virtuals.get(&id).into_iter().flatten() {
+            summary.record(cross_host_bucket(child));
+        }
+        summary
+    }
+    /// The children a Paseo parent's rail lists, and how many fold behind its
+    /// "N more" row (`Some(0)` once they are all shown).
+    pub(super) fn paseo_rail_children(
+        &self,
+        id: i64,
+        children: &[i64],
+        cx: &App,
+    ) -> (Vec<ChildEntry>, Option<usize>) {
+        // Needing the user or running first, then the most recent, whichever
+        // host a child is on.
+        let mut keyed: Vec<_> = children
+            .iter()
+            .map(|&child| {
+                let at = self.session_metadata(child, cx).summary.updated_at;
+                ((self.child_status_bucket(child, cx), std::cmp::Reverse(at)), ChildEntry::Real(child))
+            })
+            .chain(
+                self.rails
+                    .virtuals
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(ix, child)| {
+                        (
+                            (cross_host_bucket(child), std::cmp::Reverse(child.updated_at)),
+                            ChildEntry::Virtual(ix),
+                        )
+                    }),
+            )
+            .collect();
+        keyed.sort_by_key(|(key, _)| *key);
+        let ordered: Vec<ChildEntry> = keyed.into_iter().map(|(_, entry)| entry).collect();
+        if ordered.len() <= PASEO_CHILD_LIMIT {
+            return (ordered, None);
+        }
+        if self.rails.paseo_show_all.contains(&id) {
+            return (ordered, Some(0));
+        }
+        let hidden = ordered.len() - PASEO_CHILD_LIMIT;
+        (ordered[..PASEO_CHILD_LIMIT].to_vec(), Some(hidden))
+    }
+    /// A child on another host: a compact row naming its project and host,
+    /// which opens that host's session.
+    fn cross_host_row(&self, parent: i64, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let child = self.rails.virtuals[&parent][ix].clone();
+        let target = child.target.clone();
+        let dot: gpui::Hsla = match cross_host_bucket(&child) {
+            crate::paseo_host::StatusBucket::NeedsInput
+            | crate::paseo_host::StatusBucket::Attention => rgb(0xf59e0b).into(),
+            crate::paseo_host::StatusBucket::Failed => rgb(0xf43f5e).into(),
+            crate::paseo_host::StatusBucket::Working => rgb(0x38bdf8).into(),
+            crate::paseo_host::StatusBucket::Done => rgb(0x34d399).into(),
+        };
+        // One quiet tag for the host it runs on (the project is in the label and
+        // the child panel); the title keeps the room.
+        let place = if child.host.is_empty() {
+            child.project.clone()
+        } else {
+            child.host.clone()
+        };
+        let label = if child.project.is_empty() {
+            child.target.title.clone()
+        } else {
+            format!("{} · {}", child.target.title, child.project)
+        };
+        // The host and agent name the row, so a press stays with its node when
+        // the tree reorders, and no other parent's row can share its id.
+        let key = format!(
+            "sidebar-cross-host-{parent}-{}-{}",
+            child.target.server_id, child.target.agent_id
+        );
+        div()
+            .id(gpui::SharedString::from(key.clone()))
+            .debug_selector(move || key)
+            .role(Role::Button)
+            .aria_label(label)
+            .cursor_pointer()
+            .h(px(28.))
+            .px(px(7.))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .hover(|s| s.bg(content(0.05)))
+            .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(dot))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(84.))
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(content(0.55))
+                    .child(child.target.title.clone()),
+            )
+            .when(!place.is_empty(), |d| {
+                d.child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(96.))
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(content(0.4))
+                        .child(place),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.pending_paseo_agent_open = Some(target.clone());
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+    /// The "N more" / "Show less" row under a long child list.
+    fn paseo_more_row(&self, id: i64, hidden: usize, cx: &mut Context<Self>) -> AnyElement {
+        let label = if hidden == 0 {
+            crate::i18n::t("Show fewer")
+        } else {
+            crate::i18n::t("{count} more").replace("{count}", &hidden.to_string())
+        };
+        div()
+            .id(("sidebar-rail-more", id as usize))
+            .debug_selector(move || format!("sidebar-rail-more-{id}"))
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .cursor_pointer()
+            .h(px(24.))
+            .pl(px(7.))
+            .flex()
+            .items_center()
+            .rounded_md()
+            .text_size(px(12.))
+            .text_color(content(0.45))
+            .hover(|s| s.bg(content(0.05)).text_color(content(0.7)))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.rails.paseo_show_all.remove(&id) {
+                    this.rails.paseo_show_all.insert(id);
+                }
+                this.prune_hidden_selection(cx);
+                this.notify_sidebar(cx);
+            }))
+            .into_any_element()
+    }
     fn toggle_paseo_child_rail(&mut self, id: i64, open: bool, cx: &mut Context<Self>) {
         self.rails.paseo_disclosures.insert(id, !open);
         if open && let Some(children) = self.rails.started.get(&id) {
@@ -254,7 +445,9 @@ impl Shell {
         let (Rail::Started(children), open) = rail? else {
             return None;
         };
-        if !crate::paseo_host::project_ui(&self.workspace.preferences) || children.is_empty() {
+        if !crate::paseo_host::project_ui(&self.workspace.preferences)
+            || (children.is_empty() && !self.rails.virtuals.contains_key(&id))
+        {
             return None;
         }
         let (glyph, label) = if open {
@@ -285,7 +478,7 @@ impl Shell {
         if open {
             return Some(toggle.into_any_element());
         }
-        let summary = self.child_rail_summary(children, cx);
+        let summary = self.rail_summary(id, children, cx);
         Some(
             div()
                 .flex_shrink_0()
@@ -454,8 +647,28 @@ impl Shell {
             // Original Sidebar.tsx leaves /operator launches in the list.
             (HashMap::new(), HashSet::new())
         } else {
-            self.started_groups(ids)
+            self.started_groups(&self.workspace.project, ids, cx)
         };
+        let (mut started, children) = (started, children);
+        // An open parent's tree names children on other hosts; they are rows
+        // only while it is open, and nothing while it has no tree.
+        self.rails.virtuals = if crate::paseo_host::project_ui(&self.workspace.preferences) {
+            // Only a parent open in a tab or pane has a live tree; a closed
+            // one's cached view is stale.
+            let open: HashSet<_> = self.workspace.open_sessions().into_iter().collect();
+            ids.iter()
+                .filter(|id| open.contains(id))
+                .filter_map(|id| {
+                    let kids = self.sessions.get(id)?.read(cx).cross_host_children();
+                    (!kids.is_empty()).then_some((*id, kids))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        for id in self.rails.virtuals.keys() {
+            started.entry(*id).or_default();
+        }
         let now = Instant::now();
         let mut animating = false;
         let mut seen = HashSet::new();
@@ -549,21 +762,35 @@ impl Shell {
             return row;
         }
         let body = match &rail {
-            Rail::Started(children) => div()
-                .pt_1()
-                .flex()
-                .flex_col()
-                .children(children.iter().enumerate().map(|(ix, child)| {
-                    step(
-                        ix + 1 == children.len(),
-                        if self.workspace.classic_layout {
-                            self.classic_session_row_with(*child, true, true, None, cx)
-                        } else {
-                            self.session_row_with(*child, true, None, cx)
-                        },
-                    )
-                }))
-                .into_any_element(),
+            Rail::Started(children) => {
+                let paseo = crate::paseo_host::project_ui(&self.workspace.preferences);
+                let (children, more) = if paseo {
+                    self.paseo_rail_children(id, children, cx)
+                } else {
+                    (children.iter().map(|c| ChildEntry::Real(*c)).collect(), None)
+                };
+                let rows = children.len() + usize::from(more.is_some());
+                div()
+                    .pt_1()
+                    .flex()
+                    .flex_col()
+                    .children(children.iter().enumerate().map(|(ix, entry)| {
+                        step(
+                            ix + 1 == rows,
+                            match *entry {
+                                ChildEntry::Virtual(v) => self.cross_host_row(id, v, cx),
+                                ChildEntry::Real(child) if self.workspace.classic_layout => {
+                                    self.classic_session_row_with(child, true, true, None, cx)
+                                }
+                                ChildEntry::Real(child) => {
+                                    self.session_row_with(child, true, None, cx)
+                                }
+                            },
+                        )
+                    }))
+                    .children(more.map(|hidden| step(true, self.paseo_more_row(id, hidden, cx))))
+                    .into_any_element()
+            }
             Rail::Agents(summary) => self.agents(id, summary, cx),
         };
         // The rail drops from under the row's mark.

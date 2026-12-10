@@ -566,6 +566,7 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let column = self.transcript.read(cx).column();
         let failed_ids: Vec<_> = self
             .mono_ui
             .pending
@@ -686,7 +687,7 @@ impl Conversation {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(COMPOSER_COLUMN))
+                    .max_w(px(column))
                     .mx_auto()
                     .px(px(10.))
                     .pb_1p5()

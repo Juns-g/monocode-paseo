@@ -1056,7 +1056,7 @@ mod tests {
         cx.refresh().unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         let found = (60..900).step_by(10).find_map(|y| {
-            (480..760).step_by(4).find_map(|x| {
+            (380..760).step_by(4).find_map(|x| {
                 let p = gpui::point(px(x as f32), px(y as f32));
                 visual.simulate_mouse_move(p, None, Default::default());
                 visual.simulate_click(p, Default::default());
@@ -1129,6 +1129,291 @@ mod tests {
             *opened.borrow(),
             ["remote://fixture/work/p/src/main.rs:12:1"]
         );
+    }
+    const CHIP_PATH: &str = "/Users/dev/work/ui-accept/ui_issue_review_20261208.md";
+    /// An answer whose second paragraph is only a file chip, with the file
+    /// opens it records, and the chip's layout bounds.
+    fn chip_window(
+        cx: &mut TestAppContext,
+        text: &str,
+    ) -> (
+        gpui::WindowHandle<TranscriptView>,
+        std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    ) {
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        cx.update(|cx| {
+            cx.on_action(move |action: &crate::file_editor::OpenPath, _| {
+                seen.borrow_mut().push(action.path.clone())
+            });
+        });
+        // As in a Paseo conversation: prose preserved, links resolved against the host project.
+        let window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                        gpui::point(px(0.), px(0.)),
+                        size(px(900.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|_| {
+                        let mut view = TranscriptView::new();
+                        view.paseo_mode();
+                        view.file_link_base = Some("remote://fixture/work/p".into());
+                        view
+                    })
+                },
+            )
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.smooth_reveal = false;
+                view.patch(
+                    0,
+                    vec![Row {
+                        role: "assistant".into(),
+                        text: text.into(),
+                        first: true,
+                        sent_at: None,
+                    }],
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        (window, opened)
+    }
+    fn chip_bounds(
+        window: gpui::WindowHandle<TranscriptView>,
+        cx: &mut TestAppContext,
+        text: &str,
+    ) -> Bounds<Pixels> {
+        window
+            .update(cx, |view, _, _| {
+                view.selection
+                    .0
+                    .borrow()
+                    .layouts
+                    .values()
+                    .find(|fragment| fragment.text.as_ref() == text)
+                    .unwrap_or_else(|| panic!("no fragment for {text}"))
+                    .layout
+                    .bounds()
+            })
+            .unwrap()
+    }
+    #[gpui::test]
+    fn dragging_across_a_file_chip_selects_its_path_without_opening_it(cx: &mut TestAppContext) {
+        let (window, opened) = chip_window(
+            cx,
+            &format!("我把问题梳理成了文档：\n\n`{CHIP_PATH}`"),
+        );
+        let bounds = chip_bounds(window, cx, CHIP_PATH);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let y = bounds.center().y;
+        let (from, to) = (bounds.left() + px(4.), bounds.right() - px(4.));
+        visual.simulate_mouse_down(gpui::point(from, y), MouseButton::Left, Default::default());
+        visual.simulate_event(gpui::MouseMoveEvent {
+            position: gpui::point(to, y),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Default::default(),
+        });
+        visual.simulate_mouse_up(gpui::point(to, y), MouseButton::Left, Default::default());
+        let selected = window.update(visual, |view, _, _| view.selected_text()).unwrap();
+        assert!(
+            selected.as_deref().is_some_and(|text| text.len() > CHIP_PATH.len() - 12
+                && CHIP_PATH.contains(text)),
+            "{selected:?}"
+        );
+        assert!(opened.borrow().is_empty(), "a drag selects; it does not open");
+    }
+    #[gpui::test]
+    fn double_and_triple_clicking_a_file_chip_select_it_and_a_plain_click_opens_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, opened) = chip_window(cx, &format!("前言\n\n`{CHIP_PATH}`"));
+        let bounds = chip_bounds(window, cx, CHIP_PATH);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let at = gpui::point(bounds.left() + px(40.), bounds.center().y);
+        visual.simulate_click(at, Default::default());
+        assert_eq!(opened.borrow().len(), 1, "a plain click still opens the file");
+        let triple = gpui::Modifiers::default();
+        for count in [2, 3] {
+            visual.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                modifiers: triple,
+                button: MouseButton::Left,
+                click_count: count,
+                first_mouse: false,
+            });
+            visual.simulate_event(gpui::MouseUpEvent {
+                position: at,
+                modifiers: triple,
+                button: MouseButton::Left,
+                click_count: count,
+            });
+        }
+        let selected = window.update(visual, |view, _, _| view.selected_text()).unwrap();
+        assert_eq!(selected.as_deref(), Some(CHIP_PATH), "a triple click takes the whole path");
+        visual.dispatch_action(crate::input::Copy);
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some(CHIP_PATH),
+            "Cmd+C copies the full path"
+        );
+        assert_eq!(opened.borrow().len(), 1, "multi-clicks do not open it again");
+    }
+    #[gpui::test]
+    fn right_clicking_a_file_chip_in_a_paseo_answer_opens_its_menu(cx: &mut TestAppContext) {
+        let (window, _) = chip_window(cx, &format!("前言\n\n`{CHIP_PATH}`"));
+        let bounds = chip_bounds(window, cx, CHIP_PATH);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let at = gpui::point(bounds.left() + px(40.), bounds.center().y);
+        visual.simulate_mouse_down(at, MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(at, MouseButton::Right, Default::default());
+        let open = window.update(visual, |view, _, _| view.links.open.is_some()).unwrap();
+        assert!(open, "the chip's menu, with Copy Path, appears");
+    }
+    #[gpui::test]
+    fn open_in_monocode_on_a_remote_conversations_image_names_its_host(cx: &mut TestAppContext) {
+        let (window, opened) = chip_window(cx, "结果如下：\n\n![图](/work/plot.png)");
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.executor().allow_parking();
+        // The host is not reachable here, so the image settles on its error card.
+        let mut card = None;
+        for _ in 0..200 {
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+            card = visual
+                .debug_bounds("markdown-image-error")
+                .or_else(|| visual.debug_bounds("markdown-image"));
+            if card.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let at = card.expect("the image card is drawn").center();
+        visual.simulate_mouse_down(at, MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(at, MouseButton::Right, Default::default());
+        window
+            .update(visual, |view, _, cx| view.pick_link_action_for_test("open-monocode", cx))
+            .unwrap();
+        visual.run_until_parked();
+        let sent = opened.borrow().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].starts_with("remote://fixture/"),
+            "bound to the conversation's host, not a bare path: {}",
+            sent[0]
+        );
+        assert!(sent[0].ends_with("/work/plot.png"), "{}", sent[0]);
+    }
+    #[gpui::test]
+    fn a_remote_chip_copies_the_hosts_path_from_its_menu_and_its_text_with_cmd_c(
+        cx: &mut TestAppContext,
+    ) {
+        const REMOTE: &str = "remote://fixture/Users/dev/work/note.md";
+        let (window, _) = chip_window(cx, &format!("前言\n\n`{REMOTE}`"));
+        let bounds = chip_bounds(window, cx, REMOTE);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let at = gpui::point(bounds.left() + px(40.), bounds.center().y);
+        visual.simulate_mouse_down(at, MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(at, MouseButton::Right, Default::default());
+        window
+            .update(visual, |view, _, cx| view.pick_link_action_for_test("copy-path", cx))
+            .unwrap();
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("/Users/dev/work/note.md"),
+            "Copy Path gives the host's own path"
+        );
+        for count in [2, 3] {
+            visual.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                modifiers: Default::default(),
+                button: MouseButton::Left,
+                click_count: count,
+                first_mouse: false,
+            });
+            visual.simulate_event(gpui::MouseUpEvent {
+                position: at,
+                modifiers: Default::default(),
+                button: MouseButton::Left,
+                click_count: count,
+            });
+        }
+        visual.dispatch_action(crate::input::Copy);
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some(REMOTE),
+            "Cmd+C copies the selected text as shown"
+        );
+    }
+    #[gpui::test]
+    fn pressing_on_a_chips_icon_or_padding_starts_a_selection_too(cx: &mut TestAppContext) {
+        let (window, opened) = chip_window(cx, &format!("前言\n\n`{CHIP_PATH}`"));
+        let bounds = chip_bounds(window, cx, CHIP_PATH);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let y = bounds.center().y;
+        // The icon sits left of the text, inside the chip's padding.
+        let (from, to) = (bounds.left() - px(14.), bounds.right() - px(6.));
+        visual.simulate_mouse_down(gpui::point(from, y), MouseButton::Left, Default::default());
+        visual.simulate_event(gpui::MouseMoveEvent {
+            position: gpui::point(to, y),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Default::default(),
+        });
+        visual.simulate_mouse_up(gpui::point(to, y), MouseButton::Left, Default::default());
+        let selected = window.update(visual, |view, _, _| view.selected_text()).unwrap();
+        assert!(
+            selected.as_deref().is_some_and(|t| t.len() > CHIP_PATH.len() - 12),
+            "{selected:?}"
+        );
+        assert!(opened.borrow().is_empty());
+    }
+    #[gpui::test]
+    fn a_selection_starting_outside_a_chip_and_crossing_it_includes_the_whole_path(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _) = chip_window(cx, &format!("前言\n\n`{CHIP_PATH}`\n\n结尾"));
+        let chip = chip_bounds(window, cx, CHIP_PATH);
+        let tail = chip_bounds(window, cx, "结尾");
+        let intro = chip_bounds(window, cx, "前言");
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let start = gpui::point(intro.left() + px(2.), intro.center().y);
+        let end = gpui::point(tail.left() + px(20.), tail.center().y);
+        let _ = chip;
+        visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        visual.simulate_event(gpui::MouseMoveEvent {
+            position: end,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Default::default(),
+        });
+        visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        let selected = window.update(visual, |view, _, _| view.selected_text()).unwrap();
+        assert!(selected.as_deref().is_some_and(|t| t.contains(CHIP_PATH)), "{selected:?}");
+    }
+    #[gpui::test]
+    fn dragging_across_a_plain_code_span_selects_it(cx: &mut TestAppContext) {
+        let (window, opened) = chip_window(cx, "运行 `cargo test --locked` 即可");
+        let bounds = chip_bounds(window, cx, "cargo test --locked");
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let y = bounds.center().y;
+        let (from, to) = (bounds.left() + px(2.), bounds.right() - px(2.));
+        visual.simulate_mouse_down(gpui::point(from, y), MouseButton::Left, Default::default());
+        visual.simulate_event(gpui::MouseMoveEvent {
+            position: gpui::point(to, y),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Default::default(),
+        });
+        visual.simulate_mouse_up(gpui::point(to, y), MouseButton::Left, Default::default());
+        let selected = window.update(visual, |view, _, _| view.selected_text()).unwrap();
+        assert!(selected.as_deref().is_some_and(|t| t.contains("cargo test")), "{selected:?}");
+        assert!(opened.borrow().is_empty());
     }
     #[gpui::test]
     fn clicking_a_link_with_another_scheme_hands_it_to_the_system(cx: &mut TestAppContext) {

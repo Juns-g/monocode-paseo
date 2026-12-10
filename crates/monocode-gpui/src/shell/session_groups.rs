@@ -301,7 +301,8 @@ impl Shell {
     /// A Paseo sub agent currently nested on its parent's rail.
     pub(super) fn paseo_nested_child(&self, id: i64) -> bool {
         crate::paseo_host::project_ui(&self.workspace.preferences)
-            && self.rails.children.contains(&id)
+            && (self.rails.children.contains(&id)
+                || self.rails.started.values().any(|kids| kids.contains(&id)))
     }
     /// Startup reads the folders of the projects it knows; any other project
     /// is read here before it is shown or edited, so a first edit cannot
@@ -393,27 +394,25 @@ impl Shell {
             &reminders,
         )
     }
-    /// The sessions in the order the sidebar shows them, for stepping.
+    /// The sessions in the order the sidebar shows them, for stepping,
+    /// range selection and menus: only rows that are drawn, children as their
+    /// parent's rail lists them.
     pub(super) fn sidebar_navigation_ids(&self, cx: &App) -> Vec<i64> {
+        let paseo = crate::paseo_host::project_ui(&self.workspace.preferences);
         let mut ids = self.sidebar_session_ids(cx);
-        if crate::paseo_host::project_ui(&self.workspace.preferences)
-            && !self.rails.started.is_empty()
-        {
-            let hidden: HashSet<_> = self
+        if paseo && !self.rails.started.is_empty() {
+            // A child is a row of its parent's rail, never of the list. Only
+            // the rails of parents in this list count: another project's
+            // leftovers must not take a plain session out.
+            let listed: HashSet<_> = ids.iter().copied().collect();
+            let nested: HashSet<_> = self
                 .rails
                 .started
                 .iter()
-                .filter(|(parent, _)| {
-                    !self
-                        .rails
-                        .paseo_disclosures
-                        .get(parent)
-                        .copied()
-                        .unwrap_or(!self.query.is_empty())
-                })
-                .flat_map(|(_, children)| children.iter().copied())
+                .filter(|(parent, _)| listed.contains(parent))
+                .flat_map(|(_, kids)| kids.iter().copied())
                 .collect();
-            ids.retain(|id| !hidden.contains(id));
+            ids.retain(|id| !nested.contains(id));
         }
         let groups = self.project_groups();
         let entries: Vec<_> = self
@@ -430,7 +429,36 @@ impl Shell {
                     }
             })
             .collect();
-        navigation_ids(&entries, !self.query.is_empty())
+        let mut navigation = navigation_ids(&entries, !self.query.is_empty());
+        if paseo {
+            let mut with_rails = Vec::with_capacity(navigation.len());
+            for id in navigation {
+                with_rails.push(id);
+                let open = self
+                    .rails
+                    .paseo_disclosures
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(!self.query.is_empty());
+                if let (true, Some(children)) = (open, self.rails.started.get(&id)) {
+                    let (shown, _) = self.paseo_rail_children(id, children, cx);
+                    with_rails.extend(shown.into_iter().filter_map(|entry| match entry {
+                        rails::ChildEntry::Real(child) => Some(child),
+                        _ => None,
+                    }));
+                }
+            }
+            navigation = with_rails;
+        }
+        navigation
+    }
+    /// Leaves the selection only rows still drawn, after a rail folds.
+    pub(super) fn prune_hidden_selection(&mut self, cx: &App) {
+        let visible: HashSet<_> = self.sidebar_navigation_ids(cx).into_iter().collect();
+        self.selected_sessions.retain(|id| visible.contains(id));
+        if self.selection_anchor.is_some_and(|id| !visible.contains(&id)) {
+            self.selection_anchor = None;
+        }
     }
 
     /// Paseo marks whether an agent anchors its workspace; unknown counts as yes.
@@ -448,11 +476,13 @@ impl Shell {
             .filter(|id| !self.paseo_nested_child(*id))
             .collect()
     }
-    fn session_menu_ids(&self, id: i64, cx: &App) -> Vec<i64> {
+    pub(super) fn session_menu_ids(&self, id: i64, cx: &App) -> Vec<i64> {
         if !self.selected_sessions.contains(&id) {
             return vec![id];
         }
-        self.sidebar_session_ids(cx)
+        // The rows drawn, a rail's children included, so a menu acts on what
+        // is selected and visible and on nothing else.
+        self.sidebar_navigation_ids(cx)
             .into_iter()
             .filter(|id| self.selected_sessions.contains(id))
             .collect()

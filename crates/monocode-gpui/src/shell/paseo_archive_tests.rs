@@ -783,3 +783,112 @@ fn a_stale_in_flight_index_does_not_overwrite_a_fresh_rename(cx: &mut TestAppCon
     settle_refresh(&ui, cx);
     assert_eq!(title(&ui, cx, ui.kid), "Fresh name");
 }
+
+#[gpui::test]
+fn archiving_with_a_cross_project_child_selected_reaches_the_host_for_each(
+    cx: &mut TestAppContext,
+) {
+    let mut all = rows();
+    all.push(host_row("far", "Far child", Some("root")));
+    let host = FakeHost::new(all.clone());
+    cx.update(|cx| {
+        let mut preferences = crate::settings::Preferences {
+            paced_reveal: false,
+            ..Default::default()
+        };
+        preferences
+            .extra
+            .insert(crate::paseo_host::PROJECT_SELECTION.into(), json!({}));
+        crate::theme::configure(&preferences, false);
+        cx.set_global(preferences);
+        crate::input::bind(cx);
+        crate::popover::bind(cx);
+        crate::shell::bind_keys(cx);
+    });
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store
+        .remember_remote_project(
+            &host.environment,
+            &json!({"id":"p","cwd":"/host/ws","name":"WS"}),
+        )
+        .unwrap();
+    let other = store
+        .remember_remote_project(
+            &host.environment,
+            &json!({"id":"q","cwd":"/host/other","name":"Other"}),
+        )
+        .unwrap();
+    let here: Vec<Value> = all.iter().filter(|r| r["id"] != "far").cloned().collect();
+    let registered = store.sync_remote_summaries(&project, &here).unwrap();
+    let local = |host_id: &str| {
+        registered
+            .iter()
+            .find(|r| r.session_id.as_deref() == Some(host_id))
+            .unwrap()
+            .summary
+            .id
+    };
+    let (root, kid) = (local("root"), local("kid"));
+    let far = store
+        .sync_remote_summaries(&other, &[host_row("far", "Far child", Some("root"))])
+        .unwrap()[0]
+        .summary
+        .id;
+    let summaries = store.sessions().unwrap();
+    let mut state = Workspace::default();
+    state.add_project(&project.key);
+    state.open(root);
+    state
+        .preferences
+        .extra
+        .insert(crate::paseo_host::PROJECT_SELECTION.into(), json!({}));
+    crate::paseo_host::restrict_workspace(&mut state);
+    let saved = serde_json::to_string(&state).unwrap();
+    let store = Arc::new(Mutex::new(store));
+    let client = host.client.clone();
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            cx.new(|cx| {
+                let mut shell = Shell::new(store, summaries, project.key, Some(saved), cx);
+                shell.remote = client;
+                shell
+            })
+        })
+        .unwrap()
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    let ui = Ui { window, root, kid, solo: far };
+    read(&ui, cx, |shell, cx| {
+        shell.rails.paseo_disclosures.insert(root, true);
+        shell.invalidate_chrome(cx);
+        shell.refresh_sidebar_structure(cx);
+        assert!(shell.rails.started[&root].contains(&far), "listed under its parent");
+        // The menu on the child from the other project, alone and then with its neighbour.
+        shell.selected_sessions = std::collections::HashSet::from([far]);
+        assert_eq!(shell.session_menu_ids(far, cx), [far]);
+    });
+    assert_eq!(archive_label(&ui, cx, far), "Archive");
+    read(&ui, cx, |shell, _| {
+        shell.selected_sessions = std::collections::HashSet::from([kid, far]);
+    });
+    assert_eq!(archive_label(&ui, cx, far), "Archive");
+    ui.window
+        .update(cx, |shell, w, cx| shell.run_session_menu(far, "archive", w, cx))
+        .unwrap();
+    wait(cx, |_| host.sent("sessions.update").len() == 2);
+    wait(cx, |cx| archived(&ui, cx, kid) && archived(&ui, cx, far));
+    let mut sent: Vec<_> = host
+        .sent("sessions.update")
+        .iter()
+        .map(|p| (p["sessionId"].as_str().unwrap().to_owned(), p["archived"].clone()))
+        .collect();
+    sent.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sent,
+        [("far".to_owned(), json!(true)), ("kid".to_owned(), json!(true))],
+        "the host archived both"
+    );
+    assert!(!archived(&ui, cx, root), "and not the parent");
+    read(&ui, cx, |shell, _| assert!(shell.error.is_none(), "{:?}", shell.error));
+}

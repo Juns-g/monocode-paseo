@@ -537,7 +537,16 @@ fn rich_inline(
                 }
             });
             let clicked_selection = selected.clone();
-            let child = styled.into_any_element();
+            // The icon and padding are inside the selection's hit area, so a
+            // press anywhere on the chip starts a selection.
+            let child = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px(px(6.))
+                .when(file, |d| d.child(crate::activity::file_icon(&text, 14.)))
+                .child(styled.into_any_element())
+                .into_any_element();
             let child = if let Some(selected) = selected {
                 selected.wrap(text.clone().into(), layout, child)
             } else {
@@ -548,10 +557,8 @@ fn rich_inline(
                     .id(SharedString::from(format!("{id}-code-{run_ix}")))
                     .flex()
                     .items_center()
-                    .gap_1()
                     .min_h(px(24.))
                     .max_w_full()
-                    .px(px(6.))
                     .rounded(px(6.))
                     .bg(style
                         .search
@@ -576,7 +583,6 @@ fn rich_inline(
                                 link_menu(&menu_path, event.position, window, cx);
                                 cx.stop_propagation();
                             })
-                            .child(crate::activity::file_icon(&text, 14.))
                     })
                     .child(child)
                     .into_any_element(),

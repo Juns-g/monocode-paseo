@@ -2265,5 +2265,7 @@
   "Give the action a name and a command.": "请填写名称和命令。",
   "Save a project command to run with one click.": "保存一条项目命令，之后一键运行。",
   "Icon": "图标",
-  "Runs in a terminal at the project root.": "在项目根目录的终端中运行。"
+  "Runs in a terminal at the project root.": "在项目根目录的终端中运行。",
+  "{count} more": "还有 {count} 个",
+  "Show fewer": "收起"
 }

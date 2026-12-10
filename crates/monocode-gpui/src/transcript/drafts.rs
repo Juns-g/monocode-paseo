@@ -96,7 +96,7 @@ impl TranscriptView {
                     .relative()
                     .top(px(rise))
                     .w_full()
-                    .max_w(px(COLUMN))
+                    .max_w(px(self.column()))
                     .px(px(32.))
                     .pt(px(12.))
                     .pb(px(20.))

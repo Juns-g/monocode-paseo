@@ -146,6 +146,15 @@ function agentKey(serverId, agentId) {
   return `${serverId}\0${agentId}`;
 }
 
+// True only when the child's own labels name this exact parent on this exact
+// host; a match by bare id, `collab.by`, `parent_agent` or workspace anchor is not.
+export function labeledChildOf(node, parentServerId, parentAgentId) {
+  const labels = node.entry?.agent?.labels ?? {};
+  return Boolean(parentAgentId && parentServerId)
+    && labels['paseo.parent-agent-id'] === parentAgentId
+    && labels['paseo.parent-server-id'] === parentServerId;
+}
+
 export function resolveParentKey(node, indexByKey, indexByAgentId) {
   const labels = node.entry.agent.labels ?? {};
   const selfKey = agentKey(node.serverId, node.agentId);
@@ -527,7 +536,8 @@ export async function queryDescendants({
     await Promise.all(workers);
   }
 
-  const serialize = (branch) => branch.map(({node, children}) => ({
+  const serialize = (branch, parentServerId, parentAgentId) => branch.map(({node, children}) => ({
+    labeledChild: labeledChildOf(node, parentServerId, parentAgentId),
     serverId: node.serverId,
     hostLabel: node.hostLabel,
     isRemote: node.isRemote,
@@ -545,7 +555,7 @@ export async function queryDescendants({
     updatedAt: node.updatedAt,
     summary: node.summary,
     summaryKind: node.summaryKind,
-    children: serialize(children),
+    children: serialize(children, node.serverId, node.agentId),
   }));
 
   return {
@@ -557,7 +567,7 @@ export async function queryDescendants({
     },
     parent,
     ancestors,
-    children: serialize(rawTree),
+    children: serialize(rawTree, rootServerId, rootAgentId),
     counts,
     unreachableHosts,
   };

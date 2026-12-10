@@ -22,6 +22,22 @@ pub(crate) struct OpenPaseoAgent {
     pub(crate) title: String,
 }
 
+/// The tree changed, so its parent's rail in the sidebar must too.
+pub(crate) struct DescendantsChanged;
+impl gpui::EventEmitter<DescendantsChanged> for Conversation {}
+
+/// A child on another host, listed under its parent in the sidebar as a
+/// row that opens it through its host.
+#[derive(Clone, Debug)]
+pub(crate) struct CrossHostChild {
+    pub(crate) target: OpenPaseoAgent,
+    pub(crate) status: String,
+    pub(crate) needs_input: bool,
+    pub(crate) updated_at: u64,
+    pub(crate) host: String,
+    pub(crate) project: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct DescendantRef {
@@ -39,6 +55,8 @@ pub(super) struct DescendantRef {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct DescendantNode {
+    /// The child's own labels name its parent and that parent's host exactly.
+    pub(super) labeled_child: bool,
     pub(super) server_id: String,
     pub(super) host_label: String,
     pub(super) is_remote: bool,
@@ -109,6 +127,8 @@ pub(super) struct State {
     /// `Some(bool)` = explicit user preference preserved across refreshes.
     pub(super) collapsed: Option<bool>,
     pub(super) show_archived: bool,
+    /// Every child listed, rather than the few that need a look.
+    pub(super) show_all: bool,
     pub(super) collapsed_branches: HashSet<String>,
 }
 
@@ -172,6 +192,10 @@ fn flatten_visible<'a>(
     collapsed_branches: &HashSet<String>,
     out: &mut Vec<FlatRow<'a>>,
 ) {
+    // The sidebar's rule: needing input, failed, needing a look, working, then
+    // the most recent.
+    let mut nodes: Vec<&DescendantNode> = nodes.iter().collect();
+    nodes.sort_by_key(|n| (urgency(n), std::cmp::Reverse(n.updated_at)));
     for node in nodes {
         if node.archived && !include_archived {
             continue;
@@ -199,6 +223,70 @@ fn flatten_visible<'a>(
                 out,
             );
         }
+    }
+}
+
+fn urgency(node: &DescendantNode) -> u8 {
+    if node.needs_input {
+        return 0;
+    }
+    match node.status.as_str() {
+        "error" => 1,
+        "attention" => 2,
+        "running" => 3,
+        _ => 4,
+    }
+}
+
+/// Needs a look now: running, waiting or failed, itself or below it.
+fn live(node: &DescendantNode) -> bool {
+    !node.archived
+        && (urgency(node) < 4 || node.children.iter().any(live))
+}
+
+/// Rows a collapsed panel keeps, and how many it folds away: the most urgent
+/// of the whole tree, flat and in the sidebar's order (needs input, failed,
+/// needs a look, working, then the most recent). A row kept only for what runs
+/// under it ranks after every row that needs a look itself. Kept rows lose
+/// their depth, branch toggle and tree line: with their parents folded away
+/// an indent would hang them under nothing.
+const PANEL_LIVE_ROWS: usize = 4;
+fn compact_pick(rows: &[FlatRow<'_>]) -> Vec<usize> {
+    let mut ranked: Vec<usize> = (0..rows.len()).filter(|&i| live(rows[i].node)).collect();
+    ranked.sort_by_key(|&i| {
+        (
+            urgency(rows[i].node),
+            std::cmp::Reverse(rows[i].node.updated_at),
+            i,
+        )
+    });
+    ranked.truncate(PANEL_LIVE_ROWS);
+    ranked
+}
+fn compact_rows(rows: Vec<FlatRow<'_>>) -> (Vec<FlatRow<'_>>, usize) {
+    let picked = compact_pick(&rows);
+    let total = rows.len();
+    let mut rows: Vec<Option<FlatRow<'_>>> = rows.into_iter().map(Some).collect();
+    let kept: Vec<_> = picked
+        .into_iter()
+        .filter_map(|i| rows[i].take())
+        .map(|row| FlatRow {
+            depth: 0,
+            visible_children: 0,
+            branch_collapsed: false,
+            ..row
+        })
+        .collect();
+    let hidden = total - kept.len();
+    (kept, hidden)
+}
+/// The row that unfolds the rest, or folds it back once unfolded.
+fn more_label(compact: bool, show_all: bool, folded: usize) -> Option<String> {
+    match (compact, show_all, folded) {
+        (_, _, 0) => None,
+        (true, _, hidden) => Some(format!("还有 {hidden} 个 · 展开")),
+        (false, true, _) => Some("收起".to_owned()),
+        _ => None,
     }
 }
 
@@ -307,6 +395,7 @@ impl Conversation {
                     let changed = this.remote_state.descendants.tree.as_ref() != Some(&tree);
                     this.remote_state.descendants.tree = Some(tree);
                     if changed {
+                        cx.emit(DescendantsChanged);
                         cx.notify();
                     }
                 } else if force {
@@ -315,6 +404,50 @@ impl Conversation {
             });
         })
         .detach();
+    }
+
+    /// Unarchived direct children on other hosts whose labels name this parent and
+    /// its host exactly, once per host and agent.
+    pub(crate) fn cross_host_children(&self) -> Vec<CrossHostChild> {
+        let Some(tree) = &self.remote_state.descendants.tree else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        tree.children
+            .iter()
+            .filter(|node| {
+                !node.archived
+                    && node.labeled_child
+                    && !tree.root.server_id.is_empty()
+                    && node.server_id != tree.root.server_id
+                    && seen.insert((node.server_id.clone(), node.agent_id.clone()))
+            })
+            .map(|node| CrossHostChild {
+                target: OpenPaseoAgent {
+                    server_id: node.server_id.clone(),
+                    host_label: node.host_label.clone(),
+                    agent_id: node.agent_id.clone(),
+                    cwd: node.cwd.clone(),
+                    title: node.title.clone(),
+                },
+                status: node.status.clone(),
+                needs_input: node.needs_input,
+                updated_at: node.updated_at,
+                host: short_host_label(&node.host_label),
+                project: node.repo_name.clone(),
+            })
+            .collect()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_descendants_for_test(&mut self, tree: Value, cx: &mut Context<Self>) {
+        self.remote_state.descendants.tree = Some(parse_tree(tree).unwrap());
+        cx.emit(DescendantsChanged);
+    }
+    #[cfg(test)]
+    pub(crate) fn set_panel_show_all_for_test(&mut self, show_all: bool, cx: &mut Context<Self>) {
+        self.remote_state.descendants.collapsed = Some(false);
+        self.remote_state.descendants.show_all = show_all;
+        cx.notify();
     }
 
     pub(super) fn paseo_descendants_shelf(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -623,7 +756,43 @@ impl Conversation {
             &self.remote_state.descendants.collapsed_branches,
             &mut rows,
         );
+        // Unless asked for, only what needs a look is listed; the rest folds
+        // into one row.
+        let show_all = self.remote_state.descendants.show_all;
+        let compact = !show_all && !include_archived;
+        // The same pick gives both the rows kept and the count folded away.
+        let (rows, folded) = if compact {
+            compact_rows(rows)
+        } else {
+            let folded = rows.len() - compact_pick(&rows).len();
+            (rows, folded)
+        };
+        let more_label = more_label(compact, show_all, folded);
 
+        let more_row = more_label.map(|label| {
+            div()
+                .id("paseo-descendants-more")
+                .debug_selector(|| "paseo-descendants-more".into())
+                .role(Role::Button)
+                .flex_shrink_0()
+                .w_full()
+                .h(px(26.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .border_t_1()
+                .border_color(content(0.05))
+                .text_size(px(11.))
+                .text_color(content(0.45))
+                .cursor(CursorStyle::PointingHand)
+                .hover(|s| s.bg(content(0.05)).text_color(content(0.75)))
+                .child(label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let state = &mut this.remote_state.descendants;
+                    state.show_all = !state.show_all;
+                    cx.notify();
+                }))
+        });
         let body = div()
             .id("paseo-descendants-list")
             .w_full()
@@ -726,7 +895,7 @@ impl Conversation {
                     .child(
                         div()
                             .min_w_0()
-                            .flex_1()
+                            .max_w(gpui::relative(0.55))
                             .overflow_hidden()
                             .truncate()
                             .text_size(px(12.))
@@ -737,6 +906,18 @@ impl Conversation {
                             })
                             .text_color(title_color)
                             .child(title_text),
+                    )
+                    // The summary shares the title's line; it is what gives way
+                    // first when the column is narrow.
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(summary_color)
+                            .children(summary_text.filter(|s| !s.trim().is_empty())),
                     )
                     .when(flat.visible_children > 0, |d| {
                         d.child(
@@ -792,28 +973,6 @@ impl Conversation {
 
                 row_content = row_content.child(top);
 
-                if let Some(summary) = summary_text.filter(|s| !s.trim().is_empty()) {
-                    row_content = row_content.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .pl(px(if flat.visible_children > 0 { 28. } else { 12. }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
-                                    .text_color(summary_color)
-                                    .child(summary),
-                            ),
-                    );
-                }
-
                 div()
                     .id(("paseo-desc-row", ix))
                     .debug_selector(move || format!("paseo-desc-row-{ix}"))
@@ -832,7 +991,8 @@ impl Conversation {
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(target.clone());
                     }))
-            }));
+            }))
+            .children(more_row);
 
         Some(
             composer_shelf::shelf("paseo-descendants-shelf")
@@ -915,6 +1075,58 @@ mod tests {
         flatten_visible(&tree.children, 0, true, &collapsed, &mut rows);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].visible_children, 2);
+    }
+
+    #[test]
+    fn panel_lists_urgent_children_first_and_folds_the_finished_ones() {
+        let mut children = Vec::new();
+        for n in 0..6 {
+            children.push(json!({"serverId":"mac","agentId":format!("done{n}"),"title":"d","status":"done","updatedAt":100 + n}));
+        }
+        children.push(json!({"serverId":"mac","agentId":"run","title":"r","status":"running","updatedAt":1}));
+        children.push(json!({"serverId":"mac","agentId":"ask","title":"a","status":"attention","updatedAt":2}));
+        children.push(json!({"serverId":"mac","agentId":"ask-new","title":"a","status":"attention","updatedAt":9}));
+        children.push(json!({"serverId":"mac","agentId":"input","title":"i","status":"attention","needsInput":true,"updatedAt":0}));
+        let tree = parse_tree(json!({"children": children, "counts": {"total": 10}})).unwrap();
+        let mut rows = Vec::new();
+        flatten_visible(&tree.children, 0, false, &HashSet::new(), &mut rows);
+        let order: Vec<_> = rows.iter().take(5).map(|r| r.node.agent_id.as_str()).collect();
+        assert_eq!(order, ["input", "ask-new", "ask", "run", "done5"]);
+        let (kept, hidden) = compact_rows(rows);
+        assert_eq!(
+            kept.iter().map(|r| r.node.agent_id.as_str()).collect::<Vec<_>>(),
+            ["input", "ask-new", "ask", "run"]
+        );
+        assert_eq!(hidden, 6, "the finished ones fold into one row");
+    }
+
+    #[test]
+    fn compact_panel_keeps_the_most_urgent_rows_of_the_whole_tree_not_the_first_four() {
+        // A child waiting on the user, with three working below it, and a failed
+        // sibling: the failed one must not fold away behind the working three.
+        let run = |id: &str, at: u64| {
+            json!({"serverId":"mac","agentId":id,"title":id,"status":"running","updatedAt":at})
+        };
+        let tree = parse_tree(json!({
+            "children": [
+                {"serverId":"mac","agentId":"ask","title":"ask","status":"attention","needsInput":true,
+                 "updatedAt":5,"children":[run("g1", 30), run("g2", 20), run("g3", 10)]},
+                {"serverId":"mac","agentId":"failed","title":"failed","status":"error","updatedAt":1},
+                {"serverId":"mac","agentId":"old","title":"old","status":"done","updatedAt":99},
+            ],
+            "counts": {"total": 6, "active": 6, "running": 3, "attention": 1, "error": 1}
+        }))
+        .unwrap();
+        let mut rows = Vec::new();
+        flatten_visible(&tree.children, 0, false, &HashSet::new(), &mut rows);
+        let (kept, hidden) = compact_rows(rows);
+        let ids: Vec<_> = kept.iter().map(|r| r.node.agent_id.as_str()).collect();
+        assert_eq!(ids, ["ask", "failed", "g1", "g2"], "the sidebar's order, flat");
+        assert!(
+            kept.iter().all(|r| r.depth == 0 && r.visible_children == 0),
+            "a child whose parent is folded away is not indented under nothing"
+        );
+        assert_eq!(hidden, 2, "the third working child and the finished one");
     }
 
     #[test]

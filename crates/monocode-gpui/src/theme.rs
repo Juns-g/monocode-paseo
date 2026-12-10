@@ -6,6 +6,13 @@ pub(crate) const TEXT: u32 = 0xebebeb;
 pub(crate) const MUTED: u32 = 0x969696;
 pub(crate) const ACCENT: u32 = 0x4da3f5;
 pub(crate) const COLUMN: f32 = 832.;
+/// The widest reading column, for CJK lines that stay comfortable to read.
+const COLUMN_MAX: f32 = 1040.;
+/// The reading column for a pane `pane_width` wide: `COLUMN`, widening with a
+/// wide pane (from about 1030px) to leave at least 100px at each side.
+pub(crate) fn column_for(pane_width: f32) -> f32 {
+    (pane_width - 200.).clamp(COLUMN, COLUMN_MAX)
+}
 /// The transcript's side padding inside `COLUMN`: the docked composer's
 /// 10px inset, 1px border and 12px text padding, so prose lines up with the
 /// composer's text as it scrolls past.
@@ -738,5 +745,25 @@ mod composer_tests {
         assert_eq!(provider_tile("antigravity"), None);
         assert_eq!(provider_tile("omp-acp"), provider_tile("omp"));
         assert_ne!(provider_tile("agy"), provider_tile("codex"));
+    }
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::*;
+
+    #[test]
+    fn column_widens_with_the_pane_but_keeps_its_side_margins_and_bounds() {
+        assert_eq!(column_for(0.), COLUMN);
+        assert_eq!(column_for(700.), COLUMN);
+        assert_eq!(column_for(1000.), COLUMN);
+        assert_eq!(column_for(1110.), 910.);
+        assert_eq!(column_for(3000.), COLUMN_MAX);
+        // Past the base column it never fills its pane: 100px stay free each side.
+        assert_eq!(column_for(1032.), COLUMN);
+        assert_eq!(column_for(1100.), 900.);
+        assert_eq!(column_for(1240.), COLUMN_MAX);
+        assert_eq!(column_for(1600.), COLUMN_MAX);
+        assert_ne!(column_for(1000.), column_for(1700.));
     }
 }

@@ -32,6 +32,8 @@ mod project_settings;
 mod quick_composer;
 mod quick_open;
 mod rails;
+#[cfg(all(test, target_os = "macos"))]
+mod shots;
 pub(crate) use rails::step as sidebar_step;
 mod remote_projects;
 mod remote_sessions;
@@ -920,6 +922,8 @@ pub(crate) struct Shell {
     pending_review: Option<(i64, crate::review::ReviewTab)>,
     /// A descendant/ancestor Paseo agent jump requested from a conversation card.
     pending_paseo_agent_open: Option<crate::conversation::OpenPaseoAgent>,
+    #[cfg(test)]
+    paseo_agent_opens: Vec<crate::conversation::OpenPaseoAgent>,
     opening_paseo_agent: bool,
     pending_composer_focus: Option<i64>,
     review_focused: bool,
@@ -1347,6 +1351,8 @@ impl Shell {
             review_slide: None,
             pending_review: None,
             pending_paseo_agent_open: None,
+            #[cfg(test)]
+            paseo_agent_opens: Vec::new(),
             opening_paseo_agent: false,
             pending_composer_focus: None,
             review_focused: false,
@@ -1620,6 +1626,10 @@ impl Shell {
                 this.invalidate_chrome(cx);
                 cx.notify();
             }));
+        self.observations.push(cx.subscribe(
+            &view,
+            |this, _, _: &crate::conversation::DescendantsChanged, cx| this.notify_sidebar(cx),
+        ));
         self.observations
             .push(cx.subscribe(&view, move |this, _, _: &UserSubmitted, cx| {
                 this.pin_session_tab(id, cx);
@@ -5317,6 +5327,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        self.paseo_agent_opens.push(target.clone());
         if self.remote.machine_for_environment(&target.server_id).is_ok()
             && let Ok(Some(local_id)) = locked(&self.store)
                 .and_then(|s| s.find_remote_session_id(&target.server_id, &target.agent_id))
@@ -7284,7 +7296,9 @@ impl Shell {
         let title = div()
             .debug_selector(move || format!("session-title-{id}"))
             .flex_1()
-            .min_w_0()
+            // A nested row's project tag gives way before its title does.
+            .when(nested, |d| d.min_w(px(84.)))
+            .when(!nested, |d| d.min_w_0())
             .h(px(20.))
             .when(nested, |d| {
                 d.text_size(px(13.))
@@ -7338,6 +7352,25 @@ impl Shell {
                 .gap(px(if nested { 6. } else { 8. }))
                 .child(mark)
                 .child(title)
+                .when(nested && session.summary.cwd != self.workspace.project, |d| {
+                    // A child from another project, as the child panel names it.
+                    d.child(
+                        div()
+                            .debug_selector(move || format!("session-project-{id}"))
+                            .min_w_0()
+                            .max_w(px(72.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(content(0.4))
+                            .child(
+                                std::path::Path::new(&session.summary.cwd)
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or(&session.summary.cwd)
+                                    .to_owned(),
+                            ),
+                    )
+                })
                 .when(has_badges, |d| d.child(badges))
                 .child(suffix)
                 .children(child_toggle)
@@ -7677,6 +7710,26 @@ impl Shell {
     }
 
     pub(super) fn sidebar_session_ids_for(&self, project: &str, cx: &App) -> Vec<i64> {
+        self.sidebar_ids_with(project, None, cx)
+    }
+
+    /// Other projects' sessions started by one of `parents` (the project's
+    /// listed sessions); they hang under that parent and never list alone.
+    pub(super) fn cross_project_children(
+        &self,
+        project: &str,
+        parents: &HashSet<i64>,
+        cx: &App,
+    ) -> Vec<i64> {
+        self.sidebar_ids_with(project, Some(parents), cx)
+    }
+
+    fn sidebar_ids_with(
+        &self,
+        project: &str,
+        cross_parents: Option<&HashSet<i64>>,
+        cx: &App,
+    ) -> Vec<i64> {
         let start = self
             .workspace
             .session_filters
@@ -7685,15 +7738,23 @@ impl Shell {
         // No selected worktree means the whole project, as in the desktop
         // sidebar. Tab restoration still uses the stricter execution scope.
         let listable = |id: i64| {
+            if let Some(parents) = cross_parents
+                && !self
+                    .started_by
+                    .get(&id)
+                    .is_some_and(|caller| parents.contains(caller))
+            {
+                return false;
+            }
             let s = self.session_metadata(id, cx);
             !self
                 .monos
                 .as_ref()
                 .is_some_and(|m| m.read(cx).hidden_session(id))
-                && s.summary.cwd == project
+                && (s.summary.cwd == project) == cross_parents.is_none()
                 && s.summary.has_messages
                 && !self.orchestration_worker(id)
-                && self.in_sidebar_worktree_scope_for(project, id, cx)
+                && (cross_parents.is_some() || self.in_sidebar_worktree_scope_for(project, id, cx))
         };
         let shown: HashSet<_> = self
             .order
@@ -8035,7 +8096,7 @@ impl Shell {
         {
             (HashMap::new(), HashSet::new())
         } else {
-            self.started_groups(&ids)
+            self.started_groups(project, &ids, cx)
         };
         let entries = self.session_entries_for(project, &ids, cx);
         let mut rows = self.build_sidebar_rows_for(project, &ids, &entries, &children, cx);

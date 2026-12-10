@@ -42,7 +42,7 @@ use crate::{
     transcript::TranscriptView,
 };
 pub(crate) use accounts::UsageResumed;
-pub(crate) use paseo_descendants::OpenPaseoAgent;
+pub(crate) use paseo_descendants::{CrossHostChild, DescendantsChanged, OpenPaseoAgent};
 use gpui::{
     AnyElement, Context, CursorStyle, Entity, EventEmitter, Focusable, MouseButton, Role,
     SharedString, StyleRefinement, Subscription, Window, canvas, div, prelude::*, px,
@@ -146,6 +146,7 @@ pub(crate) struct Conversation {
     remote_plans: remote_plans::State,
     store: Database,
     pub(crate) transcript: Entity<TranscriptView>,
+    _column_events: Subscription,
     pub(crate) review: Entity<crate::session_review::SessionReview>,
     _review_events: Subscription,
     _review_observation: Subscription,
@@ -239,6 +240,8 @@ pub(crate) struct Conversation {
     composer_anchor: AnchorSlot,
     composer_motion: ComposerMotion,
     narrow: bool,
+    /// The width an empty chat's pane was last measured at.
+    empty_width: f32,
     // A split or review pane sits beside this chat; only then does a narrow
     // pane rest the composer where it docks.
     beside_pane: bool,
@@ -583,6 +586,9 @@ impl Conversation {
             view.file_link_base = Some(summary.cwd.clone());
             view
         });
+        let column_events = cx.subscribe(&transcript, |_, _, _: &crate::transcript::ColumnChanged, cx| {
+            cx.notify()
+        });
         let account = crate::accounts::get(cx)
             .map(|center| {
                 center
@@ -618,6 +624,7 @@ impl Conversation {
             submission_generation: 0,
             mono_ui: mono::ChatState::default(),
             transcript,
+            _column_events: column_events,
             review,
             _review_events: review_events,
             _review_observation: review_observation,
@@ -707,6 +714,7 @@ impl Conversation {
             composer_anchor: AnchorSlot::default(),
             composer_motion: ComposerMotion::default(),
             narrow: false,
+            empty_width: 0.,
             beside_pane: false,
             arcade: None,
             ink: None,
@@ -3848,6 +3856,7 @@ impl Conversation {
     // where it will dock once a neighbouring pane squeezes it narrower than
     // the column. A narrow window alone keeps it centred.
     fn empty(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let column = self.transcript.read(cx).column();
         // A chat background replaces the canvas; the ink only lives in motion.
         let fill = cx
             .try_global::<crate::settings::Preferences>()
@@ -3875,7 +3884,15 @@ impl Conversation {
         };
         let this = cx.entity().downgrade();
         let narrow = self.narrow;
+        let measured = self.empty_width;
         let docked = narrow && self.beside_pane;
+        // The column follows the pane this chat sits in, which an empty chat
+        // has no transcript viewport to say.
+        let column = if measured > 0. {
+            crate::theme::column_for(measured)
+        } else {
+            column
+        };
         self.attachment_drop_target("empty-session", cx)
             .relative()
             .size_full()
@@ -3886,10 +3903,12 @@ impl Conversation {
                 canvas(
                     move |bounds, _, cx| {
                         let now = bounds.size.width < px(COMPOSER_COLUMN);
-                        if now != narrow {
+                        let width = f32::from(bounds.size.width);
+                        if now != narrow || (width - measured).abs() >= 1. {
                             cx.defer(move |cx| {
                                 let _ = this.update(cx, |this, cx| {
                                     this.narrow = now;
+                                    this.empty_width = width;
                                     cx.notify();
                                 });
                             });
@@ -3903,7 +3922,7 @@ impl Conversation {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(COMPOSER_COLUMN))
+                    .max_w(px(column))
                     .flex()
                     .flex_col()
                     .px(px(10.))
@@ -4087,6 +4106,47 @@ mod composer_motion_tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         from
+    }
+    #[gpui::test]
+    fn the_composer_and_column_take_their_panes_width_empty_or_not(cx: &mut TestAppContext) {
+        let measure = |cx: &mut TestAppContext, width: f32| {
+            let window = window(cx, width);
+            let settle = |cx: &mut TestAppContext| {
+                for _ in 0..3 {
+                    cx.refresh().unwrap();
+                    cx.run_until_parked();
+                }
+            };
+            settle(cx);
+            let empty = window
+                .update(cx, |c, _, _| c.composer_anchor.get().unwrap().size.width)
+                .unwrap();
+            window
+                .update(cx, |c, _, cx| {
+                    c.summary.has_messages = true;
+                    cx.notify();
+                })
+                .unwrap();
+            settle(cx);
+            let (docked, column) = window
+                .update(cx, |c, _, cx| {
+                    (
+                        c.composer_anchor.get().unwrap().size.width,
+                        c.transcript.read(cx).column(),
+                    )
+                })
+                .unwrap();
+            (empty, docked, column)
+        };
+        let (empty_narrow, docked_narrow, column_narrow) = measure(cx, 1000.);
+        let (empty_wide, docked_wide, column_wide) = measure(cx, 1700.);
+        assert_eq!((column_narrow, column_wide), (832., 1040.));
+        assert!(empty_narrow <= px(832.) && docked_narrow <= px(832.));
+        assert!(
+            empty_wide > empty_narrow + px(150.),
+            "an empty chat's composer widens with its pane: {empty_narrow:?} / {empty_wide:?}"
+        );
+        assert!(docked_wide > docked_narrow + px(150.));
     }
     #[gpui::test]
     fn composer_placeholder_stays_still_at_fractional_scale(cx: &mut TestAppContext) {
@@ -4307,6 +4367,7 @@ mod composer_motion_tests {
 }
 impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let column = self.transcript.read(cx).column();
         if let Some(started) = self.remote_state.first_content_trace.take() {
             eprintln!(
                 "native remote-open-render {}",
@@ -4445,7 +4506,7 @@ impl Render for Conversation {
                             .child(
                                 div()
                                     .w_full()
-                                    .max_w(px(COMPOSER_COLUMN))
+                                    .max_w(px(column))
                                     .px(px(16.))
                                     .flex()
                                     .child(pill),
@@ -4461,7 +4522,7 @@ impl Render for Conversation {
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(COMPOSER_COLUMN))
+                            .max_w(px(column))
                             .opacity(self.btw_home.1)
                             .flex()
                             .flex_col()

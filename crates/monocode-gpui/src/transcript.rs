@@ -98,6 +98,10 @@ pub(crate) enum MonoResponseAction {
     },
 }
 impl gpui::EventEmitter<MonoResponseAction> for TranscriptView {}
+/// The pane now calls for another reading column, which the composer beside
+/// the transcript has to follow.
+pub(crate) struct ColumnChanged;
+impl gpui::EventEmitter<ColumnChanged> for TranscriptView {}
 
 fn work_title(model: Option<&str>, elapsed_ms: Option<u64>, live: bool) -> String {
     let model = model.map(str::trim).filter(|model| !model.is_empty());
@@ -2023,7 +2027,7 @@ impl TranscriptView {
                 div()
                     .relative()
                     .w_full()
-                    .max_w(px(COLUMN))
+                    .max_w(px(self.column()))
                     .px(px(COLUMN_PAD))
                     .pt(px(top))
                     .pb(px(bottom))
@@ -2096,7 +2100,7 @@ impl TranscriptView {
                     .relative()
                     .top(px(rise))
                     .w_full()
-                    .max_w(px(COLUMN))
+                    .max_w(px(self.column()))
                     .min_w_0()
                     .pl(px(56.))
                     .pr(px(COLUMN_PAD))
@@ -2208,7 +2212,7 @@ impl TranscriptView {
                 d.child(
                     div()
                         .w_full()
-                        .max_w(px(COLUMN))
+                        .max_w(px(self.column()))
                         .min_w_0()
                         .px(px(COLUMN_PAD))
                         .child(self.mono_header(self.source.len(), Some("Thinking…".into()), cx)),
@@ -5746,7 +5750,7 @@ impl TranscriptView {
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(COLUMN))
+                            .max_w(px(self.column()))
                             .min_w_0()
                             .px(px(COLUMN_PAD))
                             .pt(px(if card && self.mono {
@@ -5979,9 +5983,13 @@ impl TranscriptView {
         self.list.pause_following_tail();
         self.rebuild(start, cx);
     }
+    /// The reading column at this pane's width.
+    pub(crate) fn column(&self) -> f32 {
+        column_for(f32::from(self.viewport.size.width))
+    }
     /// Wrapped lines of a user message's text at the bubble's text width.
     fn prompt_lines(&self, text: &str, window: &Window) -> usize {
-        let column = self.viewport.size.width.min(px(COLUMN));
+        let column = self.viewport.size.width.min(px(self.column()));
         // Row padding (`pl-14` and `COLUMN_PAD` in the chat layout,
         // `COLUMN_PAD` both sides otherwise), the bubble's 36rem cap and its
         // `px-3`.
@@ -6119,7 +6127,11 @@ impl Render for TranscriptView {
                                     cx.defer(move |cx| view.update(cx, |_, cx| cx.notify()));
                                 }
                                 this.selection.clear();
+                                let column = this.column();
                                 this.viewport = bounds;
+                                if this.column() != column {
+                                    cx.emit(ColumnChanged);
+                                }
                                 this.list
                                     .remeasure_items(this.footer_ix()..this.footer_ix() + 1);
                             }
@@ -6185,7 +6197,7 @@ impl Render for TranscriptView {
                         .child(
                             div()
                                 .w_full()
-                                .max_w(px(crate::theme::COLUMN))
+                                .max_w(px(self.column()))
                                 .px(px(COLUMN_PAD))
                                 .flex()
                                 .map(|d| {

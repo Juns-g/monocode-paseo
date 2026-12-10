@@ -247,9 +247,15 @@ impl Shell {
             let ids = self.sidebar_session_ids(cx);
             self.sync_rails(&ids, cx);
             let entries = self.session_entries(&ids, cx);
-            let listed: HashSet<_> = ids.iter().copied().collect();
+            // Children another project's sessions hang under keep their anchors too.
+            let rows: Vec<i64> = ids
+                .iter()
+                .chain(self.rails.started.values().flatten())
+                .copied()
+                .collect();
+            let listed: HashSet<_> = rows.iter().copied().collect();
             self.session_row_bounds.retain(|id, _| listed.contains(id));
-            for id in ids {
+            for id in rows {
                 self.session_row_bounds.entry(id).or_default();
             }
             let folders: HashSet<_> = entries
@@ -1341,6 +1347,775 @@ mod tests {
         assert!(visual.debug_bounds("usage-footer").is_some());
         assert!(visual.debug_bounds("sidebar-filter-button").is_some());
         assert!(visual.debug_bounds("terminal-dock").is_some());
+    }
+    fn paseo_shell(
+        cx: &mut TestAppContext,
+        store: monocode_core::store::Store,
+        project: &str,
+        open: i64,
+    ) -> gpui::WindowHandle<Shell> {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let summaries = store.sessions().unwrap();
+        let mut state = Workspace::default();
+        state.add_project(project);
+        state.open(open);
+        state.preferences.extra.insert(
+            crate::paseo_host::PROJECT_SELECTION.into(),
+            serde_json::json!({}),
+        );
+        crate::paseo_host::restrict_workspace(&mut state);
+        let saved = serde_json::to_string(&state).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let project = project.to_owned();
+        cx.add_window(move |_, cx| Shell::new(store, summaries, project, Some(saved), cx))
+    }
+    #[gpui::test]
+    fn paseo_parent_lists_children_started_in_other_projects(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let a = store
+            .remember_remote_project("paseo-cross", &serde_json::json!({"id":"pa","cwd":"/a"}))
+            .unwrap();
+        let b = store
+            .remember_remote_project("paseo-cross", &serde_json::json!({"id":"pb","cwd":"/b"}))
+            .unwrap();
+        let in_a = store
+            .sync_remote_summaries(
+                &a,
+                &[
+                    serde_json::json!({"id":"root","title":"Root","harness":"codex"}),
+                    serde_json::json!({"id":"near","title":"Near","harness":"codex","paseoParentAgentId":"root"}),
+                ],
+            )
+            .unwrap();
+        let in_b = store
+            .sync_remote_summaries(
+                &b,
+                &[
+                    serde_json::json!({"id":"far","title":"Far","harness":"codex","paseoParentAgentId":"root"}),
+                    serde_json::json!({"id":"old","title":"Old","harness":"codex","paseoParentAgentId":"root","archived":true}),
+                    serde_json::json!({"id":"loner","title":"Loner","harness":"codex"}),
+                ],
+            )
+            .unwrap();
+        let (root, near) = (in_a[0].summary.id, in_a[1].summary.id);
+        let (far, old, loner) = (
+            in_b[0].summary.id,
+            in_b[1].summary.id,
+            in_b[2].summary.id,
+        );
+        let window = paseo_shell(cx, store, &a.key, root);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |shell, _, cx| {
+                shell.refresh_sidebar_structure(cx);
+                let kids = &shell.rails.started[&root];
+                assert!(kids.contains(&near) && kids.contains(&far), "{kids:?}");
+                assert!(!kids.contains(&old), "archived children stay out");
+                assert!(!kids.contains(&loner));
+                assert_eq!(shell.child_rail_summary(kids, cx).total, 2);
+                let listed_a = shell.sidebar_session_ids_for(&a.key, cx);
+                assert!(!listed_a.contains(&far), "not a row of its own in A");
+                let listed_b = shell.sidebar_session_ids_for(&b.key, cx);
+                assert!(listed_b.contains(&far) && listed_b.contains(&loner));
+                let (groups, _) = shell.started_groups(&b.key, &listed_b, cx);
+                assert!(groups.is_empty(), "B's own list keeps its rows as they were");
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn cross_project_child_rows_open_hover_menu_and_step_like_any_other_row(
+        cx: &mut TestAppContext,
+    ) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let a = store
+            .remember_remote_project("paseo-cross-ui", &serde_json::json!({"id":"pa","cwd":"/a"}))
+            .unwrap();
+        let b = store
+            .remember_remote_project("paseo-cross-ui", &serde_json::json!({"id":"pb","cwd":"/b"}))
+            .unwrap();
+        let in_a = store
+            .sync_remote_summaries(
+                &a,
+                &[
+                    serde_json::json!({"id":"root","title":"Root","harness":"codex","updatedAt":3}),
+                    serde_json::json!({"id":"next","title":"Next","harness":"codex","updatedAt":1}),
+                ],
+            )
+            .unwrap();
+        let in_b = store
+            .sync_remote_summaries(
+                &b,
+                &[serde_json::json!({"id":"far","title":"Far","harness":"codex","paseoParentAgentId":"root","updatedAt":2})],
+            )
+            .unwrap();
+        let (root, next, far) = (in_a[0].summary.id, in_a[1].summary.id, in_b[0].summary.id);
+        let window = paseo_shell(cx, store, &a.key, root);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let row = leak(format!("sidebar-session-{far}"));
+        let project = leak(format!("session-project-{far}"));
+        window
+            .update(visual, |shell, _, cx| {
+                shell.rails.paseo_disclosures.insert(root, true);
+                shell.invalidate_chrome(cx);
+                shell.refresh_sidebar_structure(cx);
+                assert!(shell.session_row_bounds.contains_key(&far));
+                assert_eq!(
+                    shell.sidebar_navigation_ids(cx),
+                    [root, far, next],
+                    "the other project's child follows its parent when stepping"
+                );
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds(project).is_some(), "names its project");
+        let bounds = visual.debug_bounds(row).expect("child row is drawn");
+        visual.simulate_mouse_move(bounds.center(), None, Default::default());
+        visual.run_until_parked();
+        visual.simulate_mouse_down(bounds.center(), MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(bounds.center(), MouseButton::Right, Default::default());
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert!(shell.menu.is_some(), "right click opens the row's menu")
+            })
+            .unwrap();
+        window
+            .update(visual, |shell, _, cx| shell.close_menu(cx))
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let bounds = visual.debug_bounds(row).unwrap();
+        visual.simulate_click(bounds.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert_eq!(shell.workspace.active, Some(far), "click opens the child");
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn open_parent_lists_children_its_tree_resolved_on_other_hosts(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store
+            .remember_remote_project("mac", &serde_json::json!({"id":"p","cwd":"/a"}))
+            .unwrap();
+        let rows = [
+            serde_json::json!({"id":"root","title":"Root","harness":"codex"}),
+            serde_json::json!({"id":"same","title":"Same host","harness":"codex","paseoParentAgentId":"root"}),
+        ];
+        let registered = store.sync_remote_summaries(&project, &rows).unwrap();
+        let root = registered[0].summary.id;
+        let window = paseo_shell(cx, store, &project.key, root);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let node = |server: &str, agent: &str, status: &str, archived: bool, labeled: bool| {
+            serde_json::json!({
+                "serverId": server, "hostLabel": format!("Host {server}"), "agentId": agent,
+                "title": format!("Child {agent}"), "cwd": "/work/e2e", "repoName": "e2e",
+                "status": status, "archived": archived, "updatedAt": 5,
+                "labeledChild": labeled,
+            })
+        };
+        let tree = serde_json::json!({
+            "root": {"serverId": "mac", "agentId": "root"},
+            "children": [
+                node("dev", "root", "running", false, true),
+                node("dev", "root", "running", false, true),
+                node("other", "root", "done", false, true),
+                node("dev", "old", "done", true, true),
+                node("mac", "same", "running", false, true),
+                node("dev", "bare", "running", false, false),
+            ],
+            "counts": {"total": 5},
+        });
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let (first, second) = (
+            leak(format!("sidebar-cross-host-{root}-dev-root")),
+            leak(format!("sidebar-cross-host-{root}-other-root")),
+        );
+        let badge = leak(format!("sidebar-rail-badge-{root}"));
+        window
+            .update(visual, |shell, window, cx| {
+                // No tree yet: only the real child, as before.
+                shell.open(root, window, cx);
+                shell.refresh_sidebar_structure(cx);
+                assert!(shell.rails.virtuals.is_empty());
+                let view = shell.sessions[&root].clone();
+                view.update(cx, |view, cx| view.set_descendants_for_test(tree, cx));
+                shell.rails.paseo_disclosures.insert(root, true);
+            })
+            .unwrap();
+        // The tree's change reaches the sidebar as an event.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.refresh_sidebar_structure(cx);
+                let kids = &shell.rails.virtuals[&root];
+                assert_eq!(kids.len(), 2, "one per host and agent; same host, archived and unlabeled are not");
+                assert_eq!(shell.rail_summary(root, &shell.rails.started[&root], cx).total, 3);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let row = visual.debug_bounds(first).expect("cross-host row is drawn");
+        assert!(visual.debug_bounds(second).is_some());
+        visual.simulate_click(row.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                let target = &shell.paseo_agent_opens[0];
+                assert_eq!(target.agent_id, "root", "the host's agent, not our session of that id");
+                assert_eq!(target.server_id, "dev");
+                assert_eq!(target.host_label, "Host dev");
+            })
+            .unwrap();
+        // Collapsed, the badge counts them with the real child.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.rails.paseo_disclosures.insert(root, false);
+                shell.invalidate_chrome(cx);
+                shell.refresh_sidebar_structure(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds(badge).is_some());
+    }
+    #[gpui::test]
+    fn paseo_parent_shows_three_urgent_first_children_and_folds_the_rest(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store
+            .remember_remote_project("paseo-many", &serde_json::json!({"id":"p","cwd":"/many"}))
+            .unwrap();
+        let mut rows = vec![serde_json::json!({"id":"root","title":"Root","harness":"codex"})];
+        for n in 0..7 {
+            rows.push(serde_json::json!({
+                "id": format!("kid{n}"),
+                "title": format!("Kid {n}"),
+                "harness": "codex",
+                "paseoParentAgentId": "root",
+                "updatedAt": 1_000 + n,
+            }));
+        }
+        let registered = store.sync_remote_summaries(&project, &rows).unwrap();
+        let root = registered[0].summary.id;
+        let kids: Vec<i64> = registered[1..].iter().map(|r| r.summary.id).collect();
+        let window = paseo_shell(cx, store, &project.key, root);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let more = leak(format!("sidebar-rail-more-{root}"));
+        let selectors: Vec<&'static str> = kids
+            .iter()
+            .map(|kid| leak(format!("sidebar-session-{kid}")))
+            .collect();
+        window
+            .update(visual, |shell, _, cx| {
+                // The oldest child is the one waiting on the user.
+                shell
+                    .remote_details
+                    .insert(kids[0], serde_json::json!({"bucket":"needs_input"}));
+                shell.rails.paseo_disclosures.insert(root, true);
+                shell.invalidate_chrome(cx);
+                shell.refresh_sidebar_structure(cx);
+                let (shown, _) =
+                    shell.paseo_rail_children(root, &shell.rails.started[&root], cx);
+                let ordered: Vec<i64> = shown
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        rails::ChildEntry::Real(child) => Some(*child),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(ordered[0], kids[0], "needs-input first");
+                assert_eq!(ordered[1], kids[6], "then the most recent");
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let shown = |visual: &mut gpui::VisualTestContext| {
+            selectors
+                .iter()
+                .filter(|s| visual.debug_bounds(*s).is_some())
+                .count()
+        };
+        assert_eq!(shown(visual), 3);
+        assert!(visual.debug_bounds(selectors[0]).is_some());
+        assert!(visual.debug_bounds(selectors[1]).is_none(), "oldest done child folds");
+        let row = visual.debug_bounds(more).expect("a row for the other four");
+        visual.simulate_click(row.center(), Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert_eq!(shown(visual), 7);
+        assert!(visual.debug_bounds(more).is_some(), "and a way back");
+        let row = visual.debug_bounds(more).unwrap();
+        visual.simulate_click(row.center(), Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert_eq!(shown(visual), 3);
+    }
+    fn name_of(text: String) -> &'static str {
+        Box::leak(text.into_boxed_str())
+    }
+    fn archive_label(shell: &Shell, id: i64, cx: &gpui::App) -> String {
+        shell
+            .session_menu_items(id, cx)
+            .into_iter()
+            .find_map(|item| match item {
+                crate::popover::MenuItem::Action(action) if action.id.as_ref() == "archive" => {
+                    Some(action.label.to_string())
+                }
+                _ => None,
+            })
+            .expect("an archive item")
+    }
+    #[gpui::test]
+    fn menu_actions_reach_a_cross_project_child_alone_and_in_a_mixed_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let a = store
+            .remember_remote_project("paseo-menu", &serde_json::json!({"id":"pa","cwd":"/a"}))
+            .unwrap();
+        let b = store
+            .remember_remote_project("paseo-menu", &serde_json::json!({"id":"pb","cwd":"/b"}))
+            .unwrap();
+        let in_a = store
+            .sync_remote_summaries(
+                &a,
+                &[
+                    serde_json::json!({"id":"root","title":"Root","harness":"codex","updatedAt":3}),
+                    serde_json::json!({"id":"near","title":"Near","harness":"codex","paseoParentAgentId":"root","updatedAt":2}),
+                ],
+            )
+            .unwrap();
+        let in_b = store
+            .sync_remote_summaries(
+                &b,
+                &[serde_json::json!({"id":"far","title":"Far","harness":"codex","paseoParentAgentId":"root","updatedAt":1})],
+            )
+            .unwrap();
+        let (root, near, far) = (in_a[0].summary.id, in_a[1].summary.id, in_b[0].summary.id);
+        let window = paseo_shell(cx, store, &a.key, root);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let row = name_of(format!("sidebar-session-{far}"));
+        window
+            .update(visual, |shell, _, cx| {
+                shell.rails.paseo_disclosures.insert(root, true);
+                shell.invalidate_chrome(cx);
+                shell.refresh_sidebar_structure(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let at = visual.debug_bounds(row).expect("child row is drawn").center();
+        visual.simulate_mouse_down(at, MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(at, MouseButton::Right, Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert!(shell.menu.is_some());
+                assert_eq!(shell.session_menu_ids(far, cx), [far], "the row it was opened on");
+                assert_eq!(archive_label(shell, far, cx), "Archive");
+            })
+            .unwrap();
+        // A mixed selection: the child in this project and the one in another.
+        window
+            .update(visual, |shell, window, cx| {
+                shell.close_menu(cx);
+                shell.selected_sessions = HashSet::from([near, far]);
+                let mut ids = shell.session_menu_ids(far, cx);
+                ids.sort();
+                assert_eq!(ids, [near.min(far), near.max(far)]);
+                assert_eq!(archive_label(shell, far, cx), "Archive");
+                shell.run_session_menu(far, "pin", window, cx);
+                assert!(shell.session_summaries[&near].pinned);
+                assert!(shell.session_summaries[&far].pinned, "pin reaches the other project's child");
+                assert_eq!(shell.session_menu_ids(far, cx).len(), 2, "still both after pinning");
+                shell.run_session_menu(far, "archive", window, cx);
+                // Both, and only both, are on their way to the host.
+                assert_eq!(shell.archiving, HashSet::from([near, far]));
+            })
+            .unwrap();
+        let _ = root;
+    }
+    fn cross_pair(cx: &mut TestAppContext) -> (gpui::WindowHandle<Shell>, String, String, [i64; 3]) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let a = store
+            .remember_remote_project("paseo-fold", &serde_json::json!({"id":"pa","cwd":"/a"}))
+            .unwrap();
+        let b = store
+            .remember_remote_project("paseo-fold", &serde_json::json!({"id":"pb","cwd":"/b"}))
+            .unwrap();
+        let in_a = store
+            .sync_remote_summaries(
+                &a,
+                &[
+                    serde_json::json!({"id":"root","title":"Root","harness":"codex","updatedAt":3}),
+                    serde_json::json!({"id":"other","title":"Other","harness":"codex","updatedAt":2}),
+                ],
+            )
+            .unwrap();
+        let in_b = store
+            .sync_remote_summaries(
+                &b,
+                &[serde_json::json!({"id":"far","title":"Far","harness":"codex","paseoParentAgentId":"root","updatedAt":1})],
+            )
+            .unwrap();
+        let ids = [in_a[0].summary.id, in_a[1].summary.id, in_b[0].summary.id];
+        (paseo_shell(cx, store, &a.key, ids[0]), a.key, b.key, ids)
+    }
+    #[gpui::test]
+    fn a_cross_project_child_never_joins_this_projects_folders(cx: &mut TestAppContext) {
+        let (window, _, _, [root, other, far]) = cross_pair(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let row = name_of(format!("sidebar-session-{far}"));
+        window
+            .update(visual, |shell, _, cx| {
+                shell.rails.paseo_disclosures.insert(root, true);
+                shell.update_groups(cx, |groups| {
+                    groups.create_folder(&[other], "keep".into());
+                });
+                shell.invalidate_chrome(cx);
+                shell.refresh_sidebar_structure(cx);
+                assert!(shell.paseo_nested_child(far), "a row of its parent's rail, whichever project");
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let groups_of = |shell: &Shell| -> Vec<(String, Vec<i64>)> {
+            shell
+                .project_groups()
+                .folders
+                .iter()
+                .map(|f| (f.id.clone(), f.session_ids.clone()))
+                .collect()
+        };
+        let before = window.read_with(visual, |shell, _| groups_of(shell)).unwrap();
+        assert_eq!(before, [("keep".to_owned(), vec![other])]);
+        // Its menu has no folder actions, and running them does nothing.
+        let at = visual.debug_bounds(row).expect("child row").center();
+        visual.simulate_mouse_down(at, MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(at, MouseButton::Right, Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, window, cx| {
+                let ids: Vec<String> = shell
+                    .session_menu_items(far, cx)
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        crate::popover::MenuItem::Action(a) => Some(a.id.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    !ids.iter().any(|id| id == "folder-new" || id.starts_with("folder-add:")),
+                    "{ids:?}"
+                );
+                shell.run_session_menu(far, "folder-new", window, cx);
+                shell.run_session_menu(far, "folder-add:keep", window, cx);
+                // Nor can a drag put it, or something onto it, in a folder.
+                shell.apply_sidebar_drop(
+                    far,
+                    session_groups::ListDrop::Folder("keep".into()),
+                    window,
+                    cx,
+                );
+                shell.apply_sidebar_drop(root, session_groups::ListDrop::Session(far), window, cx);
+                assert_eq!(groups_of(shell), before, "this project's folders are as they were");
+                assert!(shell.sidebar_drop_at(at, root, cx).is_none(), "no drop target on a child row");
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn stepping_in_a_project_ignores_the_rails_of_the_one_before(cx: &mut TestAppContext) {
+        let (window, a, b, [root, _, far]) = cross_pair(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |shell, _, cx| {
+                shell.rails.paseo_disclosures.insert(root, true);
+                shell.invalidate_chrome(cx);
+                shell.refresh_sidebar_structure(cx);
+                assert!(shell.rails.started[&root].contains(&far));
+                // The sidebar was hidden while the project changed: its rails
+                // are still the previous project's.
+                assert_eq!(shell.workspace.project, a);
+                shell.workspace.project = b.clone();
+                shell.ensure_project_groups();
+                assert!(
+                    shell.sidebar_navigation_ids(cx).contains(&far),
+                    "B's own row is not another project's nested child"
+                );
+            })
+            .unwrap();
+    }
+    fn many_children_shell(
+        cx: &mut TestAppContext,
+        kids: usize,
+    ) -> (gpui::WindowHandle<Shell>, i64, Vec<i64>) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store
+            .remember_remote_project("paseo-rows", &serde_json::json!({"id":"p","cwd":"/many"}))
+            .unwrap();
+        let mut rows = vec![serde_json::json!({"id":"root","title":"Root","harness":"codex"})];
+        for n in 0..kids {
+            rows.push(serde_json::json!({
+                "id": format!("kid{n}"), "title": format!("Kid {n}"), "harness": "codex",
+                "paseoParentAgentId": "root", "updatedAt": 1_000 + n,
+            }));
+        }
+        let registered = store.sync_remote_summaries(&project, &rows).unwrap();
+        let root = registered[0].summary.id;
+        let kids = registered[1..].iter().map(|r| r.summary.id).collect();
+        (paseo_shell(cx, store, &project.key, root), root, kids)
+    }
+    #[gpui::test]
+    fn range_selection_and_stepping_skip_children_folded_into_more(cx: &mut TestAppContext) {
+        let (window, root, kids) = many_children_shell(cx, 7);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let more = name_of(format!("sidebar-rail-more-{root}"));
+        window
+            .update(visual, |shell, _, cx| {
+                shell
+                    .remote_details
+                    .insert(kids[0], serde_json::json!({"bucket":"needs_input"}));
+                shell.rails.paseo_disclosures.insert(root, true);
+                shell.invalidate_chrome(cx);
+                shell.refresh_sidebar_structure(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        // Rendered: needing input first, then the two most recent.
+        let shown = [kids[0], kids[6], kids[5]];
+        window
+            .update(visual, |shell, window, cx| {
+                assert_eq!(
+                    shell.sidebar_navigation_ids(cx),
+                    [root, shown[0], shown[1], shown[2]],
+                    "stepping follows the rows as drawn, and not the folded ones"
+                );
+                shell.workspace.active = Some(root);
+                shell.selection_anchor = Some(root);
+                shell.select_sidebar_session_clicked(
+                    shown[2],
+                    gpui::Modifiers { shift: true, ..Default::default() },
+                    1,
+                    window,
+                    cx,
+                );
+                let mut selected: Vec<_> = shell.selected_sessions.iter().copied().collect();
+                selected.sort();
+                let mut expected = vec![root, shown[0], shown[1], shown[2]];
+                expected.sort();
+                assert_eq!(selected, expected, "a range never takes a child that is folded away");
+            })
+            .unwrap();
+        // Unfold, select down to the last child, then fold: only what is shown stays.
+        let at = visual.debug_bounds(more).expect("the fold row").center();
+        visual.simulate_click(at, Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        window
+            .update(visual, |shell, window, cx| {
+                let order = shell.sidebar_navigation_ids(cx);
+                assert_eq!(order.len(), 8, "every child is a row once unfolded");
+                let last = *order.last().unwrap();
+                shell.select_sidebar_session_clicked(
+                    last,
+                    gpui::Modifiers { shift: true, ..Default::default() },
+                    1,
+                    window,
+                    cx,
+                );
+                assert!(shell.selected_sessions.contains(&last));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let at = visual.debug_bounds(more).expect("the way back").center();
+        visual.simulate_click(at, Default::default());
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                let hidden: Vec<_> = kids.iter().filter(|k| !shown.contains(k)).collect();
+                assert_eq!(hidden.len(), 4);
+                for kid in hidden {
+                    assert!(
+                        !shell.selected_sessions.contains(kid),
+                        "a row folded away leaves the selection"
+                    );
+                }
+                assert!(shell.selected_sessions.contains(&shown[0]), "the rows still shown stay selected");
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn a_cross_host_row_is_the_node_it_was_pressed_on_even_if_the_tree_reorders(
+        cx: &mut TestAppContext,
+    ) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store
+            .remember_remote_project("mac", &serde_json::json!({"id":"p","cwd":"/a"}))
+            .unwrap();
+        let registered = store
+            .sync_remote_summaries(
+                &project,
+                &[serde_json::json!({"id":"root","title":"Root","harness":"codex"})],
+            )
+            .unwrap();
+        let root = registered[0].summary.id;
+        let window = paseo_shell(cx, store, &project.key, root);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        // The same agent id on two hosts; which is first depends on recency.
+        let tree = |dev_at: u64, other_at: u64, swapped: bool| {
+            let node = |server: &str, at: u64| {
+                serde_json::json!({
+                    "serverId": server, "hostLabel": format!("Host {server}"), "agentId": "x",
+                    "title": format!("On {server}"), "cwd": "/w", "repoName": "w",
+                    "status": "running", "updatedAt": at, "labeledChild": true,
+                })
+            };
+            serde_json::json!({
+                "root": {"serverId": "mac", "agentId": "root"},
+                "children": if swapped {
+                    vec![node("other", other_at), node("dev", dev_at)]
+                } else {
+                    vec![node("dev", dev_at), node("other", other_at)]
+                },
+                "counts": {"total": 2, "active": 2, "running": 2},
+            })
+        };
+        let dev = name_of(format!("sidebar-cross-host-{root}-dev-x"));
+        let other = name_of(format!("sidebar-cross-host-{root}-other-x"));
+        let set = |visual: &mut gpui::VisualTestContext, tree: serde_json::Value| {
+            window
+                .update(visual, |shell, _, cx| {
+                    let view = shell.sessions[&root].clone();
+                    view.update(cx, |view, cx| view.set_descendants_for_test(tree, cx));
+                })
+                .unwrap();
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.rails.paseo_disclosures.insert(root, true);
+                    shell.invalidate_chrome(cx);
+                    shell.refresh_sidebar_structure(cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+        };
+        set(visual, tree(9, 8, false));
+        let pressed = visual.debug_bounds(dev).expect("dev row").center();
+        assert!(visual.debug_bounds(other).unwrap().center().y > pressed.y, "dev first");
+        visual.simulate_mouse_down(pressed, MouseButton::Left, Default::default());
+        // The tree refreshes with the other host's node now first, in the
+        // tree itself as well as by recency.
+        set(visual, tree(8, 9, true));
+        assert!(visual.debug_bounds(other).unwrap().center().y < visual.debug_bounds(dev).unwrap().center().y);
+        visual.simulate_mouse_up(pressed, MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert!(
+                    shell.paseo_agent_opens.is_empty(),
+                    "releasing over another node must not open it: {:?}",
+                    shell.paseo_agent_opens.iter().map(|t| &t.server_id).collect::<Vec<_>>()
+                );
+            })
+            .unwrap();
+        // A click on a row opens that node's host, though its agent id is shared.
+        let at = visual.debug_bounds(other).unwrap().center();
+        visual.simulate_click(at, Default::default());
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                let last = shell.paseo_agent_opens.last().expect("opened");
+                assert_eq!((last.server_id.as_str(), last.agent_id.as_str()), ("other", "x"));
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn cross_host_rows_go_with_the_parents_open_tab(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store
+            .remember_remote_project("mac", &serde_json::json!({"id":"p","cwd":"/a"}))
+            .unwrap();
+        let registered = store
+            .sync_remote_summaries(
+                &project,
+                &[
+                    serde_json::json!({"id":"root","title":"Root","harness":"codex"}),
+                    serde_json::json!({"id":"other","title":"Other","harness":"codex"}),
+                ],
+            )
+            .unwrap();
+        let (root, other) = (registered[0].summary.id, registered[1].summary.id);
+        let window = paseo_shell(cx, store, &project.key, root);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let tree = serde_json::json!({
+            "root": {"serverId": "mac", "agentId": "root"},
+            "children": [{
+                "serverId": "dev", "hostLabel": "Host dev", "agentId": "far", "title": "Far",
+                "cwd": "/w", "repoName": "w", "status": "running", "updatedAt": 5, "labeledChild": true,
+            }],
+            "counts": {"total": 1, "active": 1, "running": 1},
+        });
+        window
+            .update(visual, |shell, window, cx| {
+                shell.open(root, window, cx);
+                let view = shell.sessions[&root].clone();
+                view.update(cx, |view, cx| view.set_descendants_for_test(tree, cx));
+            })
+            .unwrap();
+        window
+            .update(visual, |shell, _, cx| {
+                shell.refresh_sidebar_structure(cx);
+                assert_eq!(shell.rails.virtuals[&root].len(), 1);
+            })
+            .unwrap();
+        // The parent's tab closes: its cached tree must not keep its rows.
+        window
+            .update(visual, |shell, window, cx| {
+                shell.open(other, window, cx);
+                shell.close_pane(root, window, cx);
+                assert!(!shell.workspace.open_sessions().contains(&root));
+                assert!(shell.sessions.contains_key(&root), "its view is still cached");
+                shell.refresh_sidebar_structure(cx);
+                assert!(shell.rails.virtuals.is_empty(), "no rows from a closed parent's old tree");
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn the_panel_offers_to_fold_back_even_with_few_children(cx: &mut TestAppContext) {
+        let (window, root, _) = many_children_shell(cx, 0);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let node = |agent: &str, status: &str, at: u64| {
+            serde_json::json!({
+                "serverId": "mac", "hostLabel": "Mac", "agentId": agent, "title": agent,
+                "cwd": "/many", "repoName": "many", "status": status, "updatedAt": at,
+            })
+        };
+        let tree = serde_json::json!({
+            "root": {"serverId": "mac", "agentId": "root"},
+            "children": [node("run", "running", 9), node("d1", "done", 3), node("d2", "done", 2), node("d3", "done", 1)],
+            "counts": {"total": 4, "active": 4, "running": 1, "done": 3},
+        });
+        for show_all in [false, true] {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.sessions[&root].update(cx, |view, cx| {
+                        view.set_descendants_for_test(tree.clone(), cx);
+                        view.set_panel_show_all_for_test(show_all, cx);
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+            assert!(
+                visual.debug_bounds("paseo-descendants-more").is_some(),
+                "a way to fold and unfold, with show_all {show_all}"
+            );
+        }
     }
     #[gpui::test]
     fn paseo_remote_hierarchy_keeps_children_under_their_parent_in_every_layout(
