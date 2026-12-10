@@ -198,23 +198,25 @@ impl Conversation {
         let count = state.items.len().to_string();
         let can_stop = self.remote_state.online && self.remote_state.capabilities.contains("paseo.backgroundWork.stop");
         let header = div()
-            .flex().items_center().gap_2().flex_shrink_0().px_3().py_2()
-            .child(div().flex_1().font_weight(gpui::FontWeight::MEDIUM).child(title))
-            .child(div().text_color(content(0.5)).child(count))
+            .flex().items_center().gap(px(6.)).flex_shrink_0().px(px(10.)).py(px(7.))
+            .text_size(px(12.)).line_height(px(16.))
+            .child(div().flex_1().font_weight(gpui::FontWeight::MEDIUM).text_color(content(0.88)).child(title))
+            .child(div().text_size(px(11.)).text_color(content(0.45)).child(count))
             .child(paseo_refresh_button("paseo-background-work-refresh", state.loading)
                 .on_click(cx.listener(|this, _, _, cx| this.refresh_background_work(true, cx))));
-        let panel = self.paseo_popover("paseo-background-work-popover", &state.anchor, 480., 400., cx);
+        let panel = self.paseo_popover("paseo-background-work-popover", &state.anchor, 440., 360., cx);
         let rows = state.items.iter().map(|item| {
             let command = item.command.clone();
             let description = item.description.clone().unwrap_or_else(|| item.kind.clone());
             let stopping = state.stopping.contains(&item.id);
             let id = item.id.clone();
             let glyph = if matches!(item.kind.as_str(), "shell" | "terminal") { "terminal" } else { "response-activity" };
-            div().flex_shrink_0().flex().flex_col().gap_2().px_3().py_2()
+            div().flex_shrink_0().flex().flex_col().gap(px(6.)).px(px(10.)).py(px(7.))
                 .border_t_1().border_color(content(0.07))
-                .child(div().flex().items_center().gap_2()
-                    .child(icon(glyph, 14.).text_color(content(0.55)))
-                    .child(div().flex_1().min_w_0().child(description))
+                .text_size(px(12.)).line_height(px(16.)).text_color(content(0.88))
+                .child(div().flex().items_center().gap(px(7.))
+                    .child(icon(glyph, 12.).text_color(content(0.5)))
+                    .child(div().flex_1().min_w_0().truncate().child(description))
                     .when_some(item.started_at_ms(), |d, started| {
                         d.child(crate::pulse::looping(
                             SharedString::from(format!("paseo-work-time-{}", item.id)),
@@ -222,17 +224,19 @@ impl Conversation {
                             crate::pulse::Rate::Low,
                             move |_| {
                                 let seconds = monocode_core::time::now_ms().saturating_sub(started) / 1000;
-                                div().text_color(content(0.5)).child(format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60))
+                                div().font_family(crate::fonts::mono()).text_size(px(11.)).text_color(content(0.45))
+                                    .child(format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60))
                             },
                         ))
                     })
                     .when(can_stop && item.can_stop && item.stop_token.is_some(), |d| {
                         d.child(if stopping {
-                            div().text_color(content(0.5)).child(t("Stopping…")).into_any_element()
+                            div().text_size(px(11.)).text_color(content(0.45)).child(t("Stopping…")).into_any_element()
                         } else {
-                            tool_pill("paseo-background-work-stop", "Stop")
+                            paseo_popover_button("paseo-background-work-stop", "Stop")
                                 .id(SharedString::from(format!("paseo-background-work-stop-{id}")))
                                 .debug_selector(|| "paseo-background-work-stop".into())
+                                .hover(|s| s.bg(tint(0xf43f5e, 0.16)).text_color(gpui::rgb(0xf87171)))
                                 .child(t("Stop"))
                                 .on_click(cx.listener(move |this, _, _, cx| this.stop_background_work(id.clone(), cx)))
                                 .into_any_element()
@@ -242,21 +246,26 @@ impl Conversation {
                     d.child(
                         div()
                             .min_w_0()
-                            .rounded_md()
-                            .bg(content(0.06))
-                            .p_2()
+                            .rounded(px(5.))
+                            .bg(content(0.05))
+                            .border_1()
+                            .border_color(content(0.06))
+                            .px(px(8.))
+                            .py(px(5.))
                             .font_family(crate::fonts::mono())
-                            .text_size(px(12.))
+                            .text_size(px(11.))
+                            .line_height(px(15.))
+                            .text_color(content(0.68))
                             .whitespace_normal()
                             .child(command),
                     )
                 })
         });
         panel.child(header)
-            .children(state.error.clone().map(|error| div().px_3().pb_2().text_color(gpui::rgb(0xf43f5e)).child(error)))
+            .children(state.error.clone().map(|error| div().px(px(10.)).pb(px(7.)).text_size(px(11.)).text_color(gpui::rgb(0xf43f5e)).child(error)))
             .child(div().id("paseo-background-work-list").flex().flex_col().min_h_0().overflow_y_scroll()
                 .when(state.items.is_empty(), |d| {
-                    d.child(div().px_3().py_2().text_color(content(0.5)).child(t("No background work")))
+                    d.child(div().px(px(10.)).py(px(8.)).text_size(px(11.)).text_color(content(0.48)).child(t("No background work")))
                 })
                 .children(rows))
             .into_any_element()

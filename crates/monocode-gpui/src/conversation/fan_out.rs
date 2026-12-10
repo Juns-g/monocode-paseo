@@ -24,7 +24,7 @@ impl gpui::Render for Picker {
             .child(div().flex_1().min_h_0().child(self.list.clone()))
             .child(
                 div().flex().justify_end().border_t_1().border_color(content(0.07)).p_1()
-                    .child(tool_pill("fan-out-models-done", "Done")
+                    .child(paseo_popover_button("fan-out-models-done", "Done")
                         .debug_selector(|| "fan-out-models-done".into())
                         .child(t("Done"))
                         .on_click(move |_, window, cx| {

@@ -3504,7 +3504,7 @@ impl Conversation {
             return None;
         }
         Some(div().id("paseo-capsules").debug_selector(|| "paseo-capsules".into())
-            .flex().flex_wrap().items_center().gap_1().px_1().mb_1()
+            .flex().flex_wrap().items_center().gap(px(6.)).px_1().mb(px(6.))
             .children(parent).children(background).children(descendants)
             .into_any_element())
     }
@@ -4873,24 +4873,63 @@ fn paseo_capsule(id: &'static str) -> gpui::Stateful<gpui::Div> {
         .relative()
         .flex()
         .items_center()
-        .gap_1()
+        .gap(px(5.))
         .min_w_0()
         .max_w_full()
-        .h(px(24.))
-        .px_2()
+        .h(px(22.))
+        .px(px(8.))
         .rounded_full()
         .bg(content(0.06))
-        .text_size(px(12.))
+        .text_size(px(11.))
+        .line_height(px(14.))
         .text_color(content(0.75))
 }
 
+fn paseo_popover_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    let pill = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(crate::i18n::t(label))
+        .group(id)
+        .cursor_pointer()
+        .relative()
+        .flex_shrink_0()
+        .h(px(22.))
+        .px(px(7.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .bg(content(0.08))
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .text_color(content(0.78))
+        .hover(|s| s.bg(content(0.14)).text_color(content(0.95)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    #[cfg(test)]
+    let pill = pill.debug_selector(move || id.into());
+    pill
+}
+
 fn paseo_refresh_button(id: &'static str, loading: bool) -> gpui::Stateful<gpui::Div> {
-    tool_pill(id, "Refresh")
+    div()
+        .id(id)
+        .role(Role::Button)
         .aria_label(crate::i18n::t("Refresh"))
+        .cursor_pointer()
+        .flex_shrink_0()
+        .size(px(22.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(content(0.5))
+        .hover(|s| s.bg(content(0.1)).text_color(content(0.9)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(if loading {
             crate::session_mark::spinner(id, crate::pulse::Rate::Half).into_any_element()
         } else {
-            icon("refresh-cw", 13.).into_any_element()
+            icon("refresh-cw", 12.).into_any_element()
         })
 }
 

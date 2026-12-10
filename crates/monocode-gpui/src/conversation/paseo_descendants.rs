@@ -519,10 +519,12 @@ impl Conversation {
         let include_archived = state.show_archived || counts.active == 0;
         let targets = finished_subagents(&tree.children);
         let header = div()
-            .flex().items_center().flex_wrap().gap_1().flex_shrink_0().px_3().py_2()
-            .child(div().flex_1().font_weight(gpui::FontWeight::MEDIUM).child(t("Subagents")))
+            .flex().items_center().flex_wrap().gap(px(6.)).flex_shrink_0().px(px(10.)).py(px(7.))
+            .text_size(px(12.)).line_height(px(16.))
+            .child(div().flex_1().font_weight(gpui::FontWeight::MEDIUM).text_color(content(0.88))
+                .child(t("{count} subagents").replace("{count}", &counts.total.to_string())))
             .when(!targets.is_empty(), |d| {
-                d.child(tool_pill("paseo-archive-finished", "Archive finished")
+                d.child(paseo_popover_button("paseo-archive-finished", "Archive finished")
                     .debug_selector(|| "paseo-archive-finished".into())
                     .child(t("Archive finished"))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -531,9 +533,9 @@ impl Conversation {
                     })))
             })
             .when(counts.archived > 0 && counts.active > 0, |d| {
-                d.child(tool_pill("paseo-descendants-archived-toggle", "Show archived")
+                d.child(paseo_popover_button("paseo-descendants-archived-toggle", "Show archived")
                     .aria_toggled(if include_archived { gpui::Toggled::True } else { gpui::Toggled::False })
-                    .when(include_archived, |d| d.bg(content(0.11)))
+                    .when(include_archived, |d| d.bg(content(0.14)).text_color(content(0.95)))
                     .child(t("Archived {count}").replace("{count}", &counts.archived.to_string()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let state = &mut this.remote_state.descendants;
@@ -791,10 +793,10 @@ impl Conversation {
             }))
             .children(more_row);
 
-        Some(self.paseo_popover("paseo-descendants-popover", &state.anchor, 500., 440., cx)
+        Some(self.paseo_popover("paseo-descendants-popover", &state.anchor, 580., 440., cx)
             .child(header)
             .when(!tree.unreachable_hosts.is_empty(), |p| {
-                p.child(div().px_3().pb_2().text_color(rgb(0xf59e0b)).child(
+                p.child(div().px(px(10.)).pb(px(6.)).text_size(px(11.)).text_color(rgb(0xf59e0b)).child(
                     t("{count} hosts offline").replace("{count}", &tree.unreachable_hosts.len().to_string()),
                 ))
             })
