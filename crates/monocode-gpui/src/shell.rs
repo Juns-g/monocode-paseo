@@ -38,6 +38,7 @@ mod shots;
 pub(crate) use rails::step as sidebar_step;
 mod remote_projects;
 mod remote_sessions;
+mod resume_command;
 mod search;
 mod session_filters;
 mod session_folders;
@@ -54,6 +55,7 @@ mod terminal_dock;
 mod terminal_panes;
 use terminal_panes::terminal_drag_ghost;
 mod title_tabs;
+mod undo_toast;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod window_chrome;
 mod worktrees;
@@ -106,6 +108,7 @@ actions!(
         CloseTab,
         CloseAllTabs,
         ArchiveSession,
+        UndoLastAction,
         VisitBack,
         VisitForward,
         DismissMenu,
@@ -230,6 +233,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
             &format!("{modifier}-f"),
             FindInConversation,
             Some("Workspace && !Terminal"),
+        ),
+        KeyBinding::new(
+            &format!("{modifier}-z"),
+            UndoLastAction,
+            Some("Workspace && !CodeEditor"),
         ),
         KeyBinding::new(&format!("{modifier}-n"), NewCodex, context),
         KeyBinding::new(&format!("{modifier}-t"), NewCodex, context),
@@ -810,6 +818,8 @@ pub(crate) struct Shell {
     quick: crate::quick_composer::Controller,
     unseen_finished: HashSet<i64>,
     archiving: HashSet<i64>,
+    undo_toast: Option<undo_toast::Action>,
+    undo_generation: u64,
     archive_shortcut_held: bool,
     /// Editors offered by a project's "Open in editor"; `None` while scanning.
     external_editors: Option<Vec<monocode_core::external_editor::ExternalEditor>>,
@@ -1265,6 +1275,8 @@ impl Shell {
             quick: Default::default(),
             unseen_finished: HashSet::new(),
             archiving: HashSet::new(),
+            undo_toast: None,
+            undo_generation: 0,
             archive_shortcut_held: false,
             external_editors: None,
             groups: sidebar_metadata.groups,
@@ -1772,46 +1784,103 @@ impl Shell {
         }
     }
     fn toggle_archive(&mut self, id: i64, cx: &mut Context<Self>) {
-        if !self.archiving.insert(id) {
+        let archived = !self.session_metadata(id, cx).summary.archived;
+        self.set_sessions_archived(vec![id], archived, None, cx);
+    }
+    fn set_sessions_archived(
+        &mut self,
+        mut ids: Vec<i64>,
+        archived: bool,
+        reopen_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        ids.retain(|id| {
+            self.session_summaries.contains_key(id)
+                && self.session_metadata(*id, cx).summary.archived != archived
+                && self.archiving.insert(*id)
+        });
+        if ids.is_empty() {
             return;
         }
+        let reopen_id = if archived && ids.len() == 1 {
+            self.workspace
+                .tab_of(ids[0])
+                .filter(|tab| Some(*tab) == self.workspace.active_tab())
+                .map(|_| ids[0])
+        } else {
+            reopen_id
+        };
         self.close_preview(cx);
-        let archived = !self.session_metadata(id, cx).summary.archived;
-        let store = self.store.clone();
-        let work = cx.background_executor().spawn(async move {
-            monocode_core::store::Store::set_archived_shared(&store, id, archived)
-        });
+        let work: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                let metadata = self.session_metadata(id, cx);
+                let title = archived.then(|| metadata.display_title());
+                let busy = metadata.busy;
+                let store = self.store.clone();
+                let task = cx.background_executor().spawn(async move {
+                    monocode_core::store::Store::set_archived_shared(&store, id, archived)
+                });
+                (id, title, busy, task)
+            })
+            .collect();
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let mut results = Vec::with_capacity(work.len());
+            for (id, title, busy, task) in work {
+                results.push((id, title, busy, task.await));
+            }
             let _ = this.update_in(cx, |this, window, cx| {
-                this.archiving.remove(&id);
-                match result {
-                    Ok(()) => {
-                        if let Some(summary) = this.session_summaries.get_mut(&id) {
-                            summary.archived = archived;
-                        }
-                        if let Some(view) = this.sessions.get(&id) {
-                            view.update(cx, |session, cx| {
-                                session.summary.archived = archived;
-                                if archived {
-                                    session.stop_if_busy(cx);
-                                }
-                            });
-                        }
-                        this.refresh_session_mark(id, cx);
-                        if archived && this.workspace.tab_of(id).is_some() {
-                            this.close_pane(id, window, cx);
-                        } else {
-                            this.invalidate_chrome(cx);
-                            cx.notify();
-                        }
-                    }
-                    Err(error) => {
+                let mut changed = Vec::new();
+                let mut had_running = false;
+                let mut last_title = None;
+                for (id, title, busy, result) in results {
+                    this.archiving.remove(&id);
+                    if let Err(error) = result {
                         this.error = Some(format!("Could not update archive: {error}"));
-                        this.invalidate_chrome(cx);
-                        cx.notify();
+                        continue;
                     }
+                    if let Some(summary) = this.session_summaries.get_mut(&id) {
+                        summary.archived = archived;
+                    }
+                    if let Some(view) = this.sessions.get(&id) {
+                        view.update(cx, |session, cx| {
+                            session.summary.archived = archived;
+                            if archived {
+                                session.stop_if_busy(cx);
+                            }
+                        });
+                    }
+                    this.refresh_session_mark(id, cx);
+                    if archived && this.workspace.tab_of(id).is_some() {
+                        this.close_pane(id, window, cx);
+                    }
+                    changed.push(id);
+                    had_running |= busy;
+                    last_title = title;
                 }
+                let reopen_id = reopen_id.filter(|id| changed.contains(id));
+                if archived && !changed.is_empty() {
+                    let label = if changed.len() == 1 {
+                        crate::i18n::t("Archived “{title}”")
+                            .replace("{title}", &last_title.unwrap_or_default())
+                    } else {
+                        crate::i18n::t("Archived {count} conversations")
+                            .replace("{count}", &changed.len().to_string())
+                    };
+                    this.show_undo_toast(
+                        undo_toast::Action::ArchiveSessions {
+                            ids: changed,
+                            reopen_id,
+                            had_running,
+                            label,
+                        },
+                        cx,
+                    );
+                } else if !archived && let Some(id) = reopen_id {
+                    this.open(id, window, cx);
+                }
+                this.invalidate_chrome(cx);
+                cx.notify();
             });
         })
         .detach();
@@ -11126,6 +11195,16 @@ impl Render for Shell {
             .capture_key_up(cx.listener(|this, _, _, _| this.archive_shortcut_held = false))
             .on_action(cx.listener(|this, _: &ArchiveSession, window, cx| {
                 this.archive_active_session(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &UndoLastAction, window, cx| {
+                if this.undo_toast.is_some()
+                    && !this.is_editing_text_input(window, cx)
+                    && !window.is_action_available(&crate::terminal::SendTab, cx)
+                {
+                    this.undo_last_action(cx);
+                } else {
+                    cx.propagate();
+                }
             }))
             .on_action(
                 cx.listener(|this, open: &crate::image_lightbox::Open, window, cx| {

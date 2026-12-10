@@ -63,6 +63,8 @@ fn command(binding: &KeyBinding) -> Option<&'static str> {
         "workspace::ToggleRightPanel" => "App: Toggle Session Sidebar",
         "workspace::SwitchModel" => "App: Switch Model",
         "workspace::NewCodex" if keys.ends_with("-t") => "Tab: New",
+        "workspace::NewCodex" => "App: New Chat",
+        "workspace::UndoLastAction" => "App: Undo Last Action",
         "workspace::CloseOtherTabs" => "Tab: Close Others",
         "workspace::CloseAllTabs" => "Tab: Close All",
         "workspace::NextTab" if keys == "ctrl-tab" => "Tab: Cycle Next",
@@ -96,6 +98,8 @@ fn command(binding: &KeyBinding) -> Option<&'static str> {
         "workspace::ZoomOut" | "image_lightbox::ZoomOut" => "View: Zoom Out",
         "workspace::ResetZoom" | "image_lightbox::ResetZoom" => "View: Reset Zoom",
         "workspace::Reload" => "View: Reload",
+        "workspace::ToggleLayout" => "View: Switch Workspace Layout",
+        "workspace::ToggleWorkspaceStyle" => "View: Switch Workspace Style",
         _ => return None,
     })
 }

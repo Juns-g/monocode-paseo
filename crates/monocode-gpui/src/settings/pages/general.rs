@@ -140,23 +140,25 @@ impl SettingsView {
                 ));controls},
             ));
         }
-        workspace.push(self.row(
-            Some("search-panel"),
-            false,
-            "Search as command panel",
-            Some(
-                "Open search as a floating panel over your work instead of a page with its own tab."
-                    .into(),
-            ),
-            vec![self.toggle(
-                "search-panel",
-                "Search as command panel",
-                p.search_panel,
+        if !crate::paseo_host::project_ui(&p) {
+            workspace.push(self.row(
+                Some("search-panel"),
                 false,
-                cx,
-                |this, on, cx| this.update(cx, |p| p.search_panel = on),
-            )],
-        ));
+                "Search as command panel",
+                Some(
+                    "Open search as a floating panel over your work instead of a page with its own tab."
+                        .into(),
+                ),
+                vec![self.toggle(
+                    "search-panel",
+                    "Search as command panel",
+                    p.search_panel,
+                    false,
+                    cx,
+                    |this, on, cx| this.update(cx, |p| p.search_panel = on),
+                )],
+            ));
+        }
         workspace.push(self.row(
             Some("working-agents"),
             false,
@@ -337,5 +339,30 @@ impl SettingsView {
                     .into_any_element()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Preferences, Section};
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    fn search_panel_setting_is_hidden_in_paseo(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| SettingsView::new(Section::General, Preferences::default(), Default::default(), cx))
+            }).unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("settings-toggle-search-panel").is_some());
+        window.update(visual, |view, _, cx| {
+            view.prefs.extra.insert(crate::paseo_host::PROJECT_SELECTION.into(), serde_json::json!({}));
+            cx.notify();
+        }).unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("settings-toggle-search-panel").is_none());
     }
 }

@@ -35,6 +35,7 @@ pub(super) struct State {
     linked_started_at: u64,
     linked_seen_writes: Option<gpui::Task<()>>,
     pub(super) whats_new: Option<(Entity<WhatsNew>, Subscription, FocusHandle)>,
+    copy_resume_notice: Option<gpui::Task<()>>,
     permission: Permission,
     permission_probe: Option<Receiver<Permission>>,
     announcements: approvals::InputAnnouncements,
@@ -76,6 +77,7 @@ impl State {
             linked_started_at: monocode_core::time::now_ms(),
             linked_seen_writes: None,
             whats_new: None,
+            copy_resume_notice: None,
             permission: Permission::Unsupported,
             permission_probe: None,
             announcements: Default::default(),
@@ -936,6 +938,18 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn show_copy_resume_notice(&mut self, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(Duration::from_secs(2));
+        self.notification_state.copy_resume_notice = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.notification_state.copy_resume_notice = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     pub(super) fn notices_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.notification_state;
         let mono_error = self.monos.as_ref().and_then(|monos| {
@@ -957,6 +971,18 @@ impl Shell {
             .items_end()
             .gap(px(8.))
             .child(state.region.probe())
+            .children(self.undo_notice(cx))
+            .when(state.copy_resume_notice.is_some(), |stack| {
+                let label = crate::i18n::t("Copied CLI resume command");
+                stack.child(
+                    crate::notifications::surface::toast_frame()
+                        .id("copy-resume-notice")
+                        .debug_selector(|| "copy-resume-notice".into())
+                        .role(Role::Status)
+                        .aria_label(label.clone())
+                        .child(div().relative().p_2().text_size(px(12.)).child(label)),
+                )
+            })
             .when_some(self.error.clone(), |stack, message| {
                 stack.child(errors::card(
                     "app-error",

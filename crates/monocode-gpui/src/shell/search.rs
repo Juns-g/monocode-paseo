@@ -365,33 +365,43 @@ impl Shell {
         let (counts, _) = self.global_agent_entries(cx);
         #[rustfmt::skip]
         let entries = [
-            ("new-chat", "New chat", "conversation session 新建对话 新建会话", Some("⌘N"), "plus"),
-            ("switch-model", "Switch Model…", "provider 模型 切换模型", Some("⌘."), "sparkles"),
+            ("new-chat", "New chat", "conversation session 新建对话 新建会话", Some("App: New Chat"), "plus"),
+            ("switch-model", "Switch Model…", "provider 模型 切换模型", Some("App: Switch Model"), "sparkles"),
             ("global-agents", "Global agents", "active pending 全局 智能体 待处理", None, "bot"),
-            ("find-in-conversation", "Find in conversation", "find search 查找 搜索 对话", Some("⌘F"), "search"),
-            ("toggle-sidebar", "Toggle Sidebar", "sidebar 侧边栏", Some("⌘B"), "panel-left"),
-            ("toggle-panel", "Toggle files and changes", "panel git diff 文件 改动 变更 面板", Some("⌘⇧B"), "panel-right"),
-            ("toggle-terminal", "Toggle Terminal", "terminal shell 终端", Some("⌘J"), "terminal"),
-            ("split-right", "Split right", "split pane 分屏 拆分 向右", Some("⌘D"), "panel-right"),
-            ("split-down", "Split down", "split pane 分屏 拆分 向下", Some("⌘⇧D"), "panel-bottom"),
-            ("close-other-tabs", "Close Other Tabs", "close tabs 关闭 标签页", Some("⌘⌥T"), "close"),
-            ("archive-chat", "Archive conversation", "archive chat 归档 对话", Some("⌘⇧A"), "archive"),
+            ("find-in-conversation", "Find in conversation", "find search 查找 搜索 对话", Some("App: Find in Conversation"), "search"),
+            ("toggle-sidebar", "Toggle Sidebar", "sidebar 侧边栏", Some("App: Toggle Sidebar"), "panel-left"),
+            ("toggle-panel", "Toggle files and changes", "panel git diff 文件 改动 变更 面板", Some("App: Toggle Session Sidebar"), "panel-right"),
+            ("toggle-terminal", "Toggle Terminal", "terminal shell 终端", Some("Terminal: Toggle Dock"), "terminal"),
+            ("split-right", "Split right", "split pane 分屏 拆分 向右", Some("Pane: Split Right"), "panel-right"),
+            ("split-down", "Split down", "split pane 分屏 拆分 向下", Some("Pane: Split Down"), "panel-bottom"),
+            ("close-other-tabs", "Close Other Tabs", "close tabs 关闭 标签页", Some("Tab: Close Others"), "close"),
+            ("copy-resume-command", "Copy CLI resume command", "copy session resume cli shell 复制 命令 续跑", None, "copy"),
+            ("archive-chat", "Archive conversation", "archive chat 归档 对话", Some("Session: Archive"), "archive"),
             ("toggle-sounds", "Toggle sounds", "sound mute audio 声音 静音 提示音", None, "bell-off"),
             ("toggle-footer-actions", "Show footer actions", "footer actions 底栏 快捷命令", None, "zap"),
             ("refresh-usage", "Refresh usage", "usage quota refresh 用量 配额 刷新", None, "gauge"),
             ("refresh-hosts", "Refresh hosts", "host server refresh 宿主机 主机 刷新", None, "refresh-cw"),
-            ("open-settings", "Open settings", "preferences 打开设置 偏好设置", Some("⌘,"), "settings"),
-            ("switch-layout", "Switch workspace layout", "layout classic focused 布局 工作区", Some("⌘⇧L"), "dashboard"),
-            ("switch-workspace-style", "Switch rounded or boxy workspace", "layout style 圆角 方角 工作区 样式", Some("⌘⌥L"), "app-window"),
+            ("open-settings", "Open settings", "preferences 打开设置 偏好设置", Some("App: Settings"), "settings"),
+            ("switch-layout", "Switch workspace layout", "layout classic focused 布局 工作区", Some("View: Switch Workspace Layout"), "dashboard"),
+            ("switch-workspace-style", "Switch rounded or boxy workspace", "layout style 圆角 方角 工作区 样式", Some("View: Switch Workspace Style"), "app-window"),
         ];
+        let can_resume = self
+            .active_resume_session()
+            .is_some_and(|id| self.resume_command(id, cx).is_ok());
         let mut commands: Vec<_> = entries
             .into_iter()
-            .filter(|(id, ..)| paseo || *id != "refresh-hosts")
+            .filter(|(id, ..)| match *id {
+                "refresh-hosts" => paseo,
+                "copy-resume-command" => can_resume,
+                _ => true,
+            })
             .map(|(id, label, keywords, shortcut, icon)| CommandItem {
                 id: id.into(),
                 label: t(label),
                 keywords: format!("{label} {keywords}"),
-                shortcut: shortcut.map(str::to_owned),
+                shortcut: shortcut.and_then(|command| {
+                    crate::settings::command_shortcut(&self.workspace.preferences, command)
+                }),
                 icon,
                 command_only: matches!(id, "archive-chat" | "close-other-tabs"),
                 detail: match id {
@@ -449,6 +459,11 @@ impl Shell {
         }
         commands
     }
+    fn active_resume_session(&self) -> Option<i64> {
+        self.workspace
+            .active
+            .map(|id| self.workspace.session_for_pane(id))
+    }
     fn run_search_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let dispatch = |action: Box<dyn gpui::Action>, window: &mut Window, cx: &mut Context<Self>| {
             let focus = self.focus.clone();
@@ -476,6 +491,11 @@ impl Shell {
             "split-right" => dispatch(Box::new(SplitRight), window, cx),
             "split-down" => dispatch(Box::new(SplitDown), window, cx),
             "close-other-tabs" => dispatch(Box::new(CloseOtherTabs), window, cx),
+            "copy-resume-command" => {
+                if let Some(id) = self.active_resume_session() {
+                    self.copy_resume_command(id, cx);
+                }
+            }
             "archive-chat" => {
                 self.archive_active_session(window, cx);
                 self.archive_shortcut_held = false;
@@ -601,6 +621,47 @@ impl Shell {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    const MODIFIER: &str = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+
+    #[gpui::test]
+    fn command_center_shortcuts_and_resume_command(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            input::bind(cx);
+            super::super::bind_keys(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (window, first, _) = crate::shell::tests::window(cx);
+        window.update(cx, |shell, w, cx| {
+            shell.open(first, w, cx);
+            let prefs = &mut shell.workspace.preferences;
+            prefs.keybindings.insert("App: New Chat".into(), Some(format!("{MODIFIER}-shift-y")));
+            prefs.keybindings.insert("View: Switch Workspace Style".into(), None);
+            let commands = shell.search_commands(cx);
+            let shortcut = |id: &str| commands.iter().find(|c| c.id == id).unwrap().shortcut.as_deref();
+            let default = if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl+F" };
+            let rebound = if cfg!(target_os = "macos") { "⌘⇧Y" } else { "Ctrl+Shift+Y" };
+            assert_eq!(shortcut("find-in-conversation"), Some(default));
+            assert_eq!(shortcut("new-chat"), Some(rebound));
+            assert_eq!(shortcut("switch-workspace-style"), None);
+            assert!(!commands.iter().any(|c| c.id == "copy-resume-command"));
+            shell.sessions[&first].update(cx, |chat, _| chat.summary.provider_id = Some("test-id".into()));
+            assert!(shell.session_menu_items(first, cx).iter().any(|item| {
+                matches!(item, MenuItem::Action(action) if action.id == "copy-resume-command" && !action.disabled)
+            }));
+            shell.open_app_search_with_query("> copy cli resume command".into(), false, w, cx);
+        }).unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(
+            visual.read_from_clipboard().unwrap().text().as_deref(),
+            Some("cd '/work/another-project' && codex resume 'test-id'")
+        );
+        assert!(visual.debug_bounds("copy-resume-notice").is_some());
+    }
+
     #[gpui::test]
     fn app_search_restores_draft_and_opens_cross_project_result(cx: &mut TestAppContext) {
         cx.update(|cx| {

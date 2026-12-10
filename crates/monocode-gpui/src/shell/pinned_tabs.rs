@@ -88,16 +88,36 @@ impl Shell {
         if !self.workspace.title_order.contains(&tab) {
             return;
         }
-        if self.tab_pinned(&tab) {
-            self.workspace.pinned_tabs.retain(|t| *t != tab);
+        if let Some(index) = self.workspace.pinned_tabs.iter().position(|t| *t == tab) {
+            self.workspace.pinned_tabs.remove(index);
             // Unpinned, it rejoins the strip where the deck let go of it.
             self.reorder_title_tab(&tab, 0, cx);
+            self.show_undo_toast(
+                undo_toast::Action::UnpinTitleTab {
+                    tab,
+                    index,
+                    label: crate::i18n::t("Unpinned tab"),
+                },
+                cx,
+            );
         } else {
             if let TitleTab::Session(id) = &tab {
                 self.workspace.pin_tab(*id);
             }
             self.workspace.pinned_tabs.push(tab);
         }
+        self.finish_pin_tab_change(cx);
+    }
+
+    pub(super) fn restore_pinned_tab(&mut self, tab: TitleTab, index: usize, cx: &mut Context<Self>) {
+        if self.workspace.title_order.contains(&tab) && !self.tab_pinned(&tab) {
+            let pins = &mut self.workspace.pinned_tabs;
+            pins.insert(index.min(pins.len()), tab);
+            self.finish_pin_tab_change(cx);
+        }
+    }
+
+    fn finish_pin_tab_change(&mut self, cx: &mut Context<Self>) {
         self.tab_drag = None;
         self.tab_shifts.clear();
         self.pin_card_hover = None;
@@ -436,6 +456,8 @@ mod tests {
     use crate::shell::tests::window;
     use gpui::TestAppContext;
 
+    const MODIFIER: &str = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+
     fn add_session(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) -> i64 {
         let summary = locked(&shell.store)
             .unwrap()
@@ -567,7 +589,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn cmd_w_leaves_a_pin_open_and_the_strip_keeps_a_blank_tab(cx: &mut TestAppContext) {
+    fn close_shortcut_leaves_a_pin_open_and_the_strip_keeps_a_blank_tab(cx: &mut TestAppContext) {
         let (window, _, first) = window(cx);
         cx.update(bind_keys);
         let second = window.update(cx, add_session).unwrap();
@@ -579,7 +601,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.simulate_keystrokes("cmd-w");
+        visual.simulate_keystrokes(&format!("{MODIFIER}-w"));
         visual.run_until_parked();
         window
             .update(visual, |shell, w, cx| {
@@ -620,7 +642,7 @@ mod tests {
         cx.run_until_parked();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.refresh().unwrap();
-        visual.simulate_keystrokes("cmd-2");
+        visual.simulate_keystrokes(&format!("{MODIFIER}-2"));
         visual.run_until_parked();
         visual.refresh().unwrap();
         window

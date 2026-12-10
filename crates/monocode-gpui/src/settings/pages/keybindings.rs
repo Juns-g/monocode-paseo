@@ -13,6 +13,18 @@ pub(crate) struct Binding {
 }
 pub(crate) const BINDINGS: &[Binding] = &[
     Binding {
+        command: "App: New Chat",
+        keys: "⌘N",
+        when: "Always",
+        fixed: false,
+    },
+    Binding {
+        command: "App: Undo Last Action",
+        keys: "⌘Z",
+        when: "Undo toast visible && !textFocus",
+        fixed: false,
+    },
+    Binding {
         command: "App: Settings",
         keys: "⌘,",
         when: "Always",
@@ -106,6 +118,18 @@ pub(crate) const BINDINGS: &[Binding] = &[
     Binding {
         command: "View: Reload",
         keys: "⌘⇧R",
+        when: "Always",
+        fixed: false,
+    },
+    Binding {
+        command: "View: Switch Workspace Layout",
+        keys: "⌘⇧L",
+        when: "Always",
+        fixed: false,
+    },
+    Binding {
+        command: "View: Switch Workspace Style",
+        keys: "⌘⌥L",
         when: "Always",
         fixed: false,
     },
