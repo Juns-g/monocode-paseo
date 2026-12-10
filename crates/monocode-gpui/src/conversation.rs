@@ -17,6 +17,7 @@ mod mono;
 mod next_input;
 mod notifications;
 pub(crate) mod paseo_descendants;
+mod shell_events;
 mod presets;
 pub(crate) mod remote;
 pub(crate) mod remote_plans;
@@ -45,6 +46,7 @@ use crate::{
 pub(crate) use accounts::UsageResumed;
 pub(crate) use find::{OpenGlobalSearch, bind_find_keys};
 pub(crate) use paseo_descendants::{CrossHostChild, DescendantsChanged, OpenPaseoAgent};
+pub(crate) use shell_events::{ArchiveSubagentsRequest, FanOutPrompt, ForkContextSeed, ForkSessionRequest};
 use gpui::{
     AnyElement, Context, CursorStyle, Entity, EventEmitter, Focusable, MouseButton, Role,
     SharedString, StyleRefinement, Subscription, Window, canvas, div, prelude::*, px,
@@ -1701,6 +1703,9 @@ impl Conversation {
 impl EventEmitter<SessionChanged> for Conversation {}
 impl EventEmitter<UserSubmitted> for Conversation {}
 impl EventEmitter<ComposerNavigation> for Conversation {}
+impl EventEmitter<FanOutPrompt> for Conversation {}
+impl EventEmitter<ForkSessionRequest> for Conversation {}
+impl EventEmitter<ArchiveSubagentsRequest> for Conversation {}
 impl EventEmitter<ChooseFolder> for Conversation {}
 impl EventEmitter<OpenSessionChanges> for Conversation {}
 impl EventEmitter<OpenPaseoAgent> for Conversation {}
@@ -2350,6 +2355,22 @@ impl Conversation {
     }
     /// A new tab shows the model and access it was created with from its
     /// first frame instead of flipping when the stored settings load.
+
+    pub(crate) fn apply_fork_context(&mut self, _seed: ForkContextSeed, _cx: &mut Context<Self>) {}
+
+    pub(crate) fn submit_fan_out_prompt(
+        &mut self,
+        prompt: String,
+        attachments: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if !attachments.is_empty() {
+            self.add_attachments(attachments, cx);
+        }
+        self.input.update(cx, |i, cx| i.set_text(prompt, cx));
+        self.send(cx);
+    }
+
     pub(crate) fn seed_new_settings(&mut self, settings: Settings, cx: &mut Context<Self>) {
         if self.loaded || self.settings.revision != 0 {
             return;
