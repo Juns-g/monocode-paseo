@@ -47,6 +47,9 @@ impl Conversation {
     }
 
     fn fan_out_worktrees(&self) -> bool {
+        if self.settings.remote_worktree.is_some() {
+            return true;
+        }
         self.fan_out.per_model_worktree.unwrap_or_else(|| {
             self.git.is_some()
                 || self.remote_state.worktree_info.as_ref()
@@ -144,6 +147,29 @@ impl Conversation {
             per_model_worktree,
             fork_context: self.fork_context.clone(),
         }))
+    }
+
+    pub(crate) fn restore_fan_out_draft(
+        &mut self,
+        prompt: String,
+        attachments: Vec<PathBuf>,
+        targets: Vec<FanOutTarget>,
+        fork_context: Option<ForkContextSeed>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.input.read(cx).content.trim().is_empty() && !prompt.is_empty() {
+            self.input.update(cx, |input, cx| input.set_text(prompt, cx));
+        }
+        if self.attachments.is_empty() && !attachments.is_empty() {
+            self.attachments = attachments;
+        }
+        if self.fan_out.targets.is_empty() && targets.len() >= 2 {
+            self.fan_out.targets = targets;
+        }
+        if self.fork_context.is_none() {
+            self.fork_context = fork_context;
+        }
+        cx.notify();
     }
 
     pub(crate) fn submit_fan_out_prompt(

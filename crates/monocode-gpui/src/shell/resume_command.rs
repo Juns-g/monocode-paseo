@@ -108,7 +108,14 @@ impl Shell {
         } else {
             locked(&self.store).and_then(|store| store.agent_settings(id))
                 .ok().flatten().and_then(|settings| settings.worktree_cwd)
-        };
+        }
+        .or_else(|| {
+            self.remote_details
+                .get(&id)
+                .and_then(|d| d["paseoCwd"].as_str())
+                .filter(|cwd| !cwd.is_empty())
+                .map(str::to_owned)
+        });
         build_resume_command(self.session_metadata(id, cx).summary, &hosts, worktree_cwd.as_deref())
     }
 

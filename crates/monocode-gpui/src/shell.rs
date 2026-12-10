@@ -1673,8 +1673,9 @@ impl Shell {
             }));
         self.observations.push(cx.subscribe(
             &view,
-            |this, _, event: &crate::conversation::ComposerNavigation, cx| {
-                this.composer_navigation(event, cx);
+            |this, view, event: &crate::conversation::ComposerNavigation, cx| {
+                let source = view.read(cx).summary.id;
+                this.composer_navigation(source, event, cx);
             },
         ));
         self.observations.push(cx.subscribe(

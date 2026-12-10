@@ -78,8 +78,8 @@ impl Shell {
             async move { archive_session_ids(&*locked(&store)?, environment.as_deref(), req.targets) }
         });
         cx.spawn(async move |this, cx| {
-            let ids = match lookup.await {
-                Ok(ids) => ids,
+            let (ids, unresolved) = match lookup.await {
+                Ok(found) => found,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.error = Some(error);
@@ -100,7 +100,7 @@ impl Shell {
                 ids
             }) else { return };
             let mut changed = Vec::new();
-            let mut skipped = 0;
+            let mut skipped = unresolved;
             let mut errors = Vec::new();
             for &id in &ids {
                 let task = {
@@ -175,8 +175,9 @@ fn archive_session_ids(
     store: &Store,
     environment: Option<&str>,
     targets: Vec<ArchiveSubagentTarget>,
-) -> Result<Vec<i64>, String> {
+) -> Result<(Vec<i64>, usize), String> {
     let mut ids = Vec::new();
+    let mut unresolved = 0usize;
     for target in targets {
         let host = target.server_id.as_deref().or(environment);
         let id = if let Some(host) = host {
@@ -186,9 +187,13 @@ fn archive_session_ids(
         } else {
             None
         };
-        ids.extend(id);
+        if let Some(id) = id {
+            ids.push(id);
+        } else {
+            unresolved += 1;
+        }
     }
-    Ok(ids)
+    Ok((ids, unresolved))
 }
 
 enum ArchiveOutcome {

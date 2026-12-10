@@ -6,9 +6,13 @@ use std::time::Duration;
 impl Shell {
     pub(super) fn composer_navigation(
         &mut self,
+        source_id: i64,
         event: &ComposerNavigation,
         cx: &mut Context<Self>,
     ) {
+        if self.workspace.active != Some(source_id) || self.mono_active(cx) {
+            return;
+        }
         match event {
             ComposerNavigation::JumpNextPending { exclude } => {
                 let (_, entries) = self.global_agent_entries(cx);

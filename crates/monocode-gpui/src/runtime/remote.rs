@@ -73,7 +73,7 @@ pub(crate) fn refresh_project_index(
     let started = std::time::Instant::now();
     let registered = guard.sync_remote_summaries(&project, values)?;
     let started_by = guard.started_links()?;
-    let presentation=registered.iter().zip(values).map(|(r,v)|(r.summary.id,serde_json::json!({"bucket":v["paseoBucket"],"enteredAt":v["paseoStatusEnteredAt"],"createdAt":v["createdAt"],"workspaceAnchor":v["paseoWorkspaceAnchor"],"paseoAgentId":v["id"],"paseoArchiveParentAgentId":v.get("paseoArchiveParentAgentId").unwrap_or(&v["paseoParentAgentId"])}))).collect();
+    let presentation=registered.iter().zip(values).map(|(r,v)|(r.summary.id,serde_json::json!({"bucket":v["paseoBucket"],"enteredAt":v["paseoStatusEnteredAt"],"createdAt":v["createdAt"],"workspaceAnchor":v["paseoWorkspaceAnchor"],"paseoAgentId":v["id"],"paseoCwd":v["cwd"],"paseoArchiveParentAgentId":v.get("paseoArchiveParentAgentId").unwrap_or(&v["paseoParentAgentId"])}))).collect();
     let summaries = registered
         .into_iter()
         .zip(values)

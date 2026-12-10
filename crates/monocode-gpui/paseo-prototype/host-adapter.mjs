@@ -1296,7 +1296,7 @@ export class PaseoHost {
         if(isBusy(e.agent))return {result:{archived:false,reason:'busy'}};
         // The sidebar directory can exclude older agents. Query all live children by label, across workspaces.
         const children=await this.client.fetchAgentHistory({
-          filter:{includeArchived:false,labels:{'paseo.parent-agent-id':e.agent.id}},page:{limit:1},
+          filter:{includeArchived:false,includeBackground:true,labels:{'paseo.parent-agent-id':e.agent.id}},page:{limit:1},
         });
         this.identity();
         if(children.entries.some(({agent})=>!agent.archivedAt&&agent.labels?.['paseo.parent-agent-id']===e.agent.id))

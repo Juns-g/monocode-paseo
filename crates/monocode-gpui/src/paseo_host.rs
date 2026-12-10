@@ -476,6 +476,7 @@ pub(crate) fn connect_remote_host(
                         "enteredAt": v["paseoStatusEnteredAt"],
                         "createdAt": v["createdAt"],
                         "workspaceAnchor": v["paseoWorkspaceAnchor"],
+                        "paseoCwd": v["cwd"],
                         "paseoArchiveParentAgentId": v.get("paseoArchiveParentAgentId").unwrap_or(&v["paseoParentAgentId"]),
                         "paseoAgentId": v["id"],
                     }),
@@ -640,6 +641,7 @@ pub(crate) fn ensure_remote_agent_session(
         "enteredAt": matched_session["paseoStatusEnteredAt"],
         "createdAt": matched_session["createdAt"],
         "workspaceAnchor": matched_session["paseoWorkspaceAnchor"],
+        "paseoCwd": matched_session["cwd"],
         "paseoArchiveParentAgentId": matched_session.get("paseoArchiveParentAgentId").unwrap_or(&matched_session["paseoParentAgentId"]),
         "paseoAgentId": matched_session["id"],
     }));

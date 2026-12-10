@@ -133,6 +133,8 @@ impl Shell {
         if targets.is_empty() {
             return;
         }
+        let restore_targets = targets.clone();
+        let restore_attachments = attachments.clone();
         let defaults: Vec<_> = targets.into_iter().map(|target| {
             let name = target.model.clone().unwrap_or_else(|| target.kind.label().into());
             (name, self.event_session_defaults(target.kind, target.model, &cwd, cx))
@@ -227,6 +229,18 @@ impl Shell {
                 }
                 if replaced.is_some() {
                     this.discard_fan_out_draft(source_session_id, cx);
+                } else if replace_source_with_first && !errors.borrow().is_empty() {
+                    if let Some(view) = this.sessions.get(&source_session_id).cloned() {
+                        view.update(cx, |view, cx| {
+                            view.restore_fan_out_draft(
+                                prompt.clone(),
+                                restore_attachments,
+                                restore_targets,
+                                fork_context.clone(),
+                                cx,
+                            );
+                        });
+                    }
                 }
                 this.report_fan_out_errors(&errors.borrow());
                 this.invalidate_chrome(cx);
