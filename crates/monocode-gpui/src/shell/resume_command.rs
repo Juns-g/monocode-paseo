@@ -12,6 +12,7 @@ fn shell_quote(value: &str) -> String {
 pub(super) fn build_resume_command(
     summary: &SessionSummary,
     hosts: &[RemoteHostInfo],
+    worktree_cwd: Option<&str>,
 ) -> Result<String, &'static str> {
     let id = summary
         .provider_id
@@ -29,11 +30,21 @@ pub(super) fn build_resume_command(
         _ => return Err("Provider does not support CLI resume"),
     };
     let remote = parse_remote_path(&summary.cwd);
-    let cwd = remote.as_ref().map_or(summary.cwd.as_str(), |p| &p.host_path);
-    if cwd.is_empty()
+    if remote.is_none() && summary.cwd.starts_with(REMOTE_PATH_PREFIX) {
+        return Err("No valid session working directory");
+    }
+    let cwd = worktree_cwd.filter(|path| !path.trim().is_empty()).unwrap_or(&summary.cwd);
+    let remote_cwd = parse_remote_path(cwd);
+    if cwd.starts_with(REMOTE_PATH_PREFIX)
+        && (remote_cwd.is_none()
+            || remote_cwd.as_ref().map(|p| &p.environment_id) != remote.as_ref().map(|p| &p.environment_id))
+    {
+        return Err("No valid session working directory");
+    }
+    let cwd = remote_cwd.as_ref().map_or(cwd, |p| &p.host_path);
+    if cwd.trim().is_empty()
         || cwd.starts_with('-')
         || cwd.contains('\0')
-        || (remote.is_none() && cwd.starts_with(REMOTE_PATH_PREFIX))
     {
         return Err("No valid session working directory");
     }
@@ -48,31 +59,33 @@ pub(super) fn build_resume_command(
     if !host.is_remote {
         return Ok(command);
     }
-    let target = host
-        .target_description
-        .strip_prefix("ssh://")
-        .ok_or("Session host has no SSH alias")?;
-    let target = target.split_once(" (daemon port ").map_or(target, |(uri, _)| uri);
-    let (alias, port) = target
+    let description = host.target_description.as_str();
+    let target = host.ssh_target.as_deref().unwrap_or_else(|| {
+        description.split_once(" (daemon port ").map_or(description, |(uri, _)| uri)
+    }).strip_prefix("ssh://").ok_or("Session host has no SSH alias")?;
+    let (destination, port) = target
         .split_once(':')
-        .map_or((target, None), |(alias, port)| (alias, Some(port)));
-    if !alias.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        || !alias
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
-    {
+        .map_or((target, None), |(destination, port)| (destination, Some(port)));
+    let valid = |part: &str| {
+        !part.is_empty() && !part.starts_with('-')
+            && part.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+    };
+    let valid_destination = destination.split_once('@').map_or_else(
+        || valid(destination),
+        |(user, host)| valid(user) && valid(host),
+    );
+    if !valid_destination {
         return Err("Session host has an invalid SSH alias");
     }
     let command = shell_quote(&command);
     if let Some(port) = port {
-        let port = port
-            .parse::<u16>()
-            .ok()
+        let port = port.bytes().all(|b| b.is_ascii_digit())
+            .then(|| port.parse::<u16>().ok()).flatten()
             .filter(|p| *p != 0)
             .ok_or("Session host has an invalid SSH port")?;
-        Ok(format!("ssh -t -p {port} {alias} {command}"))
+        Ok(format!("ssh -t -p {port} {destination} {command}"))
     } else {
-        Ok(format!("ssh -t {alias} {command}"))
+        Ok(format!("ssh -t {destination} {command}"))
     }
 }
 
@@ -90,7 +103,13 @@ impl Shell {
                 ..Default::default()
             });
         }
-        build_resume_command(self.session_metadata(id, cx).summary, &hosts)
+        let worktree_cwd = if let Some(view) = self.sessions.get(&id) {
+            view.read(cx).settings.worktree_cwd.clone()
+        } else {
+            locked(&self.store).and_then(|store| store.agent_settings(id))
+                .ok().flatten().and_then(|settings| settings.worktree_cwd)
+        };
+        build_resume_command(self.session_metadata(id, cx).summary, &hosts, worktree_cwd.as_deref())
     }
 
     pub(super) fn copy_resume_command(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -130,13 +149,13 @@ mod tests {
             ("pi", "pi --session"), ("hermes", "hermes --resume"),
         ] {
             summary.provider = provider.into();
-            assert_eq!(build_resume_command(&summary, &[]).unwrap(),
+            assert_eq!(build_resume_command(&summary, &[], None).unwrap(),
                 format!("cd '/work/it'\\''s $here' && {cli} 'session'\\''id'"));
         }
         summary.provider = "antigravity".into();
-        assert_eq!(build_resume_command(&summary, &[]), Err("Provider does not support CLI resume"));
+        assert_eq!(build_resume_command(&summary, &[], None), Err("Provider does not support CLI resume"));
         summary.provider_id = None;
-        assert_eq!(build_resume_command(&summary, &[]), Err("No valid provider session ID"));
+        assert_eq!(build_resume_command(&summary, &[], None), Err("No valid provider session ID"));
     }
 
     #[test]
@@ -144,17 +163,61 @@ mod tests {
         let summary = session("remote://paseo-host/work/space dir");
         let mut host = RemoteHostInfo { server_id: Some("paseo-host".into()), ..Default::default() };
         let local = "cd '/work/space dir' && codex resume 'session'\\''id'";
-        assert_eq!(build_resume_command(&summary, &[]), Err("Session host is unknown"));
-        assert_eq!(build_resume_command(&summary, &[host.clone()]).unwrap(), local);
+        assert_eq!(build_resume_command(&summary, &[], None), Err("Session host is unknown"));
+        assert_eq!(build_resume_command(&summary, &[host.clone()], None).unwrap(), local);
         host.is_remote = true;
         host.target_description = "ssh://devbox-ai (daemon port 6767)".into();
-        assert_eq!(build_resume_command(&summary, &[host.clone()]).unwrap(),
+        assert_eq!(build_resume_command(&summary, &[host.clone()], None).unwrap(),
             r"ssh -t devbox-ai 'cd '\''/work/space dir'\'' && codex resume '\''session'\''\'\'''\''id'\'''" );
         host.target_description = "ssh://devbox-boe:2222 (daemon port 6767)".into();
-        assert!(build_resume_command(&summary, &[host.clone()]).unwrap().starts_with("ssh -t -p 2222 devbox-boe "));
-        for target in ["relay://example/path", "ssh://-oProxyCommand=x", "ssh://a;whoami", "ssh://x@host", "ssh://host:65536"] {
+        assert!(build_resume_command(&summary, &[host.clone()], None).unwrap().starts_with("ssh -t -p 2222 devbox-boe "));
+        for target in ["relay://example/path", "ssh://-oProxyCommand=x", "ssh://a;whoami", "ssh://host:65536"] {
             host.target_description = target.into();
-            assert!(build_resume_command(&summary, &[host.clone()]).is_err(), "{target}");
+            assert!(build_resume_command(&summary, &[host.clone()], None).is_err(), "{target}");
         }
     }
+
+    #[test]
+    fn linked_worktree_overrides_project_directory_and_keeps_host_identity() {
+        let local = session("/work/main");
+        assert_eq!(build_resume_command(&local, &[], Some("/work/tree")).unwrap(),
+            r"cd '/work/tree' && codex resume 'session'\''id'");
+        let remote = session("remote://paseo-host/work/main");
+        let hosts = crate::paseo_host::parse_hosts_response("self", &serde_json::json!({
+            "hosts": [{
+                "serverId": "paseo-host",
+                "targetDescription": "ssh://fallback",
+                "sshTarget": "ssh://user@devbox-ai:2222"
+            }]
+        }));
+        assert_eq!(build_resume_command(&remote, &hosts, Some("remote://paseo-host/work/tree")).unwrap(),
+            format!("ssh -t -p 2222 user@devbox-ai {}", shell_quote("cd '/work/tree' && codex resume 'session'\\''id'")));
+        assert!(build_resume_command(&remote, &hosts, Some("/work/tree")).unwrap().contains("/work/tree"));
+        for invalid in ["remote://other/work/tree", "remote://broken", "-P", "/work/\0tree"] {
+            assert_eq!(build_resume_command(&remote, &hosts, Some(invalid)),
+                Err("No valid session working directory"), "{invalid:?}");
+        }
+        assert!(build_resume_command(&local, &hosts, Some("remote://paseo-host/work/tree")).is_err());
+    }
+
+    #[test]
+    fn ssh_user_and_host_reject_invalid_destination_parts() {
+        let summary = session("remote://paseo-host/work/tree");
+        let mut host = RemoteHostInfo {
+            server_id: Some("paseo-host".into()),
+            is_remote: true,
+            target_description: "ssh://valid-fallback".into(),
+            ..Default::default()
+        };
+        for target in [
+            "ssh://-user@host", "ssh://user@-host", "ssh://u;id@host",
+            "ssh://user@h;id", "ssh://user@@host", "ssh://@host",
+            "ssh://user@", "ssh://user@host/path", "ssh://user@host:22 22",
+            "ssh://user@host (daemon port 6767)",
+        ] {
+            host.ssh_target = Some(target.into());
+            assert!(build_resume_command(&summary, std::slice::from_ref(&host), None).is_err(), "{target}");
+        }
+    }
+
 }

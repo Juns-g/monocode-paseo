@@ -645,7 +645,21 @@ mod tests {
             assert_eq!(shortcut("new-chat"), Some(rebound));
             assert_eq!(shortcut("switch-workspace-style"), None);
             assert!(!commands.iter().any(|c| c.id == "copy-resume-command"));
-            shell.sessions[&first].update(cx, |chat, _| chat.summary.provider_id = Some("test-id".into()));
+            let mut stored = monocode_core::agent::Settings::default();
+            stored.worktree_cwd = Some("/work/stored-tree".into());
+            locked(&shell.store).unwrap().save_agent_settings(first, &stored).unwrap();
+            shell.session_summaries.get_mut(&first).unwrap().provider_id = Some("test-id".into());
+            let view = shell.sessions.remove(&first).unwrap();
+            assert_eq!(shell.resume_command(first, cx).unwrap(),
+                "cd '/work/stored-tree' && codex resume 'test-id'");
+            shell.sessions.insert(first, view);
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |shell, w, cx| {
+            shell.sessions[&first].update(cx, |chat, _| {
+                chat.summary.provider_id = Some("test-id".into());
+                chat.settings.worktree_cwd = Some("/work/live-tree".into());
+            });
             assert!(shell.session_menu_items(first, cx).iter().any(|item| {
                 matches!(item, MenuItem::Action(action) if action.id == "copy-resume-command" && !action.disabled)
             }));
@@ -657,7 +671,7 @@ mod tests {
         visual.run_until_parked();
         assert_eq!(
             visual.read_from_clipboard().unwrap().text().as_deref(),
-            Some("cd '/work/another-project' && codex resume 'test-id'")
+            Some("cd '/work/live-tree' && codex resume 'test-id'")
         );
         assert!(visual.debug_bounds("copy-resume-notice").is_some());
     }

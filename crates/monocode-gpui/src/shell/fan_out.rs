@@ -48,7 +48,9 @@ impl Checkout {
         store: &Database,
         defaults: session_loading::NewSessionDefaults,
         cwd: &str,
-    ) -> Result<(Session, Settings), String> {
+        attachments: &[PathBuf],
+        copy_attachments: bool,
+    ) -> Result<(Session, Settings, Vec<PathBuf>), String> {
         let path = match self {
             Self::Existing { path, .. } => path.clone(),
             _ => None,
@@ -56,8 +58,13 @@ impl Checkout {
         let (summary, mut settings) = defaults.create(&*locked(store)?, cwd, path)?;
         let id = summary.id;
         let configure = || -> Result<_, String> {
+            let attachments = if copy_attachments {
+                copy_fan_out_attachments(store, id, attachments)?
+            } else {
+                attachments.to_vec()
+            };
             match self {
-                Self::Existing { workspace: None, .. } => return Ok(settings),
+                Self::Existing { workspace: None, .. } => return Ok((settings, attachments)),
                 Self::Existing { workspace, .. } => settings.remote_workspace_id = workspace.clone(),
                 Self::LocalWorktree(path) => {
                     let path = git::create_worktree(path, "HEAD", id)?;
@@ -72,10 +79,10 @@ impl Checkout {
                 }
             }
             locked(store)?.save_agent_settings(id, &settings)?;
-            Ok(settings)
+            Ok((settings, attachments))
         };
         match configure() {
-            Ok(settings) => Ok((summary, settings)),
+            Ok((settings, attachments)) => Ok((summary, settings, attachments)),
             Err(error) => {
                 if let Err(cleanup) = Store::delete_shared(store, id) {
                     return Err(format!("{error}\n{cleanup}"));
@@ -86,9 +93,43 @@ impl Checkout {
     }
 }
 
+fn copy_fan_out_attachments(
+    store: &Database,
+    id: i64,
+    attachments: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let remote_source = |path: &PathBuf| {
+        monocode_core::remote::attachments::is_attachment_source(&path.to_string_lossy())
+    };
+    if attachments.iter().all(remote_source) {
+        return Ok(attachments.to_vec());
+    }
+    let dir = locked(store)?.thread_attachments_dir(id)?
+        .ok_or("Model comparison attachment storage is unavailable")?;
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    attachments.iter().enumerate().map(|(index, path)| {
+        if remote_source(path) {
+            return Ok(path.clone());
+        }
+        let name = path.file_name().ok_or("Invalid model comparison attachment path")?;
+        let mut dest = dir.join(name);
+        if dest.exists() {
+            // Keep the original name even when files from different directories share it.
+            let folder = dir.join(format!("attachment-{index}"));
+            std::fs::create_dir(&folder).map_err(|error| error.to_string())?;
+            dest = folder.join(name);
+        }
+        std::fs::copy(path, &dest).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(dest)
+    }).collect()
+}
+
 impl Shell {
     pub(super) fn fan_out_prompt(&mut self, req: FanOutPrompt, cx: &mut Context<Self>) {
-        let FanOutPrompt { source_session_id, cwd, prompt, attachments, targets, per_model_worktree, .. } = req;
+        let FanOutPrompt {
+            source_session_id, cwd, source_workspace_id, source_worktree_cwd, replace_source_with_first,
+            prompt, attachments, targets, per_model_worktree, fork_context,
+        } = req;
         if targets.is_empty() {
             return;
         }
@@ -96,19 +137,22 @@ impl Shell {
             let name = target.model.clone().unwrap_or_else(|| target.kind.label().into());
             (name, self.event_session_defaults(target.kind, target.model, &cwd, cx))
         }).collect();
-        let source_worktree = self.event_source_worktree(source_session_id, cx);
+        let source_worktree = source_worktree_cwd.or_else(|| self.event_source_worktree(source_session_id, cx));
+        let is_remote = monocode_core::remote::parse_remote_path(&cwd).is_some();
         let store = self.store.clone();
         let client = self.remote.clone();
         let revision = self.navigation_revision;
         let work = cx.background_executor().spawn(async move {
-            let checkout = if per_model_worktree {
+            let checkout = if per_model_worktree || replace_source_with_first {
                 Checkout::independent(&store, &client, source_session_id, &cwd, source_worktree.as_deref())?
             } else {
-                Checkout::Existing { path: source_worktree, workspace: None }
+                Checkout::Existing { path: source_worktree, workspace: source_workspace_id.filter(|_| is_remote) }
             };
             Ok::<_, String>(defaults.into_iter().map(|(name, defaults)| {
-                defaults.and_then(|defaults| checkout.create_session(&store, defaults, &cwd))
-                    .map_err(|error| format!("{name}: {error}"))
+                defaults.and_then(|defaults| {
+                    // The source draft's thread directory is deleted on replacement.
+                    checkout.create_session(&store, defaults, &cwd, &attachments, !is_remote || replace_source_with_first)
+                }).map_err(|error| format!("{name}: {error}"))
             }).collect::<Vec<_>>())
         });
         cx.spawn(async move |this, cx| {
@@ -122,8 +166,9 @@ impl Shell {
                 let active = this.workspace.active;
                 let can_focus = this.navigation_revision == revision && active == Some(source_session_id);
                 let mut focus = None;
+                let mut replaced = None;
                 for (index, result) in results.into_iter().enumerate() {
-                    let (summary, settings) = match result {
+                    let (summary, settings, attachments) = match result {
                         Ok(created) => created,
                         Err(error) => {
                             errors.borrow_mut().push(error);
@@ -136,13 +181,26 @@ impl Shell {
                     if remote {
                         this.watch_fan_out_creation(&view, errors.clone(), cx);
                     }
-                    if index == 0 && can_focus && !this.app_view_open() && this.settings.is_none()
-                        && this.workspace.tab_of(source_session_id).is_some()
+                    let source_tab = this.workspace.tab_of(source_session_id);
+                    if replace_source_with_first && index == 0
+                        && let Some(tab) = source_tab
+                        && this.can_replace_fan_out_draft(source_session_id, cx)
+                    {
+                        this.workspace.swap_session(source_session_id, id);
+                        if let Some(next) = this.workspace.tab_of(id) {
+                            this.replace_title_tab_key(tab, next);
+                        }
+                        replaced = Some(id);
+                    } else if (replace_source_with_first && index == 1 && replaced.is_some())
+                        || (!replace_source_with_first && index == 0 && can_focus
+                            && !this.app_view_open() && this.settings.is_none() && source_tab.is_some())
                     {
                         let before = this.active_leaves();
-                        this.workspace.split(id, SplitDir::Right);
-                        this.begin_pane_motion(before, cx);
-                        this.fit_sidebar(cx);
+                        this.workspace.place(id, replaced.unwrap_or(source_session_id), Edge::Right);
+                        if can_focus {
+                            this.begin_pane_motion(before, cx);
+                            this.fit_sidebar(cx);
+                        }
                     } else {
                         this.workspace.open(id);
                         let scope = this.worktree_focus.get(&view.read(cx).summary.cwd)
@@ -151,9 +209,12 @@ impl Shell {
                     }
                     focus.get_or_insert(id);
                     let prompt = prompt.clone();
-                    let attachments = attachments.clone();
+                    let fork_context = fork_context.clone();
                     view.update(cx, |view, cx| {
                         view.defer_history_action(move |view, cx| {
+                            if let Some(seed) = fork_context {
+                                view.apply_fork_context(seed, cx);
+                            }
                             view.submit_fan_out_prompt(prompt, attachments, cx);
                         }, cx);
                     });
@@ -164,7 +225,36 @@ impl Shell {
                     this.workspace.active = active;
                     this.persist(cx);
                 }
+                if replaced.is_some() {
+                    this.discard_fan_out_draft(source_session_id, cx);
+                }
                 this.report_fan_out_errors(&errors.borrow());
+                this.invalidate_chrome(cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn can_replace_fan_out_draft(&self, id: i64, cx: &App) -> bool {
+        self.session_summaries.contains_key(&id) && !self.deleting.contains(&id) && {
+            let metadata = self.session_metadata(id, cx);
+            !metadata.summary.has_messages && !metadata.busy && !metadata.has_saved_draft()
+                && self.sessions.get(&id).is_none_or(|view| view.read(cx).input.read(cx).content.is_empty())
+        }
+    }
+
+    fn discard_fan_out_draft(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.deleting.insert(id);
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn(async move { Store::delete_shared(&store, id) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.deleting.remove(&id);
+                match result {
+                    Ok(()) => this.forget_session(id, cx),
+                    Err(error) => this.error = Some(error),
+                }
                 this.invalidate_chrome(cx);
                 cx.notify();
             });
@@ -253,6 +343,154 @@ mod tests {
     }
 
     #[gpui::test]
+    fn replacing_a_draft_fans_out_all_models_with_separate_worktrees_and_fork_context(cx: &mut TestAppContext) {
+        use crate::conversation::ForkContextSeed;
+        use gpui::VisualTestContext;
+
+        let fixture = GitFixture::new();
+        let repo = fixture.0.join("repo");
+        let cwd = repo.to_string_lossy().into_owned();
+        let (window, _, _) = super::super::tests::window(cx);
+        let (source, tab_index) = window.update(cx, |shell, w, cx| {
+            let summary = locked(&shell.store).unwrap().create("codex", &cwd).unwrap();
+            let source = summary.id;
+            shell.add(summary, cx);
+            shell.open(source, w, cx);
+            let tab_index = shell.workspace.tabs.iter().position(|&id| id == source).unwrap();
+            shell.fan_out_prompt(FanOutPrompt {
+                source_session_id: source,
+                cwd: cwd.clone(),
+                source_workspace_id: None,
+                source_worktree_cwd: None,
+                replace_source_with_first: true,
+                prompt: "/compact".into(),
+                attachments: Vec::new(),
+                targets: ["first", "second", "third"].map(|model| FanOutTarget {
+                    kind: Kind::Codex, model: Some(model.into()),
+                }).to_vec(),
+                per_model_worktree: true,
+                fork_context: Some(ForkContextSeed {
+                    title: Some("Source".into()),
+                    text: "Context through the selected turn".into(),
+                    item_count: 2,
+                    source_provider: "codex".into(),
+                    is_remote_paseo: false,
+                }),
+            }, cx);
+            (source, tab_index)
+        }).unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let ids = window.update(visual, |shell, _, cx| {
+            let ids = ["first", "second", "third"].map(|model| {
+                *shell.sessions.iter().find(|(_, chat)| chat.read(cx).settings.model.as_deref() == Some(model)).unwrap().0
+            });
+            assert_eq!(shell.workspace.tabs[tab_index], ids[0]);
+            let panes = shell.workspace.layout(ids[0]).leaves();
+            assert_eq!(panes.iter().map(|pane| pane.id).collect::<Vec<_>>(), ids[..2]);
+            assert!(panes[0].rect.x < panes[1].rect.x);
+            assert_eq!(shell.workspace.tab_of(ids[2]), Some(ids[2]));
+            assert!(!shell.session_summaries.contains_key(&source));
+            let store = locked(&shell.store).unwrap();
+            assert!(!store.sessions().unwrap().iter().any(|s| s.id == source));
+            let worktrees: HashSet<_> = ids.iter().map(|id| {
+                let chat = shell.sessions[id].read(cx);
+                let path = chat.settings.worktree_cwd.clone().unwrap();
+                assert_ne!(PathBuf::from(&path), repo);
+                assert!(PathBuf::from(&path).is_dir());
+                path
+            }).collect();
+            assert_eq!(worktrees.len(), 3);
+            ids
+        }).unwrap();
+        for id in ids {
+            window.update(visual, |shell, w, cx| {
+                shell.open(id, w, cx);
+            }).unwrap();
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("fork-context-chip").is_some());
+        }
+        let status = std::process::Command::new("git").args(["status", "--porcelain"])
+            .current_dir(&repo).output().unwrap();
+        assert!(status.status.success() && status.stdout.is_empty());
+    }
+
+    #[gpui::test]
+    fn shared_fan_out_inherits_the_local_worktree_and_paseo_workspace(cx: &mut TestAppContext) {
+        use serde_json::json;
+
+        let (window, _, source) = super::super::tests::window(cx);
+        window.update(cx, |shell, _, cx| {
+            let project = locked(&shell.store).unwrap().remember_remote_project(
+                "fan-out-host", &json!({"id":"p","cwd":"/repo"}),
+            ).unwrap();
+            let summary = locked(&shell.store).unwrap().create("codex", &project.key).unwrap();
+            let remote_source = summary.id;
+            shell.add(summary, cx);
+            for (id, cwd, workspace, worktree, model) in [
+                (source, "/work/monocode", None, Some("/work/linked-tree"), "local-child"),
+                (remote_source, project.key.as_str(), Some("original-workspace"), None, "remote-child"),
+            ] {
+                shell.fan_out_prompt(FanOutPrompt {
+                    source_session_id: id,
+                    cwd: cwd.into(),
+                    source_workspace_id: workspace.map(str::to_owned),
+                    source_worktree_cwd: worktree.map(str::to_owned),
+                    replace_source_with_first: false,
+                    prompt: "/compact".into(),
+                    attachments: Vec::new(),
+                    targets: vec![FanOutTarget { kind: Kind::Codex, model: Some(model.into()) }],
+                    per_model_worktree: false,
+                    fork_context: None,
+                }, cx);
+            }
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |shell, _, cx| {
+            let store = locked(&shell.store).unwrap();
+            for (model, workspace, worktree) in [
+                ("local-child", None, Some("/work/linked-tree")),
+                ("remote-child", Some("original-workspace"), None),
+            ] {
+                let (&id, _) = shell.sessions.iter().find(|(_, chat)| {
+                    chat.read(cx).settings.model.as_deref() == Some(model)
+                }).unwrap();
+                let settings = store.agent_settings(id).unwrap().unwrap();
+                assert_eq!(settings.worktree_cwd.as_deref(), worktree);
+                assert_eq!(settings.remote_workspace_id.as_deref(), workspace);
+                assert!(settings.remote_worktree.is_none());
+            }
+        }).unwrap();
+    }
+
+    #[test]
+    fn local_fan_out_copies_attachments_into_each_child_before_deleting_source() {
+        let fixture = GitFixture::new();
+        let store = Arc::new(Mutex::new(Store::open(&fixture.0.join("store.sqlite")).unwrap()));
+        let (source, source_file, children) = {
+            let store = locked(&store).unwrap();
+            let source = store.create("codex", "/repo").unwrap().id;
+            let dir = store.thread_attachments_dir(source).unwrap().unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let source_file = dir.join("notes.txt");
+            std::fs::write(&source_file, "The original message attachment").unwrap();
+            let children = [0, 1].map(|_| store.create("codex", "/repo").unwrap().id);
+            (source, source_file, children)
+        };
+        let copies = children.map(|id| {
+            copy_fan_out_attachments(&store, id, std::slice::from_ref(&source_file)).unwrap()[0].clone()
+        });
+        Store::delete_shared(&store, source).unwrap();
+        assert!(!source_file.exists());
+        for (id, copy) in children.into_iter().zip(&copies) {
+            let dir = locked(&store).unwrap().thread_attachments_dir(id).unwrap().unwrap();
+            assert_eq!(copy, &dir.join("notes.txt"));
+            assert_eq!(std::fs::read_to_string(copy).unwrap(), "The original message attachment");
+        }
+        assert_ne!(copies[0], copies[1]);
+    }
+
+    #[gpui::test]
     fn fan_out_splits_right_and_opens_a_tab_despite_one_model_failure(cx: &mut TestAppContext) {
         let fixture = GitFixture::new();
         let cwd = fixture.0.join("repo").to_string_lossy().into_owned();
@@ -277,6 +515,10 @@ mod tests {
             shell.sessions[&source].update(cx, |_, cx| cx.emit(FanOutPrompt {
                 source_session_id: source,
                 cwd: cwd.clone(),
+                source_workspace_id: None,
+                source_worktree_cwd: None,
+                replace_source_with_first: false,
+                fork_context: None,
                 prompt: "/compact".into(),
                 attachments: Vec::new(),
                 targets: [(Kind::Claude, "second"), (Kind::Codex, "invalid-model"), (Kind::Codex, "fourth")]

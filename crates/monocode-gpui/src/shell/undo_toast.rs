@@ -8,6 +8,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) enum Action {
     ArchiveSessions {
         ids: Vec<i64>,
+        cascaded_ids: Vec<i64>,
         reopen_id: Option<i64>,
         had_running: bool,
         label: String,
@@ -24,6 +25,23 @@ pub(super) enum Action {
 }
 
 impl Shell {
+    pub(super) fn show_archive_undo(
+        &mut self,
+        ids: Vec<i64>,
+        cascaded_ids: Vec<i64>,
+        reopen_id: Option<i64>,
+        had_running: bool,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let label = if ids.len() == 1 {
+            t("Archived “{title}”").replace("{title}", &title.unwrap_or_default())
+        } else {
+            t("Archived {count} conversations").replace("{count}", &ids.len().to_string())
+        };
+        self.show_undo_toast(Action::ArchiveSessions { ids, cascaded_ids, reopen_id, had_running, label }, cx);
+    }
+
     pub(super) fn show_undo_toast(&mut self, action: Action, cx: &mut Context<Self>) {
         self.undo_toast = Some(action);
         self.undo_generation += 1;
@@ -51,8 +69,8 @@ impl Shell {
             return;
         };
         match action {
-            Action::ArchiveSessions { ids, reopen_id, .. } => {
-                self.set_sessions_archived(ids, false, reopen_id, cx);
+            Action::ArchiveSessions { ids, cascaded_ids, reopen_id, .. } => {
+                self.update_archive_sessions(ids, false, reopen_id, cascaded_ids, cx);
             }
             Action::UnpinSessions { mut ids, .. } => {
                 ids.retain(|id| {
@@ -184,6 +202,95 @@ mod tests {
                 assert!(!shell.workspace.open_sessions().contains(&id));
             }
         }).unwrap();
+    }
+
+    #[gpui::test]
+    fn paseo_archive_undo_restores_cascaded_children_but_not_independent_siblings(cx: &mut TestAppContext) {
+        use crate::paseo_host::tests::MockLoopbackHost;
+        use monocode_core::remote::Connections;
+        use serde_json::json;
+
+        const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let previous = monocode_core::remote::default_connections().ok();
+        let (window, _, _) = super::super::tests::window(cx);
+        cx.update(bind_keys);
+        let directory = std::env::temp_dir().join(monocode_core::mono::new_id());
+        let client = Arc::new(Connections::new(&directory));
+        let state = Arc::new(Mutex::new((HashSet::from(["old".to_owned()]), Vec::new())));
+        let served = state.clone();
+        let host = MockLoopbackHost::spawn("archive-cascade", TOKEN, vec![], move |method, params| {
+            if method != "sessions.update" {
+                return Ok(json!([]));
+            }
+            let mut state = served.lock().unwrap();
+            let id = params["sessionId"].as_str().unwrap();
+            let archived = params["archived"].as_bool().unwrap();
+            state.1.push((id.to_owned(), archived));
+            if archived {
+                state.0.insert(id.to_owned());
+                if id == "root" {
+                    state.0.extend(["kid".into(), "grandkid".into()]);
+                }
+            } else {
+                state.0.remove(id);
+            }
+            Ok(json!({"id":id, "archived":archived}))
+        });
+        client.connect("test".into(), host.endpoint.clone(), TOKEN.into()).unwrap();
+        let [root, kid, grandkid, sibling, old] = window.update(cx, |shell, _, cx| {
+            let rows = ["root", "kid", "grandkid", "sibling", "old"].map(|id| json!({
+                "id": id, "harness": "codex", "archived": id == "old",
+                "paseoParentAgentId": match id { "kid" | "sibling" | "old" => Some("root"), "grandkid" => Some("kid"), _ => None }
+            }));
+            let registered = {
+                let store = locked(&shell.store).unwrap();
+                let project = store.remember_remote_project("archive-cascade", &json!({"id":"p","cwd":"/repo"})).unwrap();
+                store.sync_remote_summaries(&project, &rows).unwrap()
+            };
+            let ids: [i64; 5] = registered.iter().map(|r| r.summary.id).collect::<Vec<_>>().try_into().unwrap();
+            for (row, remote) in rows.iter().zip(registered) {
+                let actual_parent = (row["id"] != "sibling").then_some(&row["paseoParentAgentId"]);
+                shell.remote_details.insert(remote.summary.id, json!({
+                    "paseoAgentId": row["id"], "paseoArchiveParentAgentId": actual_parent
+                }));
+                shell.add(remote.summary, cx);
+            }
+            // The sidebar nests this sibling under the workspace anchor.
+            shell.started_by.insert(ids[3], ids[0]);
+            shell.remote = client.clone();
+            monocode_core::remote::set_default_connections(client.clone());
+            shell.toggle_archive(ids[0], cx);
+            ids
+        }).unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window.update(visual, |shell, w, cx| {
+            assert!(matches!(shell.undo_toast.as_ref(),
+                Some(Action::ArchiveSessions { ids, cascaded_ids, .. })
+                    if ids == &[root] && cascaded_ids.iter().copied().collect::<HashSet<_>>() == HashSet::from([kid, grandkid])));
+            assert!(!shell.session_metadata(sibling, cx).summary.archived);
+            let store = locked(&shell.store).unwrap();
+            assert!(store.remote_session(kid).unwrap().unwrap().summary.archived);
+            w.focus(&shell.focus, cx);
+        }).unwrap();
+        visual.simulate_keystrokes(&format!("{MODIFIER}-z"));
+        visual.run_until_parked();
+        window.update(visual, |shell, _, cx| {
+            for id in [root, kid, grandkid, sibling] {
+                assert!(!shell.session_metadata(id, cx).summary.archived);
+            }
+            assert!(shell.session_metadata(old, cx).summary.archived);
+            assert!(shell.undo_toast.is_none());
+        }).unwrap();
+        let (archived, mutations) = &*state.lock().unwrap();
+        assert_eq!(archived, &HashSet::from(["old".to_owned()]));
+        assert_eq!(mutations[..2], [("root".into(), true), ("root".into(), false)]);
+        assert_eq!(mutations[2..].iter().cloned().collect::<HashSet<_>>(),
+            HashSet::from([("kid".into(), false), ("grandkid".into(), false)]));
+        if let Some(previous) = previous {
+            monocode_core::remote::set_default_connections(previous);
+        }
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[gpui::test]

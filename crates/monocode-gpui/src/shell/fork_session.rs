@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
-    conversation::{ArchiveSubagentsRequest, ForkSessionRequest},
+    conversation::{ArchiveSubagentTarget, ArchiveSubagentsRequest, ForkSessionRequest},
     i18n::t,
 };
-use monocode_core::{remote::parse_remote_path, store::Store};
+use monocode_core::{remote::{Connections, parse_remote_path}, store::Store};
+use serde_json::json;
 
 use super::fan_out::Checkout;
 
@@ -33,7 +34,7 @@ impl Shell {
             } else {
                 Checkout::Existing { path: source_worktree, workspace: source_workspace_id.filter(|_| is_remote) }
             };
-            let (mut summary, settings) = checkout.create_session(&store, defaults, &cwd)?;
+            let (mut summary, settings, _) = checkout.create_session(&store, defaults, &cwd, &[], false)?;
             if let Some(title) = title {
                 locked(&store)?.title(summary.id, &title)?;
                 summary.title = title;
@@ -68,71 +69,201 @@ impl Shell {
         req: ArchiveSubagentsRequest,
         cx: &mut Context<Self>,
     ) {
-        if req.targets.is_empty() {
-            return;
-        }
-        let Some(project) = self.session_summaries.get(&source).and_then(|s| parse_remote_path(&s.cwd)) else {
-            return;
-        };
+        let environment = self.session_summaries.get(&source)
+            .and_then(|s| parse_remote_path(&s.cwd)).map(|p| p.environment_id);
         let store = self.store.clone();
-        let work = cx.background_executor().spawn(async move {
-            archive_session_ids(&*locked(&store)?, &project.environment_id, &req.targets.iter().map(|t| t.agent_id.clone()).collect::<Vec<_>>())
+        let client = self.remote.clone();
+        let lookup = cx.background_executor().spawn({
+            let store = store.clone();
+            async move { archive_session_ids(&*locked(&store)?, environment.as_deref(), req.targets) }
         });
         cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(mut ids) => {
-                    ids.retain(|&id| id != source);
-                    this.archive_completed(ids, cx);
-                }
+            let ids = match lookup.await {
+                Ok(ids) => ids,
                 Err(error) => {
-                    this.error = Some(error);
-                    cx.notify();
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some(error);
+                        cx.notify();
+                    });
+                    return;
                 }
+            };
+            let Ok(ids) = this.update(cx, |this, cx| {
+                let ids = ids.into_iter().filter(|id| {
+                    *id != source && this.session_summaries.contains_key(id)
+                        && !this.session_metadata(*id, cx).summary.archived
+                        && this.archiving.insert(*id)
+                }).collect::<Vec<_>>();
+                if !ids.is_empty() {
+                    this.close_preview(cx);
+                }
+                ids
+            }) else { return };
+            let mut changed = Vec::new();
+            let mut skipped = 0;
+            let mut errors = Vec::new();
+            for &id in &ids {
+                let task = {
+                    let store = store.clone();
+                    let client = client.clone();
+                    cx.background_executor().spawn(async move { archive_if_idle(&store, &client, id, false) })
+                };
+                let result = match task.await {
+                    Ok(ArchiveOutcome::Unsupported) => {
+                        let Ok(idle) = this.update(cx, |this, cx| this.can_archive_legacy_subagent(id, cx))
+                        else { return };
+                        if idle {
+                            let store = store.clone();
+                            let client = client.clone();
+                            cx.background_executor().spawn(async move {
+                                archive_if_idle(&store, &client, id, true)
+                            }).await
+                        } else {
+                            Ok(ArchiveOutcome::Active)
+                        }
+                    }
+                    result => result,
+                };
+                match result {
+                    Ok(ArchiveOutcome::Archived(cache_error)) => {
+                        changed.push(id);
+                        errors.extend(cache_error);
+                    }
+                    Ok(ArchiveOutcome::Active) => skipped += 1,
+                    Ok(_) => {},
+                    Err(error) => errors.push(error),
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                for id in ids {
+                    this.archiving.remove(&id);
+                }
+                let title = changed.first().filter(|id| this.session_summaries.contains_key(id))
+                    .map(|id| this.session_metadata(*id, cx).display_title());
+                let reopen_id = this.archive_reopen_id(&changed);
+                for &id in &changed {
+                    this.apply_session_archive(id, true, false, window, cx);
+                }
+                if !changed.is_empty() {
+                    this.show_archive_undo(changed, Vec::new(), reopen_id, false, title, cx);
+                }
+                if skipped > 0 {
+                    errors.push(t("Skipped {count} active subagents").replace("{count}", &skipped.to_string()));
+                }
+                if !errors.is_empty() {
+                    this.error = Some(errors.join("\n"));
+                }
+                this.invalidate_chrome(cx);
+                cx.notify();
             });
         }).detach();
     }
 
-    fn archive_completed(&mut self, mut ids: Vec<i64>, cx: &mut Context<Self>) {
-        ids.retain(|id| {
-            self.session_summaries.contains_key(id) && {
-                let metadata = self.session_metadata(*id, cx);
-                !metadata.summary.archived && !metadata.busy && !metadata.needs_approval()
-            }
-        });
-        // Paseo cascades an archive to descendants. Only include branches
-        // whose known unarchived descendants can be restored by this batch.
-        let selected: HashSet<_> = ids.iter().copied().collect();
-        let mut blocked = HashSet::new();
-        for (&child, &parent) in &self.started_by {
-            if selected.contains(&child)
-                || self.session_summaries.get(&child).is_none_or(|s| s.archived)
-            {
-                continue;
-            }
-            let mut ancestor = parent;
-            while blocked.insert(ancestor) {
-                let Some(&parent) = self.started_by.get(&ancestor) else { break };
-                ancestor = parent;
-            }
+    fn can_archive_legacy_subagent(&self, id: i64, cx: &App) -> bool {
+        self.session_summaries.contains_key(&id) && {
+            let session = self.session_metadata(id, cx);
+            !session.summary.archived && !session.busy && !session.needs_approval()
+                && !self.started_by.iter().any(|(&child, &parent)| {
+                    parent == id && self.session_summaries.contains_key(&child)
+                        && !self.session_metadata(child, cx).summary.archived
+                })
         }
-        ids.retain(|id| !blocked.contains(id));
-        self.set_sessions_archived(ids, true, None, cx);
     }
 }
 
 fn archive_session_ids(
     store: &Store,
-    environment: &str,
-    remote_ids: &[String],
+    environment: Option<&str>,
+    targets: Vec<ArchiveSubagentTarget>,
 ) -> Result<Vec<i64>, String> {
     let mut ids = Vec::new();
-    for remote_id in remote_ids {
-        if let Some(id) = store.find_remote_session_id(environment, remote_id)? {
-            ids.push(id);
-        }
+    for target in targets {
+        let host = target.server_id.as_deref().or(environment);
+        let id = if let Some(host) = host {
+            store.find_remote_session_id(host, &target.agent_id)?
+        } else if let Ok(id) = target.agent_id.parse::<i64>() {
+            store.remote_session(id)?.is_none().then_some(id)
+        } else {
+            None
+        };
+        ids.extend(id);
     }
     Ok(ids)
+}
+
+enum ArchiveOutcome {
+    Archived(Option<String>),
+    Active,
+    AlreadyArchived,
+    Unsupported,
+}
+
+fn archive_if_idle(
+    store: &Database,
+    client: &Connections,
+    id: i64,
+    legacy: bool,
+) -> Result<ArchiveOutcome, String> {
+    let operation = Store::remote_mutation_lock(store, id);
+    let guard = operation.lock().map_err(|_| "Remote session mutation lock poisoned")?;
+    let remote = locked(store)?.remote_session(id)?;
+    let Some((remote, agent)) = remote.as_ref().and_then(|r| r.session_id.as_ref().map(|id| (r, id))) else {
+        drop(guard);
+        return if legacy {
+            Store::set_archived_shared(store, id, true).map(|()| ArchiveOutcome::Archived(None))
+        } else {
+            Ok(ArchiveOutcome::Unsupported)
+        };
+    };
+    if remote.summary.archived {
+        return Ok(ArchiveOutcome::AlreadyArchived);
+    }
+    let machine = remote.machine(client)?;
+    if legacy {
+        if remote.running || remote.needs_input {
+            return Ok(ArchiveOutcome::Active);
+        }
+        client.request(&machine.id, "sessions.update", json!({
+            "sessionId": agent, "projectId": remote.project.project_id, "archived": true
+        }))?;
+    } else {
+        let response = client.request(&machine.id, "paseo.archiveIfIdle", json!({"sessionId": agent}));
+        match response {
+            Ok(value) if value["archived"] == true => {}
+            Ok(value) if value["archived"] == false => {
+                return Ok(if value["alreadyArchived"] == true {
+                    ArchiveOutcome::AlreadyArchived
+                } else {
+                    ArchiveOutcome::Active
+                });
+            }
+            Ok(value) if value == json!({}) => return Ok(ArchiveOutcome::Unsupported),
+            Err(error) if unsupported_archive_if_idle(&error) => return Ok(ArchiveOutcome::Unsupported),
+            Ok(_) => return Err("Invalid response to paseo.archiveIfIdle".into()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(ArchiveOutcome::Archived(record_remote_archive(store, id).err()))
+}
+
+fn unsupported_archive_if_idle(error: &str) -> bool {
+    let message = error.strip_prefix("Host rejected request: ").unwrap_or(error);
+    message == "此操作暂不支持，请在 Paseo 完成。"
+        || message == "Unsupported remote operation"
+        || message == "Method not found"
+        || ["unknown method", "unsupported method", "unexpected remote method", "unexpected method"]
+            .iter().any(|prefix| message.to_ascii_lowercase().starts_with(prefix))
+}
+
+pub(super) fn record_remote_archive(store: &Database, id: i64) -> Result<(), String> {
+    let store = locked(store)?;
+    if let Some(mut remote) = store.remote_session(id)? {
+        remote.summary.archived = true;
+        remote.running = false;
+        remote.needs_input = false;
+        store.save_remote_session(&remote)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -140,7 +271,6 @@ mod tests {
     use super::*;
     use crate::conversation::ForkContextSeed;
     use gpui::{TestAppContext, VisualTestContext};
-    use serde_json::json;
 
     #[gpui::test]
     fn fork_session_keeps_the_source_running_and_opens_a_focused_draft(cx: &mut TestAppContext) {
@@ -194,18 +324,73 @@ mod tests {
         }).unwrap();
     }
 
-    #[test]
-    fn archive_subagent_ids_are_resolved_on_the_source_host() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let mut mapped = Vec::new();
-        for host in ["first", "second"] {
-            let project = store.remember_remote_project(host, &json!({"id":"p","cwd":"/repo"})).unwrap();
-            let sessions = store.sync_remote_summaries(&project, &[json!({"id":"child","harness":"codex"})]).unwrap();
-            mapped.push(sessions[0].summary.id);
+    #[gpui::test]
+    fn archive_finished_routes_exact_hosts_and_undo_tracks_only_confirmed_archives(cx: &mut TestAppContext) {
+        use crate::paseo_host::tests::MockLoopbackHost;
+
+        const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let directory = std::env::temp_dir().join(monocode_core::mono::new_id());
+        let client = Arc::new(Connections::new(&directory));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let wrong_calls = calls.clone();
+        let host_a = MockLoopbackHost::spawn("archive-a", TOKEN, vec![], move |method, params| {
+            wrong_calls.lock().unwrap().push(("a", method.to_owned(), params.clone()));
+            Err("unexpected request to host A".into())
+        });
+        let right_calls = calls.clone();
+        let host_b = MockLoopbackHost::spawn("archive-b", TOKEN, vec![], move |method, params| {
+            right_calls.lock().unwrap().push(("b", method.to_owned(), params.clone()));
+            assert_eq!(method, "paseo.archiveIfIdle");
+            Ok(match params["sessionId"].as_str().unwrap() {
+                "same" => json!({"archived": true}),
+                "restarted" => json!({"archived": false, "reason": "busy"}),
+                id => panic!("unexpected agent {id}"),
+            })
+        });
+        for host in [&host_a, &host_b] {
+            client.connect(String::new(), host.endpoint.clone(), TOKEN.into()).unwrap();
         }
-        let ids = ["unknown".into(), "child".into()];
-        assert_ne!(mapped[0], mapped[1]);
-        assert_eq!(archive_session_ids(&store, "first", &ids).unwrap(), [mapped[0]]);
+        let (window, _, _) = super::super::tests::window(cx);
+        let [source, wrong, archived, restarted] = window.update(cx, |shell, _, cx| {
+            shell.remote = client;
+            let mut rows = Vec::new();
+            for (host, ids) in [("archive-a", ["root", "same"]), ("archive-b", ["same", "restarted"])] {
+                let store = locked(&shell.store).unwrap();
+                let project = store.remember_remote_project(host, &json!({"id":"p","cwd":"/repo"})).unwrap();
+                rows.extend(store.sync_remote_summaries(&project, &ids.map(|id| json!({
+                    "id":id, "harness":"codex", "status":"idle"
+                }))).unwrap().into_iter().map(|r| r.summary));
+            }
+            let ids: [i64; 4] = rows.iter().map(|row| row.id).collect::<Vec<_>>().try_into().unwrap();
+            for summary in rows {
+                shell.add(summary, cx);
+            }
+            shell.archive_subagents(ids[0], ArchiveSubagentsRequest {
+                targets: ["same", "restarted"].map(|agent_id| ArchiveSubagentTarget {
+                    server_id: Some("archive-b".into()), agent_id: agent_id.into()
+                }).to_vec(),
+            }, cx);
+            ids
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |shell, _, cx| {
+            assert!(!shell.session_metadata(source, cx).summary.archived);
+            assert!(!shell.session_metadata(wrong, cx).summary.archived);
+            assert!(!shell.session_metadata(restarted, cx).summary.archived);
+            assert!(shell.session_metadata(archived, cx).summary.archived);
+            assert!(matches!(&shell.undo_toast,
+                Some(undo_toast::Action::ArchiveSessions { ids, cascaded_ids, .. })
+                    if ids == &[archived] && cascaded_ids.is_empty()));
+            assert_eq!(shell.error.as_deref(), Some("Skipped 1 active subagents"));
+            let store = locked(&shell.store).unwrap();
+            assert!(store.remote_session(archived).unwrap().unwrap().summary.archived);
+            assert!(!store.remote_session(restarted).unwrap().unwrap().summary.archived);
+        }).unwrap();
+        assert_eq!(*calls.lock().unwrap(), [
+            ("b", "paseo.archiveIfIdle".to_owned(), json!({"sessionId":"same"})),
+            ("b", "paseo.archiveIfIdle".to_owned(), json!({"sessionId":"restarted"})),
+        ]);
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[gpui::test]
@@ -221,7 +406,11 @@ mod tests {
             });
             shell.started_by.insert(busy, parent);
             shell.sessions[&busy].update(cx, |chat, _| chat.busy = true);
-            shell.archive_completed(vec![a, parent, busy, b, b], cx);
+            shell.archive_subagents(0, ArchiveSubagentsRequest {
+                targets: [a, parent, busy, b, b].map(|id| ArchiveSubagentTarget {
+                    server_id: None, agent_id: id.to_string(),
+                }).to_vec(),
+            }, cx);
             (parent, busy)
         }).unwrap();
         let visual = &mut VisualTestContext::from_window(window.into(), cx);

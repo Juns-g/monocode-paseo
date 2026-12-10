@@ -1814,30 +1814,94 @@ impl Shell {
         let archived = !self.session_metadata(id, cx).summary.archived;
         self.set_sessions_archived(vec![id], archived, None, cx);
     }
+    fn archive_cascades(&self, ids: &[i64], cx: &App) -> HashMap<i64, Vec<i64>> {
+        use monocode_core::remote::parse_remote_path;
+
+        if ids.iter().all(|id| parse_remote_path(&self.session_summaries[id].cwd).is_none()) {
+            return HashMap::new();
+        }
+        let mut identities = HashMap::new();
+        for (&id, summary) in &self.session_summaries {
+            if let Some(host) = parse_remote_path(&summary.cwd)
+                && let Some(agent) = self.remote_details.get(&id).and_then(|d| d["paseoAgentId"].as_str())
+            {
+                identities.insert((host.environment_id, agent), id);
+            }
+        }
+        let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (&id, summary) in &self.session_summaries {
+            let Some(host) = parse_remote_path(&summary.cwd) else { continue };
+            if self.session_metadata(id, cx).summary.archived {
+                continue;
+            }
+            let details = self.remote_details.get(&id);
+            let parent = details.and_then(|d| {
+                d.get("paseoArchiveParentAgentId")
+                    .or_else(|| d.get("paseoParentAgentId"))
+                    .or_else(|| d.get("paseo_parent_agent_id"))
+            });
+            let parent = match parent {
+                Some(parent) => parent.as_str().and_then(|agent| {
+                    identities.get(&(host.environment_id.clone(), agent)).copied().or_else(|| {
+                        locked(&self.store).ok()?.find_remote_session_id(&host.environment_id, agent).ok().flatten()
+                    })
+                }),
+                None => self.started_by.get(&id).copied(),
+            };
+            if let Some(parent) = parent
+                && self.session_summaries.get(&parent).and_then(|s| parse_remote_path(&s.cwd))
+                    .is_some_and(|p| p.environment_id == host.environment_id)
+            {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        ids.iter().map(|&id| {
+            let mut seen = HashSet::from([id]);
+            let mut pending = vec![id];
+            let mut cascaded = Vec::new();
+            while let Some(parent) = pending.pop() {
+                for &child in children.get(&parent).into_iter().flatten() {
+                    if seen.insert(child) {
+                        pending.push(child);
+                        cascaded.push(child);
+                    }
+                }
+            }
+            (id, cascaded)
+        }).collect()
+    }
+
     fn set_sessions_archived(
         &mut self,
-        mut ids: Vec<i64>,
+        ids: Vec<i64>,
         archived: bool,
         reopen_id: Option<i64>,
         cx: &mut Context<Self>,
     ) {
-        ids.retain(|id| {
+        self.update_archive_sessions(ids, archived, reopen_id, Vec::new(), cx);
+    }
+
+    fn update_archive_sessions(
+        &mut self,
+        mut ids: Vec<i64>,
+        archived: bool,
+        reopen_id: Option<i64>,
+        mut restore_after: Vec<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut reserve = |id: &i64| {
             self.session_summaries.contains_key(id)
                 && self.session_metadata(*id, cx).summary.archived != archived
                 && self.archiving.insert(*id)
-        });
-        if ids.is_empty() {
+        };
+        ids.retain(&mut reserve);
+        restore_after.retain(|id| self.session_summaries.contains_key(id) && self.archiving.insert(*id));
+        if ids.is_empty() && restore_after.is_empty() {
             return;
         }
-        let reopen_id = if archived && ids.len() == 1 {
-            self.workspace
-                .tab_of(ids[0])
-                .filter(|tab| Some(*tab) == self.workspace.active_tab())
-                .map(|_| ids[0])
-        } else {
-            reopen_id
-        };
+        let reopen_id = if archived { self.archive_reopen_id(&ids) } else { reopen_id };
         self.close_preview(cx);
+        let cascades = if archived { self.archive_cascades(&ids, cx) } else { HashMap::new() };
         let work: Vec<_> = ids
             .into_iter()
             .map(|id| {
@@ -1851,58 +1915,64 @@ impl Shell {
                 (id, title, busy, task)
             })
             .collect();
+        let store = self.store.clone();
         cx.spawn(async move |this, cx| {
-            let mut results = Vec::with_capacity(work.len());
+            use monocode_core::store::Store;
+
+            let mut results = Vec::with_capacity(work.len() + restore_after.len());
             for (id, title, busy, task) in work {
                 results.push((id, title, busy, task.await));
             }
+            let mut seen: HashSet<_> = results.iter()
+                .filter_map(|(id, _, _, result)| result.is_ok().then_some(*id)).collect();
+            let cascaded_ids: Vec<_> = results.iter()
+                .filter(|(_, _, _, result)| result.is_ok())
+                .flat_map(|(id, _, _, _)| cascades.get(id).into_iter().flatten().copied())
+                .filter(|id| seen.insert(*id))
+                .collect();
+            let cache_error = if restore_after.is_empty() && cascaded_ids.is_empty() {
+                None
+            } else {
+                let cascaded = cascaded_ids.clone();
+                let (restored, cache_error) = cx.background_executor().spawn(async move {
+                    let restored: Vec<_> = restore_after.into_iter().map(|id| {
+                        (id, None, false, Store::set_archived_shared(&store, id, false))
+                    }).collect();
+                    let cache_error = cascaded.into_iter()
+                        .filter_map(|id| fork_session::record_remote_archive(&store, id).err())
+                        .last();
+                    (restored, cache_error)
+                }).await;
+                results.extend(restored);
+                cache_error
+            };
             let _ = this.update_in(cx, |this, window, cx| {
                 let mut changed = Vec::new();
                 let mut had_running = false;
                 let mut last_title = None;
+                if let Some(error) = cache_error {
+                    this.error = Some(format!("Could not update archive: {error}"));
+                }
                 for (id, title, busy, result) in results {
                     this.archiving.remove(&id);
                     if let Err(error) = result {
                         this.error = Some(format!("Could not update archive: {error}"));
                         continue;
                     }
-                    if let Some(summary) = this.session_summaries.get_mut(&id) {
-                        summary.archived = archived;
-                    }
-                    if let Some(view) = this.sessions.get(&id) {
-                        view.update(cx, |session, cx| {
-                            session.summary.archived = archived;
-                            if archived {
-                                session.stop_if_busy(cx);
-                            }
-                        });
-                    }
-                    this.refresh_session_mark(id, cx);
-                    if archived && this.workspace.tab_of(id).is_some() {
-                        this.close_pane(id, window, cx);
-                    }
+                    this.apply_session_archive(id, archived, true, window, cx);
                     changed.push(id);
                     had_running |= busy;
                     last_title = title;
                 }
+                for &id in &cascaded_ids {
+                    if this.session_summaries.contains_key(&id) {
+                        had_running |= this.session_metadata(id, cx).busy;
+                    }
+                    this.apply_session_archive(id, true, false, window, cx);
+                }
                 let reopen_id = reopen_id.filter(|id| changed.contains(id));
                 if archived && !changed.is_empty() {
-                    let label = if changed.len() == 1 {
-                        crate::i18n::t("Archived “{title}”")
-                            .replace("{title}", &last_title.unwrap_or_default())
-                    } else {
-                        crate::i18n::t("Archived {count} conversations")
-                            .replace("{count}", &changed.len().to_string())
-                    };
-                    this.show_undo_toast(
-                        undo_toast::Action::ArchiveSessions {
-                            ids: changed,
-                            reopen_id,
-                            had_running,
-                            label,
-                        },
-                        cx,
-                    );
+                    this.show_archive_undo(changed, cascaded_ids, reopen_id, had_running, last_title, cx);
                 } else if !archived && let Some(id) = reopen_id {
                     this.open(id, window, cx);
                 }
@@ -1913,6 +1983,43 @@ impl Shell {
         .detach();
         self.invalidate_chrome(cx);
     }
+
+    fn archive_reopen_id(&self, ids: &[i64]) -> Option<i64> {
+        let &[id] = ids else { return None };
+        self.workspace.tab_of(id)
+            .filter(|tab| Some(*tab) == self.workspace.active_tab())
+            .map(|_| id)
+    }
+
+    fn apply_session_archive(
+        &mut self,
+        id: i64,
+        archived: bool,
+        stop: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(summary) = self.session_summaries.get_mut(&id) {
+            summary.archived = archived;
+        }
+        if let Some(view) = self.sessions.get(&id) {
+            view.update(cx, |session, cx| {
+                session.summary.archived = archived;
+                if archived && stop {
+                    session.stop_if_busy(cx);
+                }
+                cx.notify();
+            });
+        }
+        if archived && let Some(mark) = self.remote_marks.get_mut(&id) {
+            *mark = (false, false);
+        }
+        self.refresh_session_mark(id, cx);
+        if archived && self.workspace.tab_of(id).is_some() {
+            self.close_pane(id, window, cx);
+        }
+    }
+
     fn transfer_response(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
         use monocode_core::{
             agent::{Handoff, Settings},

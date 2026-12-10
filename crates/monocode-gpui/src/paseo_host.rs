@@ -211,6 +211,8 @@ pub(crate) struct RemoteHostInfo {
     pub(crate) enabled: bool,
     pub(crate) status: String,
     pub(crate) target_description: String,
+    #[serde(default)]
+    pub(crate) ssh_target: Option<String>,
     pub(crate) is_remote: bool,
     pub(crate) connected: bool,
     pub(crate) can_retry_direct: bool,
@@ -230,6 +232,7 @@ pub(crate) fn parse_hosts_response(local_server_id: &str, value: &Value) -> Vec<
         enabled: true,
         status: "online".into(),
         target_description: "127.0.0.1".into(),
+        ssh_target: None,
         is_remote: false,
         connected: true,
         can_retry_direct: false,
@@ -274,6 +277,7 @@ pub(crate) fn parse_hosts_response(local_server_id: &str, value: &Value) -> Vec<
                 enabled,
                 status,
                 target_description,
+                ssh_target: row["sshTarget"].as_str().map(str::to_owned),
                 is_remote: true,
                 connected,
                 can_retry_direct: row["canRetryDirect"].as_bool().unwrap_or(false),
@@ -472,6 +476,8 @@ pub(crate) fn connect_remote_host(
                         "enteredAt": v["paseoStatusEnteredAt"],
                         "createdAt": v["createdAt"],
                         "workspaceAnchor": v["paseoWorkspaceAnchor"],
+                        "paseoArchiveParentAgentId": v.get("paseoArchiveParentAgentId").unwrap_or(&v["paseoParentAgentId"]),
+                        "paseoAgentId": v["id"],
                     }),
                 );
                 all_summaries.push((r.summary, r.running, r.needs_input, v["draft"] == true));
@@ -634,6 +640,8 @@ pub(crate) fn ensure_remote_agent_session(
         "enteredAt": matched_session["paseoStatusEnteredAt"],
         "createdAt": matched_session["createdAt"],
         "workspaceAnchor": matched_session["paseoWorkspaceAnchor"],
+        "paseoArchiveParentAgentId": matched_session.get("paseoArchiveParentAgentId").unwrap_or(&matched_session["paseoParentAgentId"]),
+        "paseoAgentId": matched_session["id"],
     }));
     let running = matched_session["status"].as_str() == Some("running");
     let needs_input = matched_session["needsInput"].as_bool().unwrap_or(false);
@@ -1128,7 +1136,7 @@ pub(crate) fn restrict_workspace(w: &mut crate::workspace::Workspace) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gpui::{App, AppContext, TestAppContext, px};
     fn configure(cx: &mut App) {
@@ -1470,13 +1478,13 @@ mod tests {
             .unwrap();
     }
 
-    struct MockLoopbackHost {
-        endpoint: String,
+    pub(crate) struct MockLoopbackHost {
+        pub(crate) endpoint: String,
         stopped: Arc<std::sync::atomic::AtomicBool>,
         join: Option<std::thread::JoinHandle<()>>,
     }
     impl MockLoopbackHost {
-        fn spawn(
+        pub(crate) fn spawn(
             env_id: &'static str,
             expected_token: &'static str,
             capabilities: Vec<&'static str>,
@@ -1822,6 +1830,7 @@ mod tests {
                 enabled: true,
                 status: "online".into(),
                 target_description: "127.0.0.1".into(),
+                ssh_target: None,
                 is_remote: false,
                 connected: true,
                 can_retry_direct: false,
@@ -1833,6 +1842,7 @@ mod tests {
                 enabled: true,
                 status: "offline".into(),
                 target_description: "ssh://devbox-boe".into(),
+                ssh_target: None,
                 is_remote: true,
                 connected: false,
                 can_retry_direct: true,
@@ -1844,6 +1854,7 @@ mod tests {
                 enabled: true,
                 status: "offline".into(),
                 target_description: "ssh://devbox-ai".into(),
+                ssh_target: None,
                 is_remote: true,
                 connected: false,
                 can_retry_direct: false,
