@@ -92,6 +92,11 @@ export class HostRegistry {
     return this.transport === 'routed' ? null : this.readSavedHosts?.() ?? null;
   }
 
+  canConnectDirect(row) {
+    return this.transport !== 'routed' && typeof this.createDirectClient === 'function'
+      && typeof row?.connection === 'string' && row.connection.length > 0;
+  }
+
   async originDirectory(force) {
     const now = Date.now();
     if (!force && this.listCache && now - this.listCache.at < 15000) return this.listCache.raw;
@@ -175,6 +180,7 @@ export class HostRegistry {
             lastOnlineAt: origin?.lastOnlineAt ?? h.lastOnlineAt ?? null,
             error: recentFailure?.error ?? (connected ? null : origin?.error ?? null),
             connected,
+            canRetryDirect: Boolean(!active && h.enabled && h.serverId && this.canConnectDirect(h)),
             connectedEndpoint: connected ? active.endpoint : null,
             isRemote: true,
           };
@@ -262,8 +268,7 @@ export class HostRegistry {
       this.disposeRecord(serverId, existing);
     }
 
-    const direct = this.transport !== 'routed' && typeof this.createDirectClient === 'function'
-      && typeof row?.connection === 'string' && row.connection.length > 0;
+    const direct = this.canConnectDirect(row);
     if (this.transport === 'direct' && !direct) throw Error('No direct connection saved for this Paseo host');
 
     const record = {

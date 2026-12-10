@@ -822,7 +822,10 @@ pub(crate) fn run_with_client(
                 );
                 let (history, _) = monocode_core::store::Store::project_remote_history(&projected)?;
                 if windowed {
-                    let layout = monocode_core::store::Store::remote_window_layout(&projected)?;
+                    let page = crate::conversation::remote::PagedWindow::from_snapshot(
+                        &projected, &client, &machine.id, &binding.project.environment_id, &id,
+                    )?;
+                    let layout = &page.layout;
                     // Rows that slid out of the host window's front leave `latest_rows`
                     // first, so `start` is relative to the slid window.
                     if let (Some(previous), Some((first, _))) = (&window, layout.first())
@@ -837,7 +840,7 @@ pub(crate) fn run_with_client(
                         }
                     }
                     window = Some(layout.clone());
-                    next.window = Some(layout);
+                    next.window = Some(page);
                 }
                 let prefix = latest_rows
                     .iter()

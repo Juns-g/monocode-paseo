@@ -378,7 +378,8 @@ fn a_live_slide_aligns_the_window_before_its_patch(cx: &mut TestAppContext) {
     let next = window(1..13);
     handle
         .update(cx, |view, _, cx| {
-            view.align_remote_window(layout(&next));
+            view.align_remote_window(layout(&next), Some(43));
+            assert_eq!(view.older_history_cursor(), Some(43));
             assert_eq!(view.base, 3);
             assert_eq!(view.history_before, Some(40), "the cursor stays above");
             view.patch(0, next.clone(), cx);
@@ -392,6 +393,31 @@ fn a_live_slide_aligns_the_window_before_its_patch(cx: &mut TestAppContext) {
             assert_eq!(reading(view), anchor);
         })
         .unwrap();
+}
+
+#[gpui::test]
+fn a_disjoint_live_tail_replaces_rows_and_pages_from_the_new_cursor(cx: &mut TestAppContext) {
+    let full = window(0..35);
+    let handle = paseo(cx, true);
+    let calls = Arc::new(AtomicUsize::new(0));
+    handle.update(cx, |view, _, cx| {
+        install(view, full[12..60].to_vec(), Some(12), cx);
+        view.streaming = true;
+        view.set_remote_pager(Some(pager(full.clone(), calls.clone())));
+        let next = full[90..].to_vec();
+        view.align_remote_window(layout(&next), Some(90));
+        view.patch(0, next, cx);
+        assert_eq!(view.history_rows(), &full[90..]);
+        assert_eq!(view.history_before, Some(90));
+        assert_eq!(view.older_history_cursor(), Some(90));
+        view.load_older_history(cx);
+    }).unwrap();
+    cx.run_until_parked();
+    handle.update(cx, |view, _, _| {
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(view.history_rows(), &full[84..]);
+        assert_eq!(view.history_before, Some(84));
+    }).unwrap();
 }
 
 /// Switching back to an evicted remote conversation reinstalls its window

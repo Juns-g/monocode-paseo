@@ -323,10 +323,35 @@ pub(crate) struct OpenHistory {
     machine_id: String,
     pending_registration: bool,
 }
-struct PagedWindow {
-    layout: crate::transcript::WindowLayout,
-    before: Option<i64>,
-    epoch: Option<String>,
+pub(crate) struct PagedWindow {
+    pub(crate) layout: crate::transcript::WindowLayout,
+    pub(crate) before: Option<i64>,
+    pub(crate) pager: Option<crate::transcript::HistoryPager>,
+}
+
+impl PagedWindow {
+    pub(crate) fn from_snapshot(
+        snapshot: &Value,
+        client: &Arc<monocode_core::remote::Connections>,
+        machine: &str,
+        environment: &str,
+        session: &str,
+    ) -> Result<Self, String> {
+        let host = &snapshot["session"]["historyWindow"];
+        Ok(Self {
+            layout: monocode_core::store::Store::remote_window_layout(snapshot)?,
+            before: host["before"].as_i64(),
+            pager: host["epoch"].as_str().map(|epoch| {
+                history_pager(
+                    client.clone(),
+                    machine.into(),
+                    environment.into(),
+                    session.into(),
+                    epoch.into(),
+                )
+            }),
+        })
+    }
 }
 /// Reads the pages above a paged Paseo window. Pages belong to one `epoch`;
 /// the host rejects a stale one, which surfaces as the pager's error.
@@ -534,13 +559,14 @@ pub(crate) fn prepare_remote_open_with(
             .transpose()?
             .unwrap_or_default();
         timings.mark("projectionMs");
-        if paged && let Some(snapshot) = qualified.as_ref() {
-            let host = &snapshot["session"]["historyWindow"];
-            window = Some(PagedWindow {
-                layout: monocode_core::store::Store::remote_window_layout(snapshot)?,
-                before: host["before"].as_i64(),
-                epoch: host["epoch"].as_str().map(str::to_owned),
-            });
+        if paged && let (Some(snapshot), Some(id)) = (&qualified, &remote.session_id) {
+            window = Some(PagedWindow::from_snapshot(
+                snapshot,
+                &client,
+                &machine.id,
+                &remote.project.environment_id,
+                id,
+            )?);
         }
         let prepared = crate::transcript::PreparedHistory::new(history.rows, false);
         timings.mark("prepareMs");
@@ -853,18 +879,6 @@ impl Conversation {
                                 .capabilities
                                 .contains("paseo.preserve-prose");
                             this.settings.turns = turns.clone();
-                            // Rebuilt from every installed window, so the pager always
-                            // reads under the epoch of the window it sits above.
-                            let pager = window.as_ref().map(|window| {
-                                window.epoch.clone().zip(this.remote_state.client.clone()).zip(remote.session_id.clone())
-                                    .map(|((epoch, client), session)| history_pager(
-                                        client,
-                                        machine_id.clone(),
-                                        remote.project.environment_id.clone(),
-                                        session,
-                                        epoch,
-                                    ))
-                            });
                             this.transcript.update(cx, |view, cx| {
                                 if preserve {
                                     view.paseo_mode();
@@ -872,6 +886,7 @@ impl Conversation {
                                 match window {
                                     Some(window) => {
                                         view.install_remote_window(history, window.layout, window.before, cx);
+                                        view.set_remote_pager(window.pager);
                                         // The window's base is only known once it is installed.
                                         view.set_turns(turns);
                                     }
@@ -879,9 +894,6 @@ impl Conversation {
                                         view.set_turns(turns);
                                         view.install_prepared_history(history, cx);
                                     }
-                                }
-                                if let Some(pager) = pager {
-                                    view.set_remote_pager(pager);
                                 }
                             });
                         }

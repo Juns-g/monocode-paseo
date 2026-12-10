@@ -213,6 +213,7 @@ pub(crate) struct RemoteHostInfo {
     pub(crate) target_description: String,
     pub(crate) is_remote: bool,
     pub(crate) connected: bool,
+    pub(crate) can_retry_direct: bool,
 }
 
 pub(crate) fn parse_hosts_response(local_server_id: &str, value: &Value) -> Vec<RemoteHostInfo> {
@@ -231,6 +232,7 @@ pub(crate) fn parse_hosts_response(local_server_id: &str, value: &Value) -> Vec<
         target_description: "127.0.0.1".into(),
         is_remote: false,
         connected: true,
+        can_retry_direct: false,
     }];
     if let Some(rows) = value["hosts"].as_array() {
         for row in rows {
@@ -274,6 +276,7 @@ pub(crate) fn parse_hosts_response(local_server_id: &str, value: &Value) -> Vec<
                 target_description,
                 is_remote: true,
                 connected,
+                can_retry_direct: row["canRetryDirect"].as_bool().unwrap_or(false),
             });
         }
     }
@@ -1684,7 +1687,7 @@ mod tests {
                     "self": {"serverId": "local-mac-id", "label": "Local Mac"},
                     "hosts": [
                         {"registrationId": "r1", "serverId": "srv-devbox-boe", "label": "devbox-boe", "enabled": true, "status": "online", "targetDescription": "ssh://devbox-boe", "connected": false},
-                        {"registrationId": "r2", "serverId": "srv-devbox-ai", "label": "devbox-ai", "enabled": true, "status": "offline", "targetDescription": "ssh://devbox-ai", "connected": false}
+                        {"registrationId": "r2", "serverId": "srv-devbox-ai", "label": "devbox-ai", "enabled": true, "status": "offline", "canRetryDirect": true, "targetDescription": "ssh://devbox-ai", "connected": false}
                     ]
                 })),
                 "paseo.hosts.connect" => match params["serverId"].as_str() {
@@ -1722,6 +1725,8 @@ mod tests {
         assert_eq!(hosts[1].status, "online");
         assert_eq!(hosts[2].label, "devbox-ai");
         assert_eq!(hosts[2].status, "offline");
+        assert!(hosts[2].can_retry_direct);
+        assert!(!hosts[1].can_retry_direct);
 
         assert!(
             connect_remote_host(
@@ -1819,16 +1824,18 @@ mod tests {
                 target_description: "127.0.0.1".into(),
                 is_remote: false,
                 connected: true,
+                can_retry_direct: false,
             },
             RemoteHostInfo {
                 registration_id: "r-boe".into(),
                 server_id: Some("srv-devbox-boe".into()),
                 label: "devbox-boe".into(),
                 enabled: true,
-                status: "online".into(),
+                status: "offline".into(),
                 target_description: "ssh://devbox-boe".into(),
                 is_remote: true,
                 connected: false,
+                can_retry_direct: true,
             },
             RemoteHostInfo {
                 registration_id: "r-ai".into(),
@@ -1839,6 +1846,7 @@ mod tests {
                 target_description: "ssh://devbox-ai".into(),
                 is_remote: true,
                 connected: false,
+                can_retry_direct: false,
             },
         ];
 
@@ -1891,7 +1899,7 @@ mod tests {
                 shell.paseo_fixture_pick_header_action("paseo-host:srv-devbox-ai", w, cx);
                 assert_eq!(shell.workspace.project, "remote://paseo-fixture/fixture");
 
-                // Online devbox-boe connects on demand in background and switches project.
+                // A saved direct host can be retried despite its last offline status.
                 shell.paseo_fixture_pick_header_action("paseo-host:srv-devbox-boe", w, cx);
             })
             .unwrap();

@@ -4981,6 +4981,7 @@ impl Shell {
                 .server_id
                 .as_deref()
                 .is_some_and(|id| self.paseo_connecting_host.as_deref() == Some(id));
+            let retry_direct = host.can_retry_direct && host.server_id.is_some();
             let (status_label, dot_color, selectable): (String, gpui::Hsla, bool) =
                 if !host.is_remote {
                     (
@@ -5012,12 +5013,16 @@ impl Shell {
                     (
                         crate::i18n::t("Connecting…"),
                         gpui::rgb(0xfbbf24).into(),
-                        false,
+                        retry_direct,
                     )
                 } else if host.status == "error" {
-                    (crate::i18n::t("Offline"), gpui::rgb(0xf87171).into(), false)
+                    (
+                        crate::i18n::t("Offline"),
+                        gpui::rgb(0xf87171).into(),
+                        retry_direct,
+                    )
                 } else {
-                    (crate::i18n::t("Offline"), content(0.38), false)
+                    (crate::i18n::t("Offline"), content(0.38), retry_direct)
                 };
             let action_id = match &host.server_id {
                 Some(id) => format!("paseo-host:{id}"),
