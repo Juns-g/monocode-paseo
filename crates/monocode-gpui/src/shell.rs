@@ -8,7 +8,9 @@ mod classic_sidebar;
 #[cfg(test)]
 mod classic_surface_tests;
 mod classic_surfaces;
+mod fan_out;
 mod file_panes;
+mod fork_session;
 mod github_star;
 mod idle_agents;
 #[cfg(test)]
@@ -40,6 +42,7 @@ mod remote_projects;
 mod remote_sessions;
 mod resume_command;
 mod search;
+mod send_and_next;
 mod session_filters;
 mod session_folders;
 mod session_groups;
@@ -1668,6 +1671,30 @@ impl Shell {
             .push(cx.subscribe(&view, |this, _, transfer: &Transfer, cx| {
                 this.transfer_response(transfer.clone(), cx)
             }));
+        self.observations.push(cx.subscribe(
+            &view,
+            |this, _, event: &crate::conversation::ComposerNavigation, cx| {
+                this.composer_navigation(event, cx);
+            },
+        ));
+        self.observations.push(cx.subscribe(
+            &view,
+            |this, _, event: &crate::conversation::FanOutPrompt, cx| {
+                this.fan_out_prompt(event.clone(), cx);
+            },
+        ));
+        self.observations.push(cx.subscribe(
+            &view,
+            |this, _, event: &crate::conversation::ForkSessionRequest, cx| {
+                this.fork_session(event.clone(), cx);
+            },
+        ));
+        self.observations.push(cx.subscribe(
+            &view,
+            move |this, _, event: &crate::conversation::ArchiveSubagentsRequest, cx| {
+                this.archive_subagents(id, event.clone(), cx);
+            },
+        ));
         self.observations.push(cx.subscribe(
             &view,
             move |this, _, event: &crate::conversation::OpenSessionChanges, cx| {
