@@ -38,6 +38,9 @@ pub(super) struct State {
     snapshot: Option<Value>,
     pub(super) capabilities: std::collections::HashSet<String>,
     pub(super) side_question_target: Option<(String, String)>,
+    pub(super) paseo_target: Option<(Arc<monocode_core::remote::Connections>, String, String)>,
+    pub(super) background_work: background_work::State,
+    pub(super) workspace_id: Option<String>,
     pub(super) session_metrics: Vec<monocode_core::agent::PaseoMetric>,
     pub(super) rewind_modes: Vec<String>,
     pub(super) rewinding: bool,
@@ -449,7 +452,7 @@ pub(crate) fn prepare_remote_open(
     client: Option<Arc<monocode_core::remote::Connections>>,
     initial: bool,
 ) -> Result<OpenHistory, String> {
-    prepare_remote_open_with(store, id, known, client, initial, false, true)
+    prepare_remote_open_with(store, id, known, client, initial, initial, false, true)
 }
 /// `paged`: the host is already known to advertise `paseo.history-pages`; an
 /// initial open reads that from its own descriptor instead.
@@ -461,6 +464,7 @@ pub(crate) fn prepare_remote_open_with(
     known: Option<Value>,
     client: Option<Arc<monocode_core::remote::Connections>>,
     initial: bool,
+    describe: bool,
     paged: bool,
     register_summary: bool,
 ) -> Result<OpenHistory, String> {
@@ -484,7 +488,7 @@ pub(crate) fn prepare_remote_open_with(
     let client = client.ok_or("Remote connections are unavailable")?;
     let machine = remote.machine(&client)?;
     timings.mark("machineMs");
-    let descriptor = if initial {
+    let descriptor = if describe {
         Some(client.request(&machine.id, "environment.describe", json!({}))?)
     } else {
         None
@@ -624,11 +628,13 @@ impl Conversation {
     pub(crate) fn remote_connection_error(&mut self, error: &str, cx: &mut Context<Self>) {
         if self.is_remote() && !self.busy {
             self.remote_state.online = false;
+            self.remote_state.background_work.disconnect();
             self.remote_state.error = Some(error.into());
             self.status = error.into();
             let can_rewind = self.can_paseo_rewind();
             self.transcript
                 .update(cx, |v, cx| v.set_paseo_rewind_enabled(can_rewind, cx));
+            self.sync_transcript_actions(cx);
             cx.notify();
         }
     }
@@ -742,7 +748,8 @@ impl Conversation {
         self.loading = initial;
         let store = self.store.clone();
         let id = self.summary.id;
-        let known = self.remote_state.snapshot.clone();
+        let reconnecting = !self.remote_state.online;
+        let known = if reconnecting { None } else { self.remote_state.snapshot.clone() };
         if self.remote_state.client.is_none() {
             self.remote_state.client = monocode_core::remote::default_connections().ok();
         }
@@ -754,7 +761,7 @@ impl Conversation {
             .capabilities
             .contains("paseo.history-pages");
         let work = cx.background_executor().spawn(async move {
-            prepare_remote_open_with(&store, id, known, client, initial, paged, false)
+            prepare_remote_open_with(&store, id, known, client, initial, initial || reconnecting, paged, false)
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -940,10 +947,11 @@ impl Conversation {
                                 );
                             }
                         }
-                        this.remote_state.side_question_target = snapshot.as_ref()
-                            .filter(|s| s["session"]["paseoSideQuestions"] == true)
-                            .and_then(|_| remote.session_id.map(|session| (machine_id, session)));
+                        if let Some((snapshot, session_id)) = snapshot.as_ref().zip(remote.session_id.as_deref()) {
+                            this.sync_paseo_session(&machine_id, session_id, &snapshot["session"], cx);
+                        }
                         this.remote_state.snapshot = snapshot;
+                        this.sync_transcript_actions(cx);
                         let can_rewind = this.can_paseo_rewind();
                         this.transcript.update(cx, |view, cx| {
                             view.set_paseo_rewind_enabled(can_rewind, cx);
@@ -966,6 +974,7 @@ impl Conversation {
                             this.launch_prompt(String::new(), cx);
                         } else {
                             this.run_history_actions(cx);
+                            this.flush_fan_out_send(cx);
                         }
                         if this.remote_state.resync_after_refresh {
                             this.remote_state.resync_after_refresh = false;
@@ -987,6 +996,22 @@ impl Conversation {
         })
         .detach();
     }
+    pub(super) fn sync_paseo_session(
+        &mut self,
+        machine: &str,
+        session_id: &str,
+        session: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_state.paseo_target = self.remote_state.client.clone()
+            .map(|client| (client, machine.into(), session_id.into()));
+        self.remote_state.side_question_target = (session["paseoSideQuestions"] == true)
+            .then(|| (machine.into(), session_id.into()));
+        self.remote_state.workspace_id = session["paseoWorkspaceId"].as_str().map(str::to_owned);
+        self.remote_state.background_work.sync(session);
+        self.refresh_background_work(false, cx);
+    }
+
     fn install_remote_draft(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
         let draft = snapshot["session"]["blocks"]
             .as_array()
@@ -1065,9 +1090,15 @@ impl Conversation {
             && self.attachments.iter().any(|path| {
                 !monocode_core::remote::attachments::is_attachment_source(&path.to_string_lossy())
                     && monocode_core::composer::image_mime(path).is_none()
+                    && !(self.paseo_allows_text_attachments()
+                        && composer_features::has_txt_extension(path))
             })
         {
-            self.status = "Paseo 目前仅支持图片附件（PNG、JPEG、WebP、GIF）。".into();
+            self.status = if self.paseo_allows_text_attachments() {
+                crate::i18n::t("This Paseo host supports images and plain text (.txt) attachments.")
+            } else {
+                "Paseo 目前仅支持图片附件（PNG、JPEG、WebP、GIF）。".into()
+            };
             cx.notify();
             return true;
         }

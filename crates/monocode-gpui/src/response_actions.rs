@@ -27,6 +27,11 @@ pub(crate) enum Request {
         text: String,
         can_restore_prompt: bool,
     },
+    ForkFromTurn {
+        turn: usize,
+        message_id: Option<String>,
+        row_end: usize,
+    },
     Draft {
         send: bool,
     },
