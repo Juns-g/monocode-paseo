@@ -593,6 +593,9 @@ impl Shell {
                         ),
                     ])
                     .into(),
+                MenuAction::new("copy-resume-command", crate::i18n::t("Copy CLI resume command"))
+                    .disabled(self.resume_command(id, cx).is_err())
+                    .into(),
                 MenuAction::new(
                     "link-work-item",
                     if summary.work_item.is_some() {
@@ -679,6 +682,7 @@ impl Shell {
         let summary = self.session_metadata(id, cx).summary.clone();
         let ids = self.session_menu_ids(id, cx);
         match action {
+            "copy-resume-command" => self.copy_resume_command(id, cx),
             "copy-harness-session-id" | "copy-monocode-session-id" => {
                 let text = if action == "copy-harness-session-id" {
                     summary.provider_id
@@ -702,18 +706,23 @@ impl Shell {
                 let pinned = !ids
                     .iter()
                     .all(|id| self.session_metadata(*id, cx).summary.pinned);
-                for id in &ids {
-                    if let Some(summary) = self.session_summaries.get_mut(id) {
-                        summary.pinned = pinned;
-                    }
-                    if let Some(view) = self.sessions.get(id) {
-                        view.update(cx, |s, _| s.summary.pinned = pinned);
-                    }
+                if !pinned {
+                    let label = if ids.len() == 1 {
+                        crate::i18n::t("Unpinned “{title}”")
+                            .replace("{title}", &self.session_metadata(ids[0], cx).display_title())
+                    } else {
+                        crate::i18n::t("Unpinned {count} conversations")
+                            .replace("{count}", &ids.len().to_string())
+                    };
+                    self.show_undo_toast(
+                        undo_toast::Action::UnpinSessions {
+                            ids: ids.clone(),
+                            label,
+                        },
+                        cx,
+                    );
                 }
-                self.store_write_shared("pin the session", cx, move |s| {
-                    monocode_core::store::Store::set_pinned_shared(s, &ids, pinned)
-                });
-                self.invalidate_chrome(cx);
+                self.set_sidebar_pinned(ids, pinned, cx);
             }
             "rename" => self.start_rename(RenameTarget::Session(id), window, cx),
             "link-work-item" => self.open_link_dialog(id, window, cx),
@@ -781,11 +790,7 @@ impl Shell {
                 let archived = !ids
                     .iter()
                     .all(|id| self.session_metadata(*id, cx).summary.archived);
-                for id in ids {
-                    if self.session_metadata(id, cx).summary.archived != archived {
-                        self.toggle_archive(id, cx);
-                    }
-                }
+                self.set_sessions_archived(ids, archived, None, cx);
             }
             "delete" => {
                 for id in ids {
@@ -794,6 +799,20 @@ impl Shell {
             }
             _ => {}
         }
+    }
+    pub(super) fn set_sidebar_pinned(&mut self, ids: Vec<i64>, pinned: bool, cx: &mut Context<Self>) {
+        for id in &ids {
+            if let Some(summary) = self.session_summaries.get_mut(id) {
+                summary.pinned = pinned;
+            }
+            if let Some(view) = self.sessions.get(id) {
+                view.update(cx, |s, _| s.summary.pinned = pinned);
+            }
+        }
+        self.store_write_shared("pin the session", cx, move |s| {
+            monocode_core::store::Store::set_pinned_shared(s, &ids, pinned)
+        });
+        self.invalidate_chrome(cx);
     }
     pub(super) fn folder_menu_items(
         &self,
@@ -2390,7 +2409,7 @@ mod tests {
                 let items = shell.session_menu_items(a, cx);
                 for item in items {
                     if let MenuItem::Action(action) = item {
-                        assert!(!action.disabled, "{} must be usable", action.label);
+                        assert_eq!(action.disabled, action.id == "copy-resume-command", "{}", action.label);
                     }
                 }
                 shell.select_sidebar_session_clicked(
@@ -2425,6 +2444,7 @@ mod tests {
                 assert!(
                     !actions.iter().any(|id| id == "rename"
                         || id == "copy-session-id"
+                        || id == "copy-resume-command"
                         || id == "link-work-item")
                 );
                 shell.run_menu(MenuTarget::Session(a), "pin", None, w, cx);
