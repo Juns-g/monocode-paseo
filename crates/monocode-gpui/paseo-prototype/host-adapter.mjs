@@ -155,7 +155,7 @@ export function summary(entry,projectId) {
     model:`${provider}:${a.model||''}`,runtimeMode:mode(a),createdAt:stamp(a.createdAt),updatedAt:stamp(a.updatedAt),
     status:a.activeTurn||a.status==='running'||a.pendingPermissions?.length?'running':'idle',
     needsInput:!!a.pendingPermissions?.length,pinned:!!entry.workspace?.pinnedAt&&!a.archivedAt&&entry.paseoWorkspaceAnchorId===a.id,archived:!!a.archivedAt,
-    paseoWorkspaceAnchor:entry.paseoWorkspaceAnchorId===a.id,paseoWorkspaceId:a.workspaceId??null,paseoParentAgentId:entry.paseoParentAgentId??null,
+    paseoWorkspaceAnchor:entry.paseoWorkspaceAnchorId===a.id,paseoWorkspaceId:a.workspaceId??null,paseoParentAgentId:entry.paseoParentAgentId??null,paseoArchiveParentAgentId:a.labels?.['paseo.parent-agent-id']??null,
     paseoBucket:entry.paseoBucket,paseoStatusEnteredAt:entry.paseoStatusEnteredAt,
     branch:entry.project.checkout.currentBranch,providerSessionId:a.persistence?.sessionId};
 }

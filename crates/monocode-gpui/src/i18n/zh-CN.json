@@ -2347,5 +2347,8 @@
   "Forked context · {count} messages": "分叉上下文 · 前 {count} 条消息",
   "Remove forked context": "移除分叉上下文",
   "Could not fork conversation: {error}": "无法分叉对话：{error}",
-  "This Paseo host cannot send forked context as a text attachment.": "当前 Paseo 宿主不支持以文本附件发送分叉上下文。"
+  "This Paseo host cannot send forked context as a text attachment.": "当前 Paseo 宿主不支持以文本附件发送分叉上下文。",
+  "Skipped {count} active subagents": "已跳过 {count} 个活跃子对话",
+  "Selected turn has no Paseo fork boundary.": "所选轮次缺少可用的 Paseo 分叉边界。",
+  "Paseo text attachments must be 2 MB or smaller.": "Paseo 文本附件不能超过 2 MB。"
 }
