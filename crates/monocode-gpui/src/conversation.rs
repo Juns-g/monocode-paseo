@@ -3822,6 +3822,9 @@ impl Conversation {
                                     // Inside the clipped row, so a narrow pane never pushes Send out.
                                     .children(self.next_input_pill(cx)),
                             )
+                            .when(self.paseo_controls() && !self.paseo_workspace_draft(), |d| {
+                                d.child(self.composer_status_and_context(false, cx))
+                            })
                             .child(self.action(has_value, window, cx)),
                     )
                     .children(self.attachment_drop_overlay(12.)),
@@ -3830,15 +3833,18 @@ impl Conversation {
                 runner.cached(crate::composer_runner::Runner::placement())
             }))
             .children(self.remote_notice(cx))
-            .child(self.workspace_bar(cx))
+            .children(self.workspace_bar(cx))
             .into_any_element()
     }
-    fn workspace_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn workspace_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let draft = !self.summary.has_messages;
+        let paseo_draft = self.paseo_workspace_draft();
+        if self.paseo_controls() && !paseo_draft {
+            return None;
+        }
         let linked =
             self.git.as_ref().is_some_and(|s| s.linked) || self.settings.worktree_cwd.is_some();
         let new = draft && self.settings.new_worktree;
-        let paseo_draft = self.paseo_workspace_draft();
         let paseo_worktree = paseo_draft
             && (self.settings.remote_worktree.is_some() || self.settings.worktree_cwd.is_some());
         let label: SharedString = if paseo_draft {
@@ -3913,11 +3919,61 @@ impl Conversation {
                 .child(label)
                 .into_any_element()
         };
-        let branch = if new {
+        let branch = if self.paseo_controls() {
+            None
+        } else if new {
             self.settings.worktree_base.clone().or(self.branch.clone())
         } else {
             self.branch.clone()
         };
+        Some(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .pt(px(6.))
+                .px(px(15.))
+                .child(workspace)
+                .when_some(branch, |d, branch| {
+                    let detached = !new && self.git.as_ref().is_some_and(|s| s.detached);
+                    let label = if detached {
+                        format!("detached {branch}")
+                    } else {
+                        branch
+                    };
+                    d.child(
+                        bar_trigger("composer-branch", "git-branch", label.clone().into())
+                            .aria_label(format!(
+                                "{} {label}",
+                                if new { "Worktree base" } else { "Branch" }
+                            ))
+                            .aria_description(self.execution_cwd().to_owned())
+                            .max_w(px(256.))
+                            .child(self.branch_anchor.probe())
+                            .when(dimmed, |d| d.opacity(0.4))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if enabled {
+                                    this.open_git(
+                                        if new { GitMode::Base } else { GitMode::Branch },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .ml_auto()
+                        .flex_shrink_0()
+                        .child(self.composer_status_and_context(draft, cx)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn composer_status_and_context(&self, draft: bool, cx: &mut Context<Self>) -> AnyElement {
         let ratio = self.context.and_then(|usage| usage.ratio());
         let session_metrics = &self.remote_state.session_metrics;
         let show_context = ratio.is_some() || draft || !session_metrics.is_empty();
@@ -3938,148 +3994,110 @@ impl Conversation {
             )
         });
         div()
-            .min_w_0()
+            .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(10.))
-            .pt(px(6.))
-            .px(px(15.))
-            .child(workspace)
-            .when_some(branch, |d, branch| {
-                let detached = !new && self.git.as_ref().is_some_and(|s| s.detached);
-                let label = if detached {
-                    format!("detached {branch}")
-                } else {
-                    branch
-                };
+            .gap(px(8.))
+            .when(self.editing_last_turn.pending(), |d| {
                 d.child(
-                    bar_trigger("composer-branch", "git-branch", label.clone().into())
-                        .aria_label(format!(
-                            "{} {label}",
-                            if new { "Worktree base" } else { "Branch" }
-                        ))
-                        .aria_description(self.execution_cwd().to_owned())
-                        .max_w(px(256.))
-                        .child(self.branch_anchor.probe())
-                        .when(dimmed, |d| d.opacity(0.4))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if enabled {
-                                this.open_git(
-                                    if new { GitMode::Base } else { GitMode::Branch },
-                                    window,
-                                    cx,
-                                );
-                            }
+                    div()
+                        .id("cancel-edit-last-turn")
+                        .role(Role::Button)
+                        .aria_label("Cancel editing")
+                        .text_size(px(11.))
+                        .text_color(content(0.6))
+                        .child(crate::i18n::t("Cancel edit"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_edit_last_turn(cx);
                         })),
                 )
             })
-            .child(
-                div()
-                    .ml_auto()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .when(self.editing_last_turn.pending(), |d| {
-                        d.child(
-                            div()
-                                .id("cancel-edit-last-turn")
-                                .role(Role::Button)
-                                .aria_label("Cancel editing")
-                                .text_size(px(11.))
-                                .text_color(content(0.6))
-                                .child(crate::i18n::t("Cancel edit"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_edit_last_turn(cx);
-                                })),
-                        )
-                    })
-                    .when(
-                        self.status != "Ready"
-                            && (!self.busy
-                                || (self.paseo_controls()
-                                    && (monocode_core::composer::consume_command(
-                                        &self.input.read(cx).content,
-                                        "btw",
-                                    )
-                                    .is_some()
-                                        || self
-                                            .completion
-                                            .read(cx)
-                                            .paseo_command(&self.input.read(cx).content))))
-                            && !self.loading
-                            && self.settings.usage_limit.is_none(),
-                        |d| {
-                            d.child(
-                                div()
-                                    .id("provider-status")
-                                    .debug_selector(|| "provider-status".into())
-                                    .role(Role::Status)
-                                    .aria_label(self.status.clone())
-                                    .max_w(px(220.))
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(content(0.45))
-                                    .child(self.status.clone()),
+            .when(
+                self.status != "Ready"
+                    && (!self.busy
+                        || (self.paseo_controls()
+                            && (monocode_core::composer::consume_command(
+                                &self.input.read(cx).content,
+                                "btw",
                             )
-                        },
+                            .is_some()
+                                || self
+                                    .completion
+                                    .read(cx)
+                                    .paseo_command(&self.input.read(cx).content))))
+                    && !self.loading
+                    && self.settings.usage_limit.is_none(),
+                |d| {
+                    d.child(
+                        div()
+                            .id("provider-status")
+                            .debug_selector(|| "provider-status".into())
+                            .role(Role::Status)
+                            .aria_label(self.status.clone())
+                            .max_w(px(220.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(content(0.45))
+                            .child(self.status.clone()),
                     )
-                    .when(show_context, |d| {
-                        d.child(
-                            div()
-                                .id("context-meter")
-                                .debug_selector(|| "context-meter".into())
-                                .role(Role::Image)
-                                .aria_label(format!(
-                                    "{headline}{}",
-                                    detail
-                                        .as_ref()
-                                        .map(|s| format!(", {s}"))
-                                        .unwrap_or_default()
-                                ))
-                                .child(self.context_anchor.probe())
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    this.context_hovered = *hovered;
-                                    cx.notify();
-                                }))
-                                .child(crate::context_meter::ring(ratio.unwrap_or(0.)))
-                                .when(self.context_hovered, |d| {
-                                    d.child(
-                                        popover(
-                                            "context-tooltip",
-                                            Anchor::Slot(self.context_anchor.clone()),
-                                        )
-                                        .side(Side::Top)
-                                        .align(Align::End)
-                                        .max_width(240.)
-                                        .padding(10.)
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .text_size(px(12.))
-                                                .line_height(px(16.))
-                                                .text_color(content(1.))
-                                                .child(headline)
-                                                .when(!session_metrics.is_empty(), |d| {
-                                                    d.child(crate::context_meter::metric_rows(
-                                                        session_metrics,
-                                                    ))
-                                                })
-                                                .when_some(detail, |d, detail| {
-                                                    d.child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(content(0.5))
-                                                            .child(detail),
-                                                    )
-                                                }),
-                                        ),
-                                    )
-                                }),
-                        )
-                    }),
+                },
             )
+            .when(show_context, |d| {
+                d.child(
+                    div()
+                        .id("context-meter")
+                        .debug_selector(|| "context-meter".into())
+                        .role(Role::Image)
+                        .aria_label(format!(
+                            "{headline}{}",
+                            detail
+                                .as_ref()
+                                .map(|s| format!(", {s}"))
+                                .unwrap_or_default()
+                        ))
+                        .child(self.context_anchor.probe())
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            this.context_hovered = *hovered;
+                            cx.notify();
+                        }))
+                        .child(crate::context_meter::ring(ratio.unwrap_or(0.)))
+                        .when(self.context_hovered, |d| {
+                            d.child(
+                                popover(
+                                    "context-tooltip",
+                                    Anchor::Slot(self.context_anchor.clone()),
+                                )
+                                .side(Side::Top)
+                                .align(Align::End)
+                                .max_width(240.)
+                                .padding(10.)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .text_size(px(12.))
+                                        .line_height(px(16.))
+                                        .text_color(content(1.))
+                                        .child(headline)
+                                        .when(!session_metrics.is_empty(), |d| {
+                                            d.child(crate::context_meter::metric_rows(
+                                                session_metrics,
+                                            ))
+                                        })
+                                        .when_some(detail, |d, detail| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(content(0.5))
+                                                    .child(detail),
+                                            )
+                                        }),
+                                ),
+                            )
+                        }),
+                )
+            })
+            .into_any_element()
     }
 
     // ComposerAction: a solid submit, dimmed while empty; Stop while busy.
