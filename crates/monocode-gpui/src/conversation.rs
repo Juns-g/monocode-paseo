@@ -2,13 +2,16 @@ mod accounts;
 mod approvals;
 mod attachment_drop;
 mod background_tasks;
+mod background_work;
 mod btw;
 mod changes_shelf;
 mod commands;
 pub(crate) mod composer_features;
 mod composer_shelf;
 mod edit_last_turn;
+mod fan_out;
 mod find;
+mod fork;
 mod follow_up;
 pub(crate) mod git_actions;
 mod history;
@@ -31,7 +34,7 @@ use crate::{
     git_picker::{GitPicker, Mode as GitMode, Picked as GitPicked},
     input,
     pickers::{
-        ModelList, ModelPicked, PresetPicked, cached_model_name, model_display_name, model_name,
+        ModelList, ModelPicked, MultiModelChanged, PresetPicked, cached_model_name, model_display_name, model_name,
         remember_model,
     },
     popover::{
@@ -126,6 +129,11 @@ enum ComposerMenu {
     /// The commit pill's chevron above the composer.
     GitActions,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaseoPanel {
+    BackgroundWork,
+    Descendants,
+}
 struct OpenMenu {
     kind: ComposerMenu,
     menu: Entity<Menu>,
@@ -151,6 +159,13 @@ pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
 pub(crate) struct OpenSessionChanges(pub(crate) crate::review::ReviewTab);
 pub(crate) struct Conversation {
     editing_last_turn: edit_last_turn::State,
+    fork_confirmation: Option<fork::Confirmation>,
+    forking: bool,
+    fork_context: Option<ForkContextSeed>,
+    fan_out: fan_out::State,
+    pending_fan_out_send: Option<(String, Vec<std::path::PathBuf>)>,
+    fan_out_waiting_for_attachments: Option<Vec<std::path::PathBuf>>,
+    paseo_panel: Option<PaseoPanel>,
     btw: Option<Entity<btw::Btw>>,
     /// The composer box the /btw sheet morphs out of, and how visible the
     /// composer is under the sheet.
@@ -640,6 +655,13 @@ impl Conversation {
         perf_prompt(cx);
         Self {
             editing_last_turn: Default::default(),
+            fork_confirmation: None,
+            forking: false,
+            fork_context: None,
+            fan_out: Default::default(),
+            pending_fan_out_send: None,
+            fan_out_waiting_for_attachments: None,
+            paseo_panel: None,
             btw: None,
             btw_home: (AnchorSlot::default(), 1.),
             _btw_observer: None,
@@ -877,6 +899,7 @@ impl Conversation {
                         });
                         this.status = "Ready".into();
                         this.loaded = true;
+                        this.sync_transcript_actions(cx);
                         if let Some((row, query)) = this.pending_search.take() {
                             this.reveal_search(row, query, cx);
                         }
@@ -892,6 +915,9 @@ impl Conversation {
                     this.git = Some(git);
                 }
                 this.load_git(cx);
+                if this.loaded {
+                    this.flush_fan_out_send(cx);
+                }
                 this.mono_flush_external(cx);
                 cx.emit(SessionChanged);
                 cx.notify();
@@ -1099,6 +1125,17 @@ impl Conversation {
             }
             return true;
         }
+        let fan_out = if provider_command {
+            None
+        } else {
+            match self.fan_out_prompt(&prompt, cx) {
+                Ok(fan_out) => fan_out,
+                Err(()) => {
+                    self.input.update(cx, |input, cx| input.set_text(prompt, cx));
+                    return false;
+                }
+            }
+        };
         self.planning_orchestration = self.settings.orchestrator;
         self.orchestration_plan = None;
         self.orchestration_error = None;
@@ -1108,7 +1145,12 @@ impl Conversation {
         if self.busy && mode.is_some() {
             self.clear_submitted_mode(cx);
         }
-        self.submission_generation != generation
+        let sent = self.submission_generation != generation;
+        if sent && let Some(fan_out) = fan_out {
+            self.fan_out.targets.clear();
+            cx.emit(fan_out);
+        }
+        sent
     }
     /// A message sent now joins the follow-ups instead of starting a turn.
     fn sends_as_follow_up(&self) -> bool {
@@ -1180,6 +1222,15 @@ impl Conversation {
                 .is_some_and(|center| !center.read(cx).book.exists(kind, &self.settings.account.id))
         {
             self.account_unavailable(cx);
+            return;
+        }
+        if self.settings.remote_action.is_none()
+            && !self.completion.read(cx).paseo_command(&prompt)
+            && let Err(error) = self.consume_fork_context()
+        {
+            self.input.update(cx, |input, cx| input.set_text(prompt, cx));
+            self.status = error;
+            cx.notify();
             return;
         }
         self.settings.usage_limit = None;
@@ -1293,6 +1344,7 @@ impl Conversation {
             self.transcript
                 .update(cx, |view, cx| view.submit_prompt(&prompt, &settings, cx));
         }
+        self.sync_transcript_actions(cx);
         if settings.orchestrator {
             settings.plan = true;
             settings.operator = false;
@@ -1315,11 +1367,15 @@ impl Conversation {
             .is_remote()
             .then(|| self.remote_state.client.clone())
             .flatten();
+        let (remote_tx, remote_rx) = async_channel::bounded(8);
+        let observes_paseo = self.paseo_controls();
+        let remote_worker = remote_client.is_some();
         cx.background_executor()
             .spawn(async move {
                 if let Some(client) = remote_client {
-                    crate::runtime::remote::run_with_client(
-                        client, summary, prompt, settings, control_rx, store, cancel, tx,
+                    crate::runtime::remote::run_observing(
+                        client, summary, prompt, settings, control_rx, store, cancel, remote_tx,
+                        observes_paseo,
                     );
                 } else {
                     run_turn(summary, prompt, settings, control_rx, store, cancel, tx);
@@ -1327,7 +1383,15 @@ impl Conversation {
             })
             .detach();
         cx.spawn(async move |this, cx| {
-            while let Ok(update) = rx.recv().await {
+            loop {
+                let received = if remote_worker {
+                    remote_rx.recv().await
+                } else {
+                    rx.recv().await.map(|update| (update, None))
+                };
+                let Ok((update, snapshot)) = received else {
+                    break;
+                };
                 // Land each update on the spinners' 30Hz beat: the reply then
                 // redraws in their frames instead of adding frames of its own.
                 if !update.finished {
@@ -1378,12 +1442,20 @@ impl Conversation {
                                 || update.delivered.is_some()
                                 || !update.follow_up_delivered.is_empty()
                                 || !update.follow_up_errors.is_empty());
+                        let boundaries = snapshot.map(|snapshot| {
+                            this.remote_state.unbound = false;
+                            this.sync_paseo_session(&snapshot.machine, &snapshot.id, &snapshot.session, cx);
+                            snapshot.boundaries
+                        });
                         this.transcript.update(cx, |v, cx| {
                             if let Some(window) = update.window {
                                 v.align_remote_window(window.layout, window.before);
                                 v.set_remote_pager(window.pager);
                             }
                             v.patch(update.start, update.rows, cx);
+                            if let Some(boundaries) = boundaries {
+                                v.set_paseo_fork_boundaries(boundaries);
+                            }
                             if stopping {
                                 v.stop_streaming(cx);
                             }
@@ -1666,6 +1738,7 @@ impl Conversation {
                         {
                             cx.emit(SessionChanged);
                         }
+                        this.sync_transcript_actions(cx);
                         this.pump_follow_ups(cx);
                         cx.notify();
                     })
@@ -1697,6 +1770,15 @@ impl Conversation {
         self.summary.updated_at = monocode_core::time::now_ms();
         self.transcript.update(cx, |v, cx| v.streaming(true, cx));
         self.summary.has_messages = true;
+    }
+
+    fn sync_transcript_actions(&mut self, cx: &mut Context<Self>) {
+        let can_btw = self.can_open_btw();
+        let can_fork = self.can_fork(cx);
+        self.transcript.update(cx, |view, cx| {
+            view.set_btw_enabled(can_btw, cx);
+            view.set_fork_enabled(can_fork, cx);
+        });
     }
 }
 
@@ -2000,6 +2082,9 @@ impl Conversation {
                     Some(window),
                     cx,
                 );
+            }
+            ResponseRequest::ForkFromTurn { turn, message_id, row_end } => {
+                self.confirm_fork(*turn, message_id.clone(), *row_end, window, cx);
             }
             ResponseRequest::Draft { send } => self.draft_action(*send, cx),
             ResponseRequest::SaveNote {
@@ -2355,21 +2440,6 @@ impl Conversation {
     }
     /// A new tab shows the model and access it was created with from its
     /// first frame instead of flipping when the stored settings load.
-
-    pub(crate) fn apply_fork_context(&mut self, _seed: ForkContextSeed, _cx: &mut Context<Self>) {}
-
-    pub(crate) fn submit_fan_out_prompt(
-        &mut self,
-        prompt: String,
-        attachments: Vec<std::path::PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        if !attachments.is_empty() {
-            self.add_attachments(attachments, cx);
-        }
-        self.input.update(cx, |i, cx| i.set_text(prompt, cx));
-        self.send(cx);
-    }
 
     pub(crate) fn seed_new_settings(&mut self, settings: Settings, cx: &mut Context<Self>) {
         if self.loaded || self.settings.revision != 0 {
@@ -2902,6 +2972,7 @@ impl Conversation {
         }
         if kind == ComposerMenu::Model
             && !self.paseo_controls()
+            && !self.can_select_fan_out()
             && cx
                 .try_global::<crate::settings::Preferences>()
                 .is_some_and(|p| p.model_controls == "beside" && p.agent_presets.is_empty())
@@ -2921,6 +2992,9 @@ impl Conversation {
         self.git_picker = None;
         self.git_events = None;
         if kind == ComposerMenu::Workspace && self.paseo_workspace_draft() {
+            self.refresh_paseo_worktrees(cx);
+        }
+        if kind == ComposerMenu::Model && self.can_select_fan_out() {
             self.refresh_paseo_worktrees(cx);
         }
         let mut events = Vec::new();
@@ -3122,6 +3196,7 @@ impl Conversation {
             ),
             // ModelPicker: a "Model" row whose flyout lists the models.
             ComposerMenu::Model => {
+                let multi_select = self.can_select_fan_out();
                 let list = cx.new(|cx| {
                     let hidden = cx
                         .try_global::<crate::settings::Preferences>()
@@ -3136,6 +3211,7 @@ impl Conversation {
                     )
                     .hide_providers(hidden)
                     .allow_provider_switch(true)
+                    .allow_multi_select(multi_select, self.fan_out.targets.clone())
                     .with_presets(self.paseo_controls().then_some(
                         !(self.busy
                             || self.stopping
@@ -3147,6 +3223,8 @@ impl Conversation {
                     &list,
                     window,
                     |this, _, picked: &ModelPicked, window, cx| {
+                        this.fan_out.targets.clear();
+                        cx.notify();
                         if this.apply_model_pick(picked, cx) {
                             this.close_menu(window, cx);
                         }
@@ -3156,11 +3234,24 @@ impl Conversation {
                     &list,
                     window,
                     |this, _, picked: &PresetPicked, window, cx| {
+                        this.fan_out.targets.clear();
                         this.favorite_preset_selected(&picked.0, cx);
                         this.close_menu(window, cx);
                     },
                 ));
                 let focus = list.read(cx).search_focus(cx);
+                let view = if multi_select {
+                    events.push(cx.subscribe(&list, |this, _, change: &MultiModelChanged, cx| {
+                        if this.can_select_fan_out() {
+                            this.fan_out.targets.clone_from(&change.0);
+                            cx.notify();
+                        }
+                    }));
+                    let conversation = cx.weak_entity();
+                    cx.new(|_| fan_out::Picker { list, conversation }).into()
+                } else {
+                    list.into()
+                };
                 let mut items = if cx
                     .try_global::<crate::settings::Preferences>()
                     .is_none_or(|p| p.model_controls != "beside")
@@ -3181,7 +3272,7 @@ impl Conversation {
                         .value_image(provider.id())
                         .value(self.model_label())
                         .flyout(Flyout {
-                            view: list.into(),
+                            view,
                             width: 310.,
                             padding: 0.,
                             height: (!self.paseo_controls()).then_some(442.),
@@ -3340,6 +3431,56 @@ impl Conversation {
         runner.update(cx, |r, cx| r.configure(self.busy, name, color, cx));
         Some(runner)
     }
+    fn paseo_capsule_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let parent = self.paseo_parent_capsule(cx);
+        let background = self.background_work_pill(cx);
+        let descendants = self.paseo_descendants_pill(cx);
+        if parent.is_none() && background.is_none() && descendants.is_none() {
+            return None;
+        }
+        Some(div().id("paseo-capsules").debug_selector(|| "paseo-capsules".into())
+            .flex().flex_wrap().items_center().gap_1().px_1().mb_1()
+            .children(parent).children(background).children(descendants)
+            .into_any_element())
+    }
+
+    fn toggle_paseo_panel(&mut self, panel: PaseoPanel, window: &mut Window, cx: &mut Context<Self>) {
+        self.paseo_panel = (self.paseo_panel != Some(panel)).then_some(panel);
+        window.focus(&self.input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn close_paseo_panel(&mut self, cx: &mut Context<Self>) -> bool {
+        let closed = self.paseo_panel.take().is_some();
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
+
+    fn paseo_popover(
+        &self,
+        id: &'static str,
+        anchor: &AnchorSlot,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> crate::popover::Popover {
+        let this = cx.weak_entity();
+        let panel = self.paseo_panel;
+        popover(id, Anchor::Slot(anchor.clone()))
+            .width(width).max_height(height).side(Side::Top)
+            .align(Align::Start)
+            .allow_outside_press()
+            .on_dismiss(move |_, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if panel == this.paseo_panel {
+                        this.close_paseo_panel(cx);
+                    }
+                });
+            })
+    }
+
     fn composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let radius = COMPOSER_RADIUS;
         let command = if self.follow_ups.draft_selected {
@@ -3366,6 +3507,7 @@ impl Conversation {
         } else {
             Vec::new()
         };
+        let has_fan_out = self.has_fan_out();
         let input = self.input.read(cx);
         let has_value = input.has_message_text()
             || self.completion.read(cx).paseo_command(&input.content)
@@ -3402,12 +3544,18 @@ impl Conversation {
             .children(menu)
             .children(self.model_list_popover(cx))
             .children(self.orchestration_card(cx))
-            .children(self.paseo_descendants_shelf(cx))
+            .children(self.paseo_capsule_row(cx))
+            .children(match self.paseo_panel {
+                Some(PaseoPanel::BackgroundWork) => Some(self.background_work_popover(cx)),
+                Some(PaseoPanel::Descendants) => self.paseo_descendants_popover(cx),
+                None => None,
+            })
             .children(if self.is_remote() { None } else { self.usage_notice(false, cx) })
             .child(self.changes_shelf(window, cx))
             .child(self.background_shelf(window, cx))
             .child(self.message_queue(window, cx))
             .children(if self.is_remote() { None } else { self.auth_notice(cx) })
+            .children(self.fork_context_chip(cx).map(|chip| div().flex().child(chip)))
             .when(self.settings.worktree_removed,|d|d.child(div().mb_2().p_3().rounded_lg().border_1().border_color(content(0.1)).flex().items_center().gap_3().text_size(px(12.)).child(div().flex_1().child(crate::i18n::t("Worktree deleted. Select a branch or worktree to continue this conversation."))).child(tool_pill("reattach-worktree","Select worktree").child(crate::i18n::t("Select worktree")).on_click(cx.listener(|this,_,window,cx|this.open_git(GitMode::Worktree,window,cx))))))
             .when_some(self.settings.handoff.clone(), |d, handoff| {
                 d.child(
@@ -3523,7 +3671,10 @@ impl Conversation {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(
+                                    .when(has_fan_out, |d| {
+                                        d.child(self.fan_out_trigger(cx)).child(self.fan_out_toggle(cx))
+                                    })
+                                    .when(!has_fan_out, |d| d.child(
                                         tool_pill("composer-model", "Model")
                                             .min_w_0()
                                             .max_w(px(220.))
@@ -3565,7 +3716,7 @@ impl Conversation {
                                                 d.child(fast_bolt())
                                             })
                                             .child(icon("chevron-down", 12.)),
-                                    )
+                                    ))
                                     .children(controls)
                                     .when(!self.paseo_controls(), |d| d.child(
                                         tool_pill("composer-access", "Access")
@@ -3982,6 +4133,11 @@ impl Conversation {
             column
         };
         self.attachment_drop_target("empty-session", cx)
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.close_paseo_panel(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .relative()
             .size_full()
             .flex()
@@ -4503,14 +4659,21 @@ impl Render for Conversation {
                     cx.propagate();
                 }),
             )
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && this.close_paseo_rewind_confirm(cx) {
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && (this.close_fork(window, cx)
+                        || this.close_paseo_panel(cx)
+                        || this.close_paseo_rewind_confirm(cx))
+                {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(
                 cx.listener(|this, _: &crate::shell::DismissMenu, window, cx| {
-                    if this.close_paseo_rewind_confirm(cx) {
+                    if this.close_fork(window, cx)
+                        || this.close_paseo_panel(cx)
+                        || this.close_paseo_rewind_confirm(cx)
+                    {
                         cx.stop_propagation();
                         return;
                     }
@@ -4634,8 +4797,36 @@ impl Render for Conversation {
             .when_some(self.btw.as_ref(), |d, sheet| d.child(sheet.clone()))
             .children(self.remote_plan_reader(cx))
             .children(self.paseo_rewind_modal(window, cx))
+            .children(self.fork_modal(window, cx))
             .into_any()
     }
+}
+
+fn paseo_capsule(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .gap_1()
+        .min_w_0()
+        .max_w_full()
+        .h(px(24.))
+        .px_2()
+        .rounded_full()
+        .bg(content(0.06))
+        .text_size(px(12.))
+        .text_color(content(0.75))
+}
+
+fn paseo_refresh_button(id: &'static str, loading: bool) -> gpui::Stateful<gpui::Div> {
+    tool_pill(id, "Refresh")
+        .aria_label(crate::i18n::t("Refresh"))
+        .child(if loading {
+            crate::session_mark::spinner(id, crate::pulse::Rate::Half).into_any_element()
+        } else {
+            icon("refresh-cw", 13.).into_any_element()
+        })
 }
 
 // The composer's `h-6.5` toolbar pills share `bg-selection` and its hover.

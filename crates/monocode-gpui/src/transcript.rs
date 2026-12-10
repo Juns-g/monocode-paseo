@@ -665,6 +665,7 @@ impl PhaseLayout {
 pub(crate) struct TranscriptView {
     selection: selection::Selection,
     btw_enabled: bool,
+    fork_enabled: bool,
     selection_focus: Option<gpui::FocusHandle>,
     links: links::State,
     work_item_cards: user_links::Cards,
@@ -1465,6 +1466,10 @@ impl TranscriptView {
         let rewind_text = text.clone();
         let turn_info = self.turns.get(&end);
         let paseo_message_id = turn_info.and_then(|info| info.paseo_message_id.clone());
+        let row_end = (start + 1..self.source.len())
+            .find(|&i| self.source[i].first && self.source[i].is_prompt())
+            .unwrap_or(self.source.len()) - 1;
+        let fork_message_id = paseo_message_id.clone();
         let paseo_truncated = turn_info.is_some_and(|info| info.paseo_truncated);
         let has_attachments = self.source.get(end).is_some_and(|r| {
             r.role == monocode_core::transcript::attachments::ROLE
@@ -1508,6 +1513,25 @@ impl TranscriptView {
                     cx.notify();
                 })),
             )
+            .when(self.fork_enabled && !self.mono && !self.side_question, |d| {
+                d.child(
+                    response_actions::button(
+                        start,
+                        "fork-from-turn",
+                        crate::i18n::t("Fork from here"),
+                        "git-branch",
+                        false,
+                    )
+                    .debug_selector(|| "fork-from-turn".into())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ResponseRequest::ForkFromTurn {
+                            turn: start,
+                            message_id: fork_message_id.clone(),
+                            row_end,
+                        });
+                    })),
+                )
+            })
             .when_some(
                 paseo_message_id.filter(|_| {
                     self.paseo_rewind_enabled
@@ -2712,6 +2736,7 @@ impl TranscriptView {
         Self {
             selection: Default::default(),
             btw_enabled: false,
+            fork_enabled: false,
             selection_focus: None,
             links: Default::default(),
             work_item_cards: Default::default(),
@@ -2845,6 +2870,18 @@ impl TranscriptView {
     pub(crate) fn set_paseo_rewind_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.paseo_rewind_enabled != enabled {
             self.paseo_rewind_enabled = enabled;
+            cx.notify();
+        }
+    }
+    pub(crate) fn set_paseo_fork_boundaries(&mut self, boundaries: Vec<(usize, String)>) {
+        for (row, message_id) in boundaries {
+            self.turns.entry(self.base + row).or_default().paseo_message_id = Some(message_id);
+        }
+    }
+
+    pub(crate) fn set_fork_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.fork_enabled != enabled {
+            self.fork_enabled = enabled;
             cx.notify();
         }
     }

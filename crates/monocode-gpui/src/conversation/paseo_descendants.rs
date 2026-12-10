@@ -122,23 +122,13 @@ pub(super) struct State {
     pub(super) tree: Option<DescendantTree>,
     pub(super) loading: bool,
     pub(super) last_fetched: Option<Instant>,
-    /// `None` = auto (expand only while any child is running/attention/error;
-    /// collapse to a single compact bar when all children are done/archived).
-    /// `Some(bool)` = explicit user preference preserved across refreshes.
-    pub(super) collapsed: Option<bool>,
     pub(super) show_archived: bool,
-    /// Every child listed, rather than the few that need a look.
-    pub(super) show_all: bool,
+    fold_finished: bool,
+    anchor: AnchorSlot,
     pub(super) collapsed_branches: HashSet<String>,
 }
 
 impl State {
-    fn is_collapsed(&self, tree: &DescendantTree) -> bool {
-        self.collapsed.unwrap_or_else(|| {
-            tree.counts.running == 0 && tree.counts.attention == 0 && tree.counts.error == 0
-        })
-    }
-
     fn due_for_refresh(&self, parent_busy: bool) -> bool {
         let Some(last) = self.last_fetched else {
             return true;
@@ -154,27 +144,6 @@ impl State {
         };
         last.elapsed() >= interval
     }
-}
-
-fn deck_inset(below_shelves: usize) -> gpui::Pixels {
-    match below_shelves {
-        0 => px(8.),
-        1 => px(20.),
-        _ => px(28.),
-    }
-}
-
-fn collapsed_preview(tree: &DescendantTree) -> Option<String> {
-    // Only a child that needs a look (running, waiting or failed) is worth naming on the collapsed bar.
-    fn live(nodes: &[DescendantNode]) -> Option<&DescendantNode> {
-        nodes.iter().find_map(|node| {
-            (!node.archived && matches!(node.status.as_str(), "running" | "attention" | "error"))
-                .then_some(node)
-                .or_else(|| live(&node.children))
-        })
-    }
-    let title = live(&tree.children)?.title.trim();
-    (!title.is_empty()).then(|| title.to_owned())
 }
 
 struct FlatRow<'a> {
@@ -290,6 +259,39 @@ fn more_label(compact: bool, show_all: bool, folded: usize) -> Option<String> {
     }
 }
 
+fn descendant_summary(counts: &DescendantCounts) -> (gpui::Hsla, String) {
+    use crate::i18n::t;
+    if counts.active == 0 && counts.archived > 0 {
+        return (status_color("done", true), t("all archived"));
+    }
+    let (status, key, count) = if counts.attention > 0 {
+        ("attention", "{count} need attention", counts.attention)
+    } else if counts.error > 0 {
+        ("error", "{count} failed", counts.error)
+    } else if counts.running > 0 {
+        ("running", "{count} running", counts.running)
+    } else {
+        ("done", "{count} finished", counts.done)
+    };
+    (status_color(status, false), t(key).replace("{count}", &count.to_string()))
+}
+
+fn finished_subagents(nodes: &[DescendantNode]) -> Vec<String> {
+    fn visit(nodes: &[DescendantNode], seen: &mut HashSet<String>, ids: &mut Vec<String>) {
+        for node in nodes {
+            if node.status == "done" && !node.archived && !node.needs_input
+                && seen.insert(node.agent_id.clone())
+            {
+                ids.push(node.agent_id.clone());
+            }
+            visit(&node.children, seen, ids);
+        }
+    }
+    let mut ids = Vec::new();
+    visit(nodes, &mut HashSet::new(), &mut ids);
+    ids
+}
+
 fn status_color(status: &str, archived: bool) -> gpui::Hsla {
     if archived {
         return content(0.32);
@@ -396,11 +398,9 @@ impl Conversation {
                     this.remote_state.descendants.tree = Some(tree);
                     if changed {
                         cx.emit(DescendantsChanged);
-                        cx.notify();
                     }
-                } else if force {
-                    cx.notify();
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -442,311 +442,96 @@ impl Conversation {
     pub(crate) fn set_descendants_for_test(&mut self, tree: Value, cx: &mut Context<Self>) {
         self.remote_state.descendants.tree = Some(parse_tree(tree).unwrap());
         cx.emit(DescendantsChanged);
+        cx.notify();
     }
     #[cfg(test)]
     pub(crate) fn set_panel_show_all_for_test(&mut self, show_all: bool, cx: &mut Context<Self>) {
-        self.remote_state.descendants.collapsed = Some(false);
-        self.remote_state.descendants.show_all = show_all;
+        self.paseo_panel = Some(PaseoPanel::Descendants);
+        self.remote_state.descendants.fold_finished = !show_all;
         cx.notify();
     }
 
-    pub(super) fn paseo_descendants_shelf(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn paseo_parent_capsule(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let tree = self.remote_state.descendants.tree.as_ref()?;
-        let has_children = !tree.children.is_empty();
-        let has_ancestors = !tree.ancestors.is_empty();
-        if !has_children && !has_ancestors {
-            return None;
-        }
-
-        let below_shelves = usize::from(!self.follow_ups.state.messages.is_empty())
-            + usize::from(!self.background.tasks.is_empty())
-            + usize::from(self.changes.open && !self.is_remote())
-            + usize::from(!self.approvals.is_empty());
-        let inset = deck_inset(below_shelves);
-        let root_server = tree.root.server_id.clone();
-
-        let mut card = composer_shelf::frame(self.classic_layout)
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .flex()
-            .flex_col();
-
-        // Top ancestor breadcrumb (e.g. `← 父对话 · 频道全栈需求总控 › 队长3`).
-        if has_ancestors {
-            // `ancestors` arrives nearest-first (`[parent, grandparent, ...]`); display root -> parent.
-            let chain: Vec<&DescendantRef> = tree.ancestors.iter().rev().collect();
-            let mut trail = div()
-                .min_h(px(28.))
-                .px(px(10.))
-                .py(px(4.))
-                .when(has_children, |d| d.border_b_1().border_color(content(0.06)))
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_1()
-                .text_size(px(11.))
-                .text_color(content(0.5))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(content(0.4))
-                        .child("← 父对话"),
-                );
-
-            for (ix, anc) in chain.iter().enumerate() {
-                if ix > 0 {
-                    trail = trail.child(div().flex_shrink_0().text_color(content(0.28)).child("›"));
-                }
-                let target = OpenPaseoAgent {
-                    server_id: anc.server_id.clone(),
-                    host_label: anc.host_label.clone(),
-                    agent_id: anc.agent_id.clone(),
-                    cwd: anc.cwd.clone(),
-                    title: anc.title.clone(),
-                };
-                let show_host = !anc.host_label.is_empty() && anc.server_id != root_server;
-                let host_badge = short_host_label(&anc.host_label);
-                let title = anc.title.clone();
-                let dot_color = status_color(&anc.status, anc.archived);
-                trail = trail.child(
-                    div()
-                        .id(("paseo-ancestor", ix))
-                        .role(Role::Button)
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .bg(content(0.04))
-                        .hover(|s| s.bg(content(0.1)))
-                        .cursor(CursorStyle::PointingHand)
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .max_w(px(260.))
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(dot_color),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .truncate()
-                                .text_color(content(0.8))
-                                .child(title),
-                        )
-                        .when(show_host, |d| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(10.))
-                                    .text_color(content(0.42))
-                                    .child(host_badge),
-                            )
-                        })
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(target.clone());
-                        })),
-                );
-            }
-            card = card.child(trail);
-        }
-
-        if !has_children {
-            return Some(
-                composer_shelf::shelf("paseo-descendants-shelf")
-                    .debug_selector(|| "paseo-descendants-shelf".into())
-                    .px(inset)
-                    .child(card)
-                    .into_any_element(),
-            );
-        }
-
-        let collapsed = self.remote_state.descendants.is_collapsed(tree);
-        let loading = self.remote_state.descendants.loading;
-        let include_archived =
-            self.remote_state.descendants.show_archived || tree.counts.active == 0;
-        let counts = &tree.counts;
-        let preview = collapsed.then(|| collapsed_preview(tree)).flatten();
-
-        // Compact header matching native `composer_shelf` cards (`background_shelf` / `message_queue`).
-        let mut stats = Vec::new();
-        if counts.running > 0 {
-            stats.push(
-                div()
-                    .text_color(rgb(0x38bdf8))
-                    .child(format!("{} 运行中", counts.running)),
-            );
-        }
-        if counts.attention > 0 {
-            stats.push(
-                div()
-                    .text_color(rgb(0xf59e0b))
-                    .child(format!("{} 待处理", counts.attention)),
-            );
-        }
-        if counts.error > 0 {
-            stats.push(
-                div()
-                    .text_color(rgb(0xf43f5e))
-                    .child(format!("{} 报错", counts.error)),
-            );
-        }
-        if counts.done > 0 {
-            stats.push(
-                div()
-                    .text_color(rgb(0x34d399))
-                    .child(format!("{} 已完成", counts.done)),
-            );
-        }
-        if counts.active == 0 && counts.archived > 0 {
-            stats.push(div().text_color(content(0.38)).child("均已归档"));
-        }
-        // 「6 个子对话 · 均已归档」: a dim dot sets the stats apart from the title.
-        let stats = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .text_size(px(11.))
-            .text_color(content(0.45))
-            .when(!stats.is_empty(), |d| {
-                d.child(div().text_color(content(0.3)).child("·"))
-            })
-            .children(stats);
-
-        let next_collapsed = !collapsed;
-        let header = div()
-            .id("paseo-descendants-header")
-            .debug_selector(|| "paseo-descendants-header".into())
+        let parent = tree.parent.as_ref().or_else(|| tree.ancestors.first())?;
+        let target = OpenPaseoAgent {
+            server_id: parent.server_id.clone(),
+            host_label: parent.host_label.clone(),
+            agent_id: parent.agent_id.clone(),
+            cwd: parent.cwd.clone(),
+            title: parent.title.clone(),
+        };
+        Some(paseo_capsule("paseo-parent-pill")
+            .debug_selector(|| "paseo-parent-pill".into())
             .role(Role::Button)
-            .aria_expanded(!collapsed)
-            .h(px(30.))
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .px(px(10.))
-            .cursor(CursorStyle::PointingHand)
-            .hover(|s| s.bg(content(0.03)))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.remote_state.descendants.collapsed = Some(next_collapsed);
-                cx.notify();
+            .aria_label(crate::i18n::t("Parent conversation"))
+            .cursor_pointer()
+            .hover(|s| s.bg(content(0.11)))
+            .child(icon("arrow-left", 12.))
+            .child(div().size(px(6.)).rounded_full().flex_shrink_0()
+                .bg(status_color(&parent.status, parent.archived)))
+            .child(div().min_w_0().max_w(px(200.)).truncate().child(parent.title.clone()))
+            .when(!parent.host_label.is_empty() && parent.server_id != tree.root.server_id, |d| {
+                d.child(div().text_color(content(0.45)).child(short_host_label(&parent.host_label)))
+            })
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(target.clone())))
+            .into_any_element())
+    }
+
+    pub(super) fn paseo_descendants_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = &self.remote_state.descendants;
+        let tree = state.tree.as_ref().filter(|tree| !tree.children.is_empty())?;
+        let (status, summary) = descendant_summary(&tree.counts);
+        let label = crate::i18n::t("{count} subagents").replace("{count}", &tree.counts.total.to_string());
+        Some(paseo_capsule("paseo-descendants-pill")
+            .debug_selector(|| "paseo-descendants-pill".into())
+            .role(Role::Button)
+            .aria_expanded(self.paseo_panel == Some(PaseoPanel::Descendants))
+            .cursor_pointer()
+            .hover(|s| s.bg(content(0.11)))
+            .child(state.anchor.probe())
+            .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(status))
+            .child(label)
+            .child(div().text_color(content(0.48)).child(format!("· {summary}")))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_paseo_panel(PaseoPanel::Descendants, window, cx);
             }))
-            .child(
-                icon(
-                    if collapsed {
-                        "chevron-right"
-                    } else {
-                        "chevron-down"
-                    },
-                    11.,
-                )
-                .text_color(content(0.45)),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(content(0.8))
-                    .child(format!("{} 个子对话", counts.total)),
-            )
-            .child(stats)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .text_size(px(11.))
-                    .text_color(content(0.35))
-                    .when_some(preview, |d, text| d.child(format!("· {text}"))),
-            )
-            .when(!tree.unreachable_hosts.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(tint(AMBER_400, 0.08))
-                        .text_size(px(10.))
-                        .text_color(rgb(0xf59e0b))
-                        .child(format!("{} 台离线", tree.unreachable_hosts.len())),
-                )
+            .into_any_element())
+    }
+
+    pub(super) fn paseo_descendants_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::i18n::t;
+        let state = &self.remote_state.descendants;
+        let tree = state.tree.as_ref()?;
+        let root_server = &tree.root.server_id;
+        let counts = &tree.counts;
+        let include_archived = state.show_archived || counts.active == 0;
+        let remote_agent_ids = finished_subagents(&tree.children);
+        let header = div()
+            .flex().items_center().flex_wrap().gap_1().flex_shrink_0().px_3().py_2()
+            .child(div().flex_1().font_weight(gpui::FontWeight::MEDIUM).child(t("Subagents")))
+            .when(!remote_agent_ids.is_empty(), |d| {
+                d.child(tool_pill("paseo-archive-finished", "Archive finished")
+                    .debug_selector(|| "paseo-archive-finished".into())
+                    .child(t("Archive finished"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_paseo_panel(cx);
+                        cx.emit(ArchiveSubagentsRequest { remote_agent_ids: remote_agent_ids.clone() });
+                    })))
             })
             .when(counts.archived > 0 && counts.active > 0, |d| {
-                let showing = self.remote_state.descendants.show_archived;
-                d.child(
-                    div()
-                        .id("paseo-descendants-archived-toggle")
-                        .role(Role::Button)
-                        .flex_shrink_0()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(if showing { content(0.1) } else { content(0.04) })
-                        .hover(|s| s.bg(content(0.1)))
-                        .text_size(px(10.))
-                        .text_color(content(0.5))
-                        .cursor(CursorStyle::PointingHand)
-                        .child(format!("已归档 {}", counts.archived))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.remote_state.descendants.show_archived =
-                                !this.remote_state.descendants.show_archived;
-                            cx.notify();
-                        })),
-                )
-            })
-            .child(
-                div()
-                    .id("paseo-descendants-refresh")
-                    .role(Role::Button)
-                    .aria_label("刷新子对话进度")
-                    .flex_shrink_0()
-                    .size(px(20.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(content(0.4))
-                    .hover(|s| s.bg(content(0.08)).text_color(content(0.75)))
-                    .cursor(CursorStyle::PointingHand)
-                    .child(if loading {
-                        crate::session_mark::spinner(
-                            "paseo-descendants-spinner",
-                            crate::pulse::Rate::Half,
-                        )
-                        .into_any_element()
-                    } else {
-                        icon("refresh-cw", 11.).into_any_element()
-                    })
+                d.child(tool_pill("paseo-descendants-archived-toggle", "Show archived")
+                    .aria_toggled(if include_archived { gpui::Toggled::True } else { gpui::Toggled::False })
+                    .when(include_archived, |d| d.bg(content(0.11)))
+                    .child(t("Archived {count}").replace("{count}", &counts.archived.to_string()))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.refresh_paseo_descendants(true, cx);
-                    })),
-            );
-
-        card = card.child(header);
-
-        if collapsed {
-            return Some(
-                composer_shelf::shelf("paseo-descendants-shelf")
-                    .debug_selector(|| "paseo-descendants-shelf".into())
-                    .px(inset)
-                    .child(card)
-                    .into_any_element(),
-            );
-        }
+                        let state = &mut this.remote_state.descendants;
+                        state.show_archived = !state.show_archived;
+                        cx.notify();
+                    })))
+            })
+            .child(paseo_refresh_button("paseo-descendants-refresh", state.loading)
+                .on_click(cx.listener(|this, _, _, cx| this.refresh_paseo_descendants(true, cx))));
 
         let mut rows = Vec::new();
         flatten_visible(
@@ -758,8 +543,8 @@ impl Conversation {
         );
         // Unless asked for, only what needs a look is listed; the rest folds
         // into one row.
-        let show_all = self.remote_state.descendants.show_all;
-        let compact = !show_all && !include_archived;
+        let show_all = !state.fold_finished && !include_archived;
+        let compact = state.fold_finished && !include_archived;
         // The same pick gives both the rows kept and the count folded away.
         let (rows, folded) = if compact {
             compact_rows(rows)
@@ -789,7 +574,7 @@ impl Conversation {
                 .child(label)
                 .on_click(cx.listener(|this, _, _, cx| {
                     let state = &mut this.remote_state.descendants;
-                    state.show_all = !state.show_all;
+                    state.fold_finished = !state.fold_finished;
                     cx.notify();
                 }))
         });
@@ -797,7 +582,7 @@ impl Conversation {
             .id("paseo-descendants-list")
             .w_full()
             .min_w_0()
-            .max_h(px(220.))
+            .min_h_0()
             .overflow_y_scroll()
             .border_t_1()
             .border_color(content(0.06))
@@ -818,7 +603,7 @@ impl Conversation {
                 let state_text = status_label(&node.status, node.archived);
                 let age = format_relative_age(node.updated_at);
                 let show_host = !node.host_label.is_empty()
-                    && (node.server_id != root_server || node.is_remote);
+                    && (&node.server_id != root_server || node.is_remote);
                 let host_text = short_host_label(&node.host_label);
                 let repo_text = node.repo_name.clone();
                 let title_text = node.title.clone();
@@ -892,6 +677,7 @@ impl Conversation {
 
                 top = top
                     .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(dot))
+                    .when(!node.provider.is_empty(), |d| d.child(provider_icon(&node.provider, 13.)))
                     .child(
                         div()
                             .min_w_0()
@@ -994,13 +780,15 @@ impl Conversation {
             }))
             .children(more_row);
 
-        Some(
-            composer_shelf::shelf("paseo-descendants-shelf")
-                .debug_selector(|| "paseo-descendants-shelf".into())
-                .px(inset)
-                .child(card.child(body))
-                .into_any_element(),
-        )
+        Some(self.paseo_popover("paseo-descendants-popover", &state.anchor, 500., 440., cx)
+            .child(header)
+            .when(!tree.unreachable_hosts.is_empty(), |p| {
+                p.child(div().px_3().pb_2().text_color(rgb(0xf59e0b)).child(
+                    t("{count} hosts offline").replace("{count}", &tree.unreachable_hosts.len().to_string()),
+                ))
+            })
+            .child(body)
+            .into_any_element())
     }
 }
 
@@ -1130,38 +918,21 @@ mod tests {
     }
 
     #[test]
-    fn smart_collapse_defaults_and_stepped_deck_insets() {
-        let mut state = State::default();
-        let archived_only = parse_tree(json!({
-            "children": [{ "serverId": "mac", "agentId": "a1", "title": "旧归档任务", "status": "done", "archived": true }],
-            "counts": { "total": 1, "active": 0, "running": 0, "attention": 0, "error": 0, "done": 0, "archived": 1 }
-        })).unwrap();
-        assert!(state.is_collapsed(&archived_only));
-        // An archived or finished child is not named on the collapsed bar; a running one is.
-        assert_eq!(collapsed_preview(&archived_only), None);
-
-        let running = parse_tree(json!({
+    fn capsule_summary_and_archive_include_nested_finished_subagents() {
+        let tree = parse_tree(json!({
             "children": [
-                { "serverId": "mac", "agentId": "a1", "title": "已完成", "status": "done", "archived": false },
-                { "serverId": "boe", "agentId": "a2", "title": "正在运行", "status": "running", "archived": false }
+                {"agentId":"parent","status":"running","children":[
+                    {"agentId":"finished","status":"done","archived":false},
+                    {"agentId":"archived","status":"done","archived":true}
+                ]},
+                {"agentId":"attention","status":"attention","needsInput":true},
+                {"agentId":"failed","status":"error"}
             ],
-            "counts": { "total": 2, "active": 2, "running": 1, "done": 1 }
+            "counts":{"total":5,"active":4,"running":1,"done":1,"archived":1}
         })).unwrap();
-        assert!(!state.is_collapsed(&running));
-        assert_eq!(collapsed_preview(&running).as_deref(), Some("正在运行"));
-        let finished = parse_tree(json!({
-            "children": [{ "serverId": "mac", "agentId": "a1", "title": "已完成", "status": "done", "archived": false }],
-            "counts": { "total": 1, "active": 1, "done": 1 }
-        })).unwrap();
-        assert_eq!(collapsed_preview(&finished), None);
-
-        state.collapsed = Some(true);
-        assert!(state.is_collapsed(&running));
-        state.collapsed = Some(false);
-        assert!(!state.is_collapsed(&archived_only));
-
-        assert_eq!(deck_inset(0), px(8.));
-        assert_eq!(deck_inset(1), px(20.));
-        assert_eq!(deck_inset(2), px(28.));
+        assert_eq!(finished_subagents(&tree.children), ["finished"]);
+        assert_eq!(descendant_summary(&tree.counts).1, "1 running");
+        let archived = DescendantCounts { total: 2, archived: 2, ..Default::default() };
+        assert_eq!(descendant_summary(&archived).1, "all archived");
     }
 }

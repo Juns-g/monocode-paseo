@@ -1974,7 +1974,15 @@ impl Conversation {
         self.native_btw_target(cx)
             .ok_or("Finish a supported conversation turn before asking a side question.")
     }
-    fn native_btw_target(&self, cx: &App) -> Option<Target> {
+    pub(super) fn can_open_btw(&self) -> bool {
+        if self.is_remote() {
+            self.paseo_btw_route().is_ok()
+        } else {
+            self.native_btw_turn().is_some()
+        }
+    }
+
+    fn native_btw_turn(&self) -> Option<(&usize, &monocode_core::agent::TurnInfo)> {
         if !self.history_ready()
             || self.settings.mono.is_some()
             || self.settings.worktree_removed
@@ -1982,9 +1990,7 @@ impl Conversation {
         {
             return None;
         }
-        let rows = self.transcript.read(cx).source_rows();
-        let (turn, info) = self
-            .settings
+        self.settings
             .turns
             .iter()
             .filter(|(_, info)| {
@@ -1994,7 +2000,12 @@ impl Conversation {
                             .unwrap_or_else(|| Kind::from_id(&self.summary.provider)),
                     )
             })
-            .max_by_key(|(turn, _)| **turn)?;
+            .max_by_key(|(turn, _)| **turn)
+    }
+
+    fn native_btw_target(&self, cx: &App) -> Option<Target> {
+        let (turn, info) = self.native_btw_turn()?;
+        let rows = self.transcript.read(cx).source_rows();
         let user = rows[..(*turn).min(rows.len())]
             .iter()
             .rposition(|row| row.first && row.role == "user")?;

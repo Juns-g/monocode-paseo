@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 pub(super) const LARGE_PASTE_BYTES: usize = 32 * 1024;
 
-fn has_txt_extension(path: &std::path::Path) -> bool {
+pub(super) fn has_txt_extension(path: &std::path::Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
 }
@@ -382,6 +382,7 @@ impl Conversation {
         }
         let pending = std::mem::take(&mut self.pending_attachments);
         self.add_attachments(pending, cx);
+        self.finish_fan_out_attachments(cx);
         cx.notify();
     }
     pub(super) fn attachment_chips(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {

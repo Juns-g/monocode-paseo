@@ -313,6 +313,7 @@ fn attachment_type(path: &std::path::Path) -> (&'static str, &'static str) {
         "wav" => ("audio/wav", "audio"),
         "mp3" => ("audio/mpeg", "audio"),
         "m4a" => ("audio/mp4", "audio"),
+        "txt" => ("text/plain", "text"),
         "pdf" => ("application/pdf", "file"),
         _ => ("application/octet-stream", "file"),
     }
@@ -348,7 +349,11 @@ fn prepare_attachments(
             .ok_or("Invalid attachment file name")?;
         let id = monocode_core::remote::protocol::new_attachment_id();
         let (mime, kind) = attachment_type(path);
-        references.push(json!({"id":id,"name":name,"size":size,"mimeType":mime,"kind":kind}));
+        let mut reference = json!({"id":id,"name":name,"size":size,"mimeType":mime,"kind":kind});
+        if mime == "text/plain" && name.starts_with("paseo-fork-context-") {
+            reference["contextKind"] = json!("chat_history");
+        }
+        references.push(reference);
         uploads.push(RemoteUpload {
             command_id: command_id.into(),
             id,
@@ -584,11 +589,49 @@ pub(crate) fn run_with_client(
     client: Arc<monocode_core::remote::Connections>,
     summary: Session,
     prompt: String,
-    mut settings: Settings,
+    settings: Settings,
     controls: std::sync::mpsc::Receiver<Control>,
     store: Database,
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
+) {
+    run_reporting(client, summary, prompt, settings, controls, store, cancel, tx, false, |update, _| update);
+}
+
+pub(crate) struct PaseoSnapshot {
+    pub(crate) machine: String,
+    pub(crate) id: String,
+    pub(crate) session: Value,
+    pub(crate) boundaries: Vec<(usize, String)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_observing(
+    client: Arc<monocode_core::remote::Connections>,
+    summary: Session,
+    prompt: String,
+    settings: Settings,
+    controls: std::sync::mpsc::Receiver<Control>,
+    store: Database,
+    cancel: Arc<AtomicBool>,
+    tx: async_channel::Sender<(Update, Option<PaseoSnapshot>)>,
+    observes_paseo: bool,
+) {
+    run_reporting(client, summary, prompt, settings, controls, store, cancel, tx, observes_paseo, |update, snapshot| (update, snapshot));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_reporting<T>(
+    client: Arc<monocode_core::remote::Connections>,
+    summary: Session,
+    prompt: String,
+    mut settings: Settings,
+    controls: std::sync::mpsc::Receiver<Control>,
+    store: Database,
+    cancel: Arc<AtomicBool>,
+    tx: async_channel::Sender<T>,
+    observes_paseo: bool,
+    report: impl Fn(Update, Option<PaseoSnapshot>) -> T,
 ) {
     let mut latest_rows = Vec::new();
     let mut paseo_followups = false;
@@ -813,14 +856,30 @@ pub(crate) fn run_with_client(
                 && snapshot["runId"].as_str().is_some_and(|s| !s.is_empty())
                 && current_approvals.is_empty()
                 && current_question.is_none();
-            if revision != last_revision {
+            let mut observation = None;
+            if revision != last_revision || known.is_none() {
                 let mut projected = snapshot.clone();
                 monocode_core::remote::attachments::qualify_snapshot(
                     &mut projected,
                     &binding.project.environment_id,
                     &id,
                 );
-                let (history, _) = monocode_core::store::Store::project_remote_history(&projected)?;
+                let (history, turns) = monocode_core::store::Store::project_remote_history(&projected)?;
+                if observes_paseo {
+                    let session = &snapshot["session"];
+                    observation = Some(PaseoSnapshot {
+                        machine: machine.id.clone(),
+                        id: id.clone(),
+                        session: json!({
+                            "paseoSideQuestions": session["paseoSideQuestions"],
+                            "paseoBackgroundWork": session["paseoBackgroundWork"],
+                            "paseoWorkspaceId": session["paseoWorkspaceId"],
+                        }),
+                        boundaries: turns.into_iter().filter_map(|(row, info)| {
+                            info.paseo_message_id.map(|id| (row, id))
+                        }).collect(),
+                    });
+                }
                 if windowed {
                     let page = crate::conversation::remote::PagedWindow::from_snapshot(
                         &projected, &client, &machine.id, &binding.project.environment_id, &id,
@@ -958,7 +1017,7 @@ pub(crate) fn run_with_client(
                     other_controls.push(control);
                 }
             }
-            tx.send_blocking(next).map_err(|_| "Window closed")?;
+            tx.send_blocking(report(next, observation)).map_err(|_| "Window closed")?;
             last_revision = revision;
             if !running {
                 break;
@@ -1034,7 +1093,7 @@ pub(crate) fn run_with_client(
         // Every valid snapshot was already published. An empty error patch
         // preserves any optimistic prompt awaiting a host receipt.
         next.start = latest_rows.len();
-        let _ = tx.send_blocking(next);
+        let _ = tx.send_blocking(report(next, None));
     }
 }
 
@@ -1042,3 +1101,32 @@ pub(crate) fn run_with_client(
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::Host as TestHost;
+
+#[cfg(test)]
+#[test]
+fn paseo_fork_context_and_plain_text_use_the_attachment_wire_contract() {
+    let root = std::env::temp_dir().join(monocode_core::mono::new_id());
+    std::fs::create_dir_all(&root).unwrap();
+    let files = [
+        root.join("notes.TXT"),
+        root.join("paseo-fork-context-test.txt"),
+        root.join("paseo-fork-context-photo.png"),
+    ];
+    for file in &files {
+        std::fs::write(file, "seed").unwrap();
+    }
+    let (references, uploads) = prepare_attachments(&files, "test-command").unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(references[0]["kind"], "text");
+    assert_eq!(references[0]["mimeType"], "text/plain");
+    assert!(references[0].get("contextKind").is_none());
+    assert_eq!(references[1], json!({
+        "id": uploads[1].id,
+        "name": "paseo-fork-context-test.txt",
+        "size": 4,
+        "mimeType": "text/plain",
+        "kind": "text",
+        "contextKind": "chat_history",
+    }));
+    assert!(references[2].get("contextKind").is_none());
+}
