@@ -3,8 +3,8 @@
 // owns a search field; arrows and Enter in it move and pick in the list.
 use crate::{input, theme::*, workspace::project_name};
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Role, SharedString,
-    Subscription, Window, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Role,
+    SharedString, Subscription, Window, div, prelude::*, px,
 };
 use monocode_core::catalog::{self, Model};
 use monocode_core::provider::{self, Kind};
@@ -501,6 +501,16 @@ struct ModelEntry {
 pub(crate) struct ModelPicked(pub Kind, pub Option<String>);
 pub(crate) struct PresetPicked(pub String);
 
+pub(crate) const MAX_FAN_OUT_MODELS: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FanOutTarget {
+    pub kind: Kind,
+    pub model: Option<String>,
+}
+
+pub(crate) struct MultiModelChanged(pub Vec<FanOutTarget>);
+
 /// ModelFlyout: providers down a rail on the left, a search field over the
 /// selected provider's models on the right. Switching providers is available
 /// between turns.
@@ -515,6 +525,8 @@ pub(crate) struct ModelList {
     loading: Vec<Kind>,
     missing: Vec<Kind>,
     switch_allowed: bool,
+    multi_select: bool,
+    selected_targets: Vec<FanOutTarget>,
     presets: Option<bool>,
     hidden: Vec<String>,
     /// QuickModelSelector.tsx: providers as tabs above the search and list.
@@ -526,6 +538,7 @@ pub(crate) struct ModelList {
 }
 impl EventEmitter<ModelPicked> for ModelList {}
 impl EventEmitter<PresetPicked> for ModelList {}
+impl EventEmitter<MultiModelChanged> for ModelList {}
 impl ModelList {
     pub(crate) fn new_for(
         provider: Kind,
@@ -560,6 +573,8 @@ impl ModelList {
             loading: Vec::new(),
             missing: Vec::new(),
             switch_allowed: true,
+            multi_select: false,
+            selected_targets: Vec::new(),
             presets: None,
             hidden: Vec::new(),
             quick: false,
@@ -685,6 +700,21 @@ impl ModelList {
     }
     pub(crate) fn allow_provider_switch(mut self, allowed: bool) -> Self {
         self.switch_allowed = allowed;
+        self
+    }
+    pub(crate) fn allow_multi_select(mut self, enabled: bool, initial: Vec<FanOutTarget>) -> Self {
+        self.multi_select = enabled;
+        self.selected_targets.clear();
+        if enabled {
+            for target in initial {
+                if !self.selected_targets.contains(&target) {
+                    self.selected_targets.push(target);
+                    if self.selected_targets.len() == MAX_FAN_OUT_MODELS {
+                        break;
+                    }
+                }
+            }
+        }
         self
     }
     /// Like the Tauri picker, hide providers whose CLI isn't installed once the
@@ -1157,6 +1187,99 @@ impl ModelList {
             }
         }
     }
+    fn click_model(&mut self, ix: usize, event: &ClickEvent, cx: &mut Context<Self>) {
+        if self.multi_select
+            && event.modifiers().shift
+            && let Some(entry) = self.entries(cx).into_iter().nth(ix)
+            && entry.enabled
+            && entry.preset.is_none()
+        {
+            let target = FanOutTarget {
+                kind: entry.kind,
+                model: entry.id,
+            };
+            if self.selected_targets.is_empty() {
+                let current = FanOutTarget {
+                    kind: self.provider,
+                    model: self.current.clone(),
+                };
+                if current != target {
+                    self.selected_targets.push(current);
+                }
+            }
+            if let Some(index) = self.selected_targets.iter().position(|old| old == &target) {
+                self.selected_targets.remove(index);
+            } else if self.selected_targets.len() < MAX_FAN_OUT_MODELS {
+                self.selected_targets.push(target);
+            }
+            self.emit_multi_model_changed(cx);
+        } else {
+            self.pick(ix, cx);
+        }
+    }
+    fn emit_multi_model_changed(&self, cx: &mut Context<Self>) {
+        cx.emit(MultiModelChanged(self.selected_targets.clone()));
+        cx.notify();
+    }
+    fn selection_badge(&self, entry: &ModelEntry) -> Option<gpui::Div> {
+        if !self.multi_select || entry.preset.is_some() {
+            return None;
+        }
+        let order = self
+            .selected_targets
+            .iter()
+            .position(|target| target.kind == entry.kind && target.model == entry.id)?
+            + 1;
+        Some(
+            div()
+                .debug_selector(move || format!("model-selection-{order}"))
+                .flex_shrink_0()
+                .px_1()
+                .rounded(px(4.))
+                .bg(content(0.12))
+                .text_size(px(10.))
+                .text_color(content(0.8))
+                .child(order.to_string()),
+        )
+    }
+    fn multi_select_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.selected_targets.len();
+        let hint = if count >= 2 {
+            crate::i18n::t("Comparing {count}/4 models · Click Done or Esc")
+                .replace("{count}", &count.to_string())
+        } else {
+            crate::i18n::t("Shift+click to compare up to 4 models")
+        };
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(content(0.07))
+            .text_size(px(11.))
+            .text_color(content(0.55))
+            .child(div().flex_1().child(hint))
+            .when(count > 0, |d| {
+                d.child(
+                    div()
+                        .id("model-selection-clear")
+                        .debug_selector(|| "model-selection-clear".into())
+                        .role(Role::Button)
+                        .cursor_pointer()
+                        .rounded(px(4.))
+                        .px_1()
+                        .hover(|style| style.bg(content(0.08)).text_color(content(1.)))
+                        .child(crate::i18n::t("Clear"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.selected_targets.clear();
+                            this.emit_multi_model_changed(cx);
+                        })),
+                )
+            })
+    }
     #[cfg(test)]
     pub(crate) fn test_pick_preset(&mut self, id: &str, cx: &mut Context<Self>) {
         self.tab = ModelTab::Favorites;
@@ -1195,6 +1318,7 @@ impl ModelList {
         };
         div()
             .id(id)
+            .debug_selector(|| id.to_owned())
             .role(Role::Tab)
             .aria_label(crate::i18n::t(&label))
             .aria_selected(selected)
@@ -1253,6 +1377,8 @@ impl Render for ModelList {
             .map(|(ix, entry)| {
                 let highlighted = self.highlighted == ix && entry.enabled;
                 let current = entry.preset.is_none() && entry.kind == self.provider && entry.id == self.current;
+                let badge = self.selection_badge(&entry);
+                let selected = badge.is_some() || (self.selected_targets.is_empty() && current);
                 // Presets are not (provider, model) choices, so they can't be starred.
                 let star = entry.preset.is_none().then(|| {
                     (self.favorite(entry.kind, entry.id.as_deref(), cx), entry.kind, entry.id.clone())
@@ -1281,10 +1407,11 @@ impl Render for ModelList {
                     .child(
                         div()
                             .id(("model-option", ix))
+                            .debug_selector(move || format!("model-option-{ix}"))
                             .role(Role::ListBoxOption)
                             .aria_label(entry.name.clone())
                             .aria_description(entry.description.clone())
-                            .aria_selected(current)
+                            .aria_selected(selected)
                             .when(!entry.enabled, |d| {
                                 d.aria_description(if self.missing.contains(&entry.kind) {
                                     if self.remote_project.is_some() { "This provider is not installed on the connected machine. Install it there, then retry model discovery" } else { "This provider is not installed. Install it, then retry model discovery" }
@@ -1311,7 +1438,10 @@ impl Render for ModelList {
                                         .text_size(px(10.)).text_color(content(0.5))
                                         .child(entry.description))),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx))),
+                            .when_some(badge, |d, badge| d.child(badge))
+                            .on_click(cx.listener(move |this, event, _, cx| {
+                                this.click_model(ix, event, cx)
+                            })),
                     )
                     .when_some(star, |d, (starred, star_kind, star_id)| {
                         d.child(
@@ -1477,7 +1607,8 @@ impl Render for ModelList {
                                         ),
                                 )
                             }),
-                    ),
+                    )
+                    .when(self.multi_select, |d| d.child(self.multi_select_footer(cx))),
             )
             .into_any_element()
     }
@@ -1509,6 +1640,8 @@ impl ModelList {
             .map(|(ix, entry)| {
                 let highlighted = self.highlighted == ix;
                 let current = entry.kind == self.provider && entry.id == self.current;
+                let badge = self.selection_badge(&entry);
+                let selected = badge.is_some() || (self.selected_targets.is_empty() && current);
                 let starred = self.favorite(entry.kind, entry.id.as_deref(), cx);
                 let (star_kind, star_id) = (entry.kind, entry.id.clone());
                 div()
@@ -1530,9 +1663,10 @@ impl ModelList {
                     .child(
                         div()
                             .id(("quick-model-option", ix))
+                            .debug_selector(move || format!("model-option-{ix}"))
                             .role(Role::ListBoxOption)
                             .aria_label(entry.name.clone())
-                            .aria_selected(current)
+                            .aria_selected(selected)
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -1546,10 +1680,13 @@ impl ModelList {
                             .when(entry.enabled, |d| d.cursor_pointer())
                             .when(favorites, |d| d.child(provider_icon(entry.kind.id(), 14.)))
                             .child(div().min_w_0().truncate().child(entry.name.clone()))
+                            .when_some(badge, |d, badge| d.child(badge))
                             .when(current, |d| {
                                 d.child(icon("check-2", 14.).ml_auto().text_color(accent_color()))
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx))),
+                            .on_click(cx.listener(move |this, event, _, cx| {
+                                this.click_model(ix, event, cx)
+                            })),
                     )
                     .child(
                         div()
@@ -1631,6 +1768,7 @@ impl ModelList {
                         };
                         div()
                             .id(id.clone())
+                            .debug_selector(|| id.to_string())
                             .role(Role::Tab)
                             .aria_label(crate::i18n::t(label))
                             .aria_selected(selected)
@@ -1702,6 +1840,7 @@ impl ModelList {
                     })
                     .children(rows),
             )
+            .when(self.multi_select, |d| d.child(self.multi_select_footer(cx)))
             .into_any_element()
     }
 }
@@ -2356,6 +2495,133 @@ mod configured_tests {
             vec![("codex", Some("gpt-star-test".to_owned()))]
         );
         visual.update(|_, cx| assert!(favorites(cx).is_empty()));
+    }
+    #[gpui::test]
+    fn shift_click_compares_models_across_tabs_in_both_layouts(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        let target = |kind, id: &str| FanOutTarget {
+            kind,
+            model: Some(id.into()),
+        };
+        let expected = [
+            target(Kind::Claude, "shared"),
+            target(Kind::Codex, "shared"),
+            target(Kind::Codex, "next"),
+            target(Kind::Codex, "last"),
+        ];
+        for quick in [false, true] {
+            cx.update(|cx| {
+                cx.set_global(crate::settings::Preferences {
+                    favorite_models: expected[..2]
+                        .iter()
+                        .map(|target| crate::settings::ModelChoice {
+                            provider: target.kind.id().into(),
+                            model: target.model.clone(),
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+            });
+            let window = cx.open_window(gpui::size(px(640.), px(420.)), |_, cx| {
+                let mut list = ModelList::new_for(
+                    Kind::Claude,
+                    Some("shared".into()),
+                    "/work",
+                    Default::default(),
+                    cx,
+                )
+                .allow_multi_select(true, Vec::new());
+                let models = ["shared", "next", "last", "overflow"]
+                    .into_iter()
+                    .map(|id| Model {
+                        id: id.into(),
+                        ..Default::default()
+                    })
+                    .collect();
+                list.catalogs = vec![(Kind::Claude, Vec::new()), (Kind::Codex, models)];
+                if quick { list.quick(cx) } else { list }
+            });
+            let changes = Rc::new(RefCell::new(Vec::new()));
+            let picks = Picks::default();
+            let (_changes, _picks) = window
+                .update(cx, |_, _, cx| {
+                    let (changes, picks) = (changes.clone(), picks.clone());
+                    (
+                        cx.subscribe(&cx.entity(), move |_, _, event: &MultiModelChanged, _| {
+                            changes.borrow_mut().push(event.0.clone());
+                        }),
+                        cx.subscribe(&cx.entity(), move |_, _, event: &ModelPicked, _| {
+                            picks.borrow_mut().push((event.0.id(), event.1.clone()));
+                        }),
+                    )
+                })
+                .unwrap();
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            let click = |visual: &mut gpui::VisualTestContext, selector, shift| {
+                visual.refresh().unwrap();
+                let bounds = visual.debug_bounds(selector).expect(selector);
+                visual.simulate_click(
+                    bounds.center(),
+                    gpui::Modifiers { shift, ..Default::default() },
+                );
+                visual.refresh().unwrap();
+            };
+            let (codex_tab, favorites_tab) = if quick {
+                ("quick-tab-codex", "quick-tab-favorites")
+            } else {
+                ("model-tab-codex", "model-tab-favorites")
+            };
+
+            click(&mut visual, "model-option-1", true);
+            assert_eq!(changes.borrow()[0], expected[..1]);
+            click(&mut visual, "model-option-1", true);
+            assert!(changes.borrow()[1].is_empty());
+
+            click(&mut visual, codex_tab, false);
+            click(&mut visual, "model-option-1", true);
+            assert_eq!(changes.borrow()[2], expected[..2]);
+            for selector in ["model-option-2", "model-option-3", "model-option-4"] {
+                click(&mut visual, selector, true);
+            }
+            assert_eq!(changes.borrow()[4], expected);
+            assert_eq!(changes.borrow()[5], expected);
+            assert!(visual.debug_bounds("model-selection-4").is_some());
+
+            click(&mut visual, favorites_tab, false);
+            assert!(visual.debug_bounds("model-selection-1").is_some());
+            assert!(visual.debug_bounds("model-selection-2").is_some());
+            click(&mut visual, "model-option-0", true);
+            assert_eq!(changes.borrow()[6], expected[1..]);
+            assert!(visual.debug_bounds("model-selection-1").is_some());
+            assert!(visual.debug_bounds("model-selection-2").is_none());
+
+            click(&mut visual, "model-selection-clear", false);
+            assert!(changes.borrow()[7].is_empty());
+            assert!(visual.debug_bounds("model-selection-1").is_none());
+            assert!(picks.borrow().is_empty());
+            click(&mut visual, "model-option-1", false);
+            assert_eq!(*picks.borrow(), vec![("codex", Some("shared".into()))]);
+            assert_eq!(changes.borrow().len(), 8);
+        }
+    }
+    #[gpui::test]
+    fn initial_selection_keeps_the_first_four_distinct_targets(cx: &mut TestAppContext) {
+        let initial: Vec<_> = ["a", "a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|id| FanOutTarget {
+                kind: Kind::Codex,
+                model: Some(id.into()),
+            })
+            .collect();
+        cx.update(|cx| {
+            let list = cx.new(|cx| {
+                ModelList::new_for(Kind::Codex, None, "/work", Default::default(), cx)
+                    .allow_multi_select(true, initial.clone())
+            });
+            let expected = [&initial[0], &initial[2], &initial[3], &initial[4]];
+            assert!(list.read(cx).selected_targets.iter().eq(expected));
+        });
     }
     #[gpui::test]
     fn presets_have_no_star_but_favorites_do(cx: &mut TestAppContext) {
