@@ -65,18 +65,20 @@ actions!(
         DeleteToHome,
         DeleteToEnd,
         Paste,
+        PastePlain,
         Cut,
         Copy,
         Newline,
         Submit,
+        SubmitAndNext,
         SubmitSecondary,
         Up,
         Down
     ]
 );
 pub struct Submitted;
-/// Cmd/Ctrl+Enter in a composer that sends either way, asking for the
-/// opposite of its usual follow-up behavior.
+pub struct SubmittedAndNext;
+/// Cmd/Ctrl+Enter in a composer with an alternate send action.
 pub struct AlternateSubmitted;
 pub struct Changed;
 pub(crate) enum CodeAction {
@@ -137,10 +139,16 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(&format!("{modifier}-a"), SelectAll, Some("Composer")),
         KeyBinding::new(&format!("{modifier}-c"), Copy, Some("Composer")),
         KeyBinding::new(&format!("{modifier}-v"), Paste, Some("Composer")),
+        KeyBinding::new(&format!("{modifier}-shift-v"), PastePlain, Some("Composer")),
         KeyBinding::new(&format!("{modifier}-x"), Cut, Some("Composer")),
         KeyBinding::new(
             &format!("{modifier}-enter"),
             SubmitSecondary,
+            Some("Composer"),
+        ),
+        KeyBinding::new(
+            &format!("{modifier}-shift-enter"),
+            SubmitAndNext,
             Some("Composer"),
         ),
     ]);
@@ -240,6 +248,7 @@ pub struct Input {
     autoscroll: Option<gpui::Task<()>>,
 }
 impl EventEmitter<Submitted> for Input {}
+impl EventEmitter<SubmittedAndNext> for Input {}
 impl EventEmitter<AlternateSubmitted> for Input {}
 impl EventEmitter<Changed> for Input {}
 impl EventEmitter<Rejected> for Input {}
@@ -1051,9 +1060,34 @@ impl Input {
             cx.propagate();
         }
     }
+    fn submit_and_next(&mut self, _: &SubmitAndNext, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_none() {
+            cx.emit(SubmittedAndNext);
+        }
+    }
     fn paste(&mut self, _: &Paste, w: &mut Window, cx: &mut Context<Self>) {
+        self.paste_text(false, w, cx);
+    }
+    fn paste_plain(&mut self, _: &PastePlain, w: &mut Window, cx: &mut Context<Self>) {
+        self.paste_text(true, w, cx);
+    }
+    fn paste_text(&mut self, plain: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-            self.replace_text_in_range(None, &text.replace("\r\n", "\n"), w, cx);
+            let text = text.replace("\r\n", "\n");
+            if plain && self.code.is_none() {
+                let retained = self.content.len() - self.replacement_range(None).len();
+                if self.normalized(&text).len() > MAX_BYTES.saturating_sub(retained) {
+                    let message = crate::i18n::t(
+                        "Plain text paste would exceed 64 KB. Use Paste to attach the text in a conversation.",
+                    );
+                    let _ = w.prompt(gpui::PromptLevel::Warning, &message, None, &["OK"], cx);
+                    return;
+                }
+            }
+            self.replace_text_in_range(None, &text, w, cx);
         }
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -1921,11 +1955,13 @@ impl Render for Input {
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::paste_plain))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::submit_secondary))
+            .on_action(cx.listener(Self::submit_and_next))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::open_context_menu))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
@@ -1991,6 +2027,8 @@ mod native_input_tests {
     use super::*;
     use gpui::{TestAppContext, WindowBounds, WindowHandle, WindowOptions};
 
+    const MODIFIER: &str = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+
     fn field(cx: &mut TestAppContext, single_line: bool) -> WindowHandle<Input> {
         let window = cx.update(|cx| {
             bind(cx);
@@ -2018,6 +2056,29 @@ mod native_input_tests {
             .unwrap();
         cx.refresh().unwrap();
         window
+    }
+    #[gpui::test]
+    fn submit_and_next_shortcut_ignores_ime_composition(cx: &mut TestAppContext) {
+        let window = field(cx, false);
+        let submitted = std::rc::Rc::new(std::cell::Cell::new(0));
+        window
+            .update(cx, |input, w, cx| {
+                let count = submitted.clone();
+                cx.subscribe(&cx.entity(), move |_, _, _: &SubmittedAndNext, _| {
+                    count.set(count.get() + 1);
+                })
+                .detach();
+                input.replace_and_mark_text_in_range(None, "文", None, w, cx);
+            })
+            .unwrap();
+        let shortcut = format!("{MODIFIER}-shift-enter");
+        cx.simulate_keystrokes(window.into(), &shortcut);
+        assert_eq!(submitted.get(), 0);
+        window
+            .update(cx, |input, w, cx| input.unmark_text(w, cx))
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), &shortcut);
+        assert_eq!(submitted.get(), 1);
     }
     #[gpui::test]
     fn context_menu_preserves_selection_copies_pastes_and_restores_focus(cx: &mut TestAppContext) {

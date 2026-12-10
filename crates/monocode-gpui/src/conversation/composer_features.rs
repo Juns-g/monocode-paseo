@@ -1,5 +1,14 @@
 use super::*;
 use std::path::PathBuf;
+
+pub(super) const LARGE_PASTE_BYTES: usize = 32 * 1024;
+
+fn has_txt_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+}
+
+
 pub(crate) struct StartOrchestration(pub monocode_core::orchestration::Plan);
 pub(crate) struct StopOrchestration;
 
@@ -159,9 +168,8 @@ impl Conversation {
         }
         text
     }
-    /// The Paseo bridge forwards inline images only; other files stay in Paseo.
-    pub(super) fn paseo_image_only_attachments(&self) -> bool {
-        self.paseo_controls()
+    pub(super) fn paseo_allows_text_attachments(&self) -> bool {
+        self.remote_state.capabilities.contains("paseo.text-attachments")
     }
     pub(super) fn choose_attachments(&mut self, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -169,7 +177,7 @@ impl Conversation {
             directories: false,
             multiple: true,
             prompt: Some(
-                if self.paseo_image_only_attachments() {
+                if self.paseo_controls() && !self.paseo_allows_text_attachments() {
                     "Attach images"
                 } else {
                     "Attach files"
@@ -209,21 +217,41 @@ impl Conversation {
                 _ => None,
             })
             .collect();
-        if images.is_empty() {
+        let text = if images.is_empty() {
+            clipboard.text().filter(|text| text.len() > LARGE_PASTE_BYTES)
+        } else {
+            None
+        };
+        if images.is_empty() && text.is_none() {
             return false;
         }
+        let paseo = self.paseo_controls();
+        if text.is_some() && paseo && !self.paseo_allows_text_attachments() {
+            self.attachment_error = Some(crate::i18n::t(
+                "This Paseo host only supports image attachments. Use Paste as plain text for up to 64 KB, or split the text.",
+            ));
+            cx.notify();
+            return true;
+        }
         if self.attaching {
+            if text.is_some() {
+                self.attachment_error = Some(crate::i18n::t(
+                    "Wait for the current attachment to finish, then paste again.",
+                ));
+                cx.notify();
+            }
             return true;
         }
         self.attaching = true;
         let store = self.store.clone();
         let id = self.summary.id;
-        let image_only = self.paseo_image_only_attachments();
         let mut all = self.attachments.clone();
         let existing = all.len();
         let work = cx.background_executor().spawn(async move {
-            if all.len() + images.len() > monocode_core::composer::MAX_ATTACHMENTS
+            if all.len() + images.len() + usize::from(text.is_some())
+                > monocode_core::composer::MAX_ATTACHMENTS
                 || images.iter().map(|i| i.bytes().len() as u64).sum::<u64>()
+                    + text.as_ref().map_or(0, |text| text.len() as u64)
                     > monocode_core::composer::MAX_EMBED_BYTES
             {
                 return Err("Attach up to 20 files totalling 20 MB.".to_owned());
@@ -239,18 +267,39 @@ impl Conversation {
                     monocode_core::mono::new_id(),
                     image.format().extension()
                 ));
-                if image_only && monocode_core::composer::image_mime(&path).is_none() {
+                if paseo && monocode_core::composer::image_mime(&path).is_none() {
                     return Err("Paseo 目前仅支持 PNG、JPEG、WebP、GIF 图片。".to_owned());
                 }
                 std::fs::write(&path, image.bytes()).map_err(|e| e.to_string())?;
                 all.push(path);
             }
-            monocode_core::composer::validate_attachments(&all)?;
-            Ok(all.split_off(existing))
+            let summary = if let Some(text) = text {
+                let path = root.join(format!("pasted-text-{}.txt", monocode_core::mono::new_id()));
+                std::fs::write(&path, &text).map_err(|e| e.to_string())?;
+                let kb = text.len().div_ceil(1024);
+                let lines = text.lines().count();
+                all.push(path.clone());
+                Some((path, kb, lines))
+            } else {
+                None
+            };
+            if let Err(error) = monocode_core::composer::validate_attachments(&all) {
+                if let Some((path, _, _)) = &summary {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(error);
+            }
+            Ok((all.split_off(existing), summary))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                let result = result.map(|(paths, summary)| {
+                    if let Some((path, kb, lines)) = summary {
+                        this.pasted_text_summaries.insert(path, (kb, lines));
+                    }
+                    paths
+                });
                 this.finish_attachment_read(result, cx);
             });
         })
@@ -260,14 +309,20 @@ impl Conversation {
     }
     pub(super) fn add_attachments(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         // Atomic: one unsupported file rejects the whole batch before anything is queued.
-        if self.paseo_image_only_attachments()
+        let paseo = self.paseo_controls();
+        let allow_text = self.paseo_allows_text_attachments();
+        if paseo
             && paths.iter().any(|path| {
                 !monocode_core::remote::attachments::is_attachment_source(&path.to_string_lossy())
                     && monocode_core::composer::image_mime(path).is_none()
+                    && !(allow_text && has_txt_extension(path))
             })
         {
-            self.attachment_error =
-                Some("Paseo 目前仅支持图片附件（PNG、JPEG、WebP、GIF）。".into());
+            self.attachment_error = Some(if allow_text {
+                crate::i18n::t("This Paseo host supports images and plain text (.txt) attachments.")
+            } else {
+                "Paseo 目前仅支持图片附件（PNG、JPEG、WebP、GIF）。".into()
+            });
             cx.notify();
             return;
         }
@@ -285,8 +340,18 @@ impl Conversation {
         let mut all = self.attachments.clone();
         all.extend(incoming.iter().cloned());
         self.attaching = true;
+        let invalid_text = crate::i18n::t("Paseo requires .txt attachments to be UTF-8 plain text.");
         let work = cx.background_executor().spawn(async move {
-            monocode_core::composer::validate_attachments(&all).map(|_| incoming)
+            monocode_core::composer::validate_attachments(&all)?;
+            if paseo && allow_text {
+                for path in incoming.iter().filter(|path| has_txt_extension(path)) {
+                    let text = std::fs::read_to_string(path).ok();
+                    if text.is_none_or(|text| text.contains('\0')) {
+                        return Err(invalid_text);
+                    }
+                }
+            }
+            Ok(incoming)
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -323,6 +388,8 @@ impl Conversation {
         // Removed chips release their thumbnail sprites with the entity.
         let attachments = &self.attachments;
         self.attachment_photos
+            .retain(|path, _| attachments.contains(path));
+        self.pasted_text_summaries
             .retain(|path, _| attachments.contains(path));
         if self.attachments.is_empty() && self.attachment_error.is_none() && !self.attaching {
             return None;
@@ -425,6 +492,9 @@ impl Conversation {
                         .text_size(px(11.))
                         .child(crate::file_icons::file_type_icon(&label, false, false, 14.))
                         .child(div().max_w(px(190.)).truncate().child(label))
+                        .when_some(self.pasted_text_summaries.get(path), |d, (kb, lines)| {
+                            d.child(format!("· {kb} KB · {lines} {}", crate::i18n::t("lines")))
+                        })
                         .child(remove)
                         .into_any_element()
                 }))
@@ -642,5 +712,140 @@ impl Conversation {
                 );
         }
         Some(card.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{ClipboardItem, TestAppContext, WindowHandle};
+    use std::{cell::RefCell, rc::Rc, sync::Mutex};
+
+    const MODIFIER: &str = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+
+    fn composer(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
+        let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+        let summary = store.create("codex", "/test-project").unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            cx.set_prompt_builder(crate::modal::prompt_builder);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Conversation::new(summary, store, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, w, cx| {
+                view.loaded = true;
+                w.focus(&view.input.focus_handle(cx), cx);
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+    }
+
+    #[gpui::test]
+    fn text_paste_uses_byte_threshold_and_plain_paste_bypasses_capture(cx: &mut TestAppContext) {
+        let window = composer(cx);
+        let exact = "🙂".repeat(LARGE_PASTE_BYTES / 4);
+        cx.write_to_clipboard(ClipboardItem::new_string(exact.clone()));
+        cx.simulate_keystrokes(window.into(), &format!("{MODIFIER}-v"));
+        let large = format!("{exact}\n中文");
+        cx.write_to_clipboard(ClipboardItem::new_string(large.clone()));
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.input.read(cx).content.as_ref(), exact);
+                assert!(view.attachments.is_empty());
+                view.input.update(cx, |input, cx| input.set_text(String::new(), cx));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), &format!("{MODIFIER}-shift-v"));
+        window
+            .update(cx, |view, w, cx| {
+                assert_eq!(view.input.read(cx).content.as_ref(), large);
+                assert!(view.attachments.is_empty());
+                assert!(!w.has_active_prompt());
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), &format!("{MODIFIER}-shift-v"));
+        window
+            .update(cx, |view, w, cx| {
+                assert_eq!(view.input.read(cx).content.as_ref(), large);
+                assert!(w.has_active_prompt());
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.simulate_keystrokes(window.into(), &format!("{MODIFIER}-v"));
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.input.read(cx).content.as_ref(), large);
+                let path = view.attachments.pop().expect("expected one pasted attachment");
+                assert!(path.file_name().unwrap().to_string_lossy().starts_with("pasted-text-"));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), large);
+                assert_eq!(view.pasted_text_summaries.get(&path), Some(&(33, 2)));
+                std::fs::remove_file(path).unwrap();
+                view.summary.cwd = "remote://fixture/test-project".into();
+                view.remote_state.capabilities.insert("paseo.configure".into());
+                assert!(view.paste_attachments(cx));
+                assert!(!view.attaching);
+                assert!(view.attachment_error.as_deref().unwrap().contains("image attachments"));
+                assert_eq!(view.input.read(cx).content.as_ref(), large);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn shortcuts_navigate_after_submission_and_keep_running_alternate_send(cx: &mut TestAppContext) {
+        let window = composer(cx);
+        let navigation = Rc::new(RefCell::new(Vec::new()));
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "fixture".into();
+                let events = navigation.clone();
+                cx.subscribe(&cx.entity(), move |_, _, event: &ComposerNavigation, _| {
+                    events.borrow_mut().push(match event {
+                        ComposerNavigation::SpawnBackgroundNewChat { cwd, worktree_cwd, provider, model } => {
+                            assert_eq!(cwd, "/test-project");
+                            assert_eq!(provider, "fixture");
+                            assert!(worktree_cwd.is_none() && model.is_none());
+                            None
+                        }
+                        ComposerNavigation::JumpNextPending { exclude } => Some(*exclude),
+                    });
+                })
+                .detach();
+                assert!(!view.summary.has_messages);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), &format!("{MODIFIER}-shift-enter"));
+        assert!(navigation.borrow().is_empty());
+        window
+            .update(cx, |view, _, cx| {
+                view.input.update(cx, |input, cx| input.set_text("first message".into(), cx));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), &format!("{MODIFIER}-enter"));
+        assert_eq!(*navigation.borrow(), [None]);
+        let id = window
+            .update(cx, |view, _, cx| {
+                view.busy = true;
+                view.input.update(cx, |input, cx| input.set_text("alternate follow-up".into(), cx));
+                view.summary.id
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), &format!("{MODIFIER}-enter"));
+        assert_eq!(*navigation.borrow(), [None]);
+        window
+            .update(cx, |view, _, cx| {
+                let follow_up = &view.follow_ups.state.messages[0];
+                assert_eq!(follow_up.text, "alternate follow-up");
+                assert!(!follow_up.steer, "alternate send inverts the default Steer preference");
+                view.input.update(cx, |input, cx| input.set_text("next follow-up".into(), cx));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), &format!("{MODIFIER}-shift-enter"));
+        assert_eq!(*navigation.borrow(), [None, Some(id)]);
     }
 }

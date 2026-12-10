@@ -15,6 +15,9 @@ pub(crate) enum Request {
     QuoteSelection {
         text: String,
     },
+    AskBtw {
+        text: String,
+    },
     EditLastTurn {
         turn: usize,
     },

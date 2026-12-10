@@ -571,17 +571,18 @@ impl TranscriptView {
         drop(state);
         let text = self.selected_text()?;
         let copy = text.clone();
+        let quote_text = text.clone();
         let note = text.clone();
         let turn = self
             .messages
             .iter()
             .find(|m| m.start == response)
             .map_or(response, |m| m.turn);
-        let button = |id: &'static str, label: &'static str, glyph: &'static str| {
+        let button = |id: &'static str, label: SharedString, glyph: &'static str| {
             div()
                 .id(id)
                 .role(Role::Button)
-                .aria_label(label)
+                .aria_label(label.clone())
                 .flex()
                 .items_center()
                 .gap_2()
@@ -606,7 +607,7 @@ impl TranscriptView {
             .child(
                 button(
                     "selection-copy",
-                    if copied { "Copied" } else { "Copy" },
+                    if copied { "Copied" } else { "Copy" }.into(),
                     if copied { "check" } else { "copy" },
                 )
                 .on_click(
@@ -615,25 +616,35 @@ impl TranscriptView {
             )
             .when(quote, |d| {
                 d.child(
-                    button("selection-chat", "Add to chat", "comment-add").on_click(cx.listener(
-                        move |this, _, window, cx| {
+                    button("selection-chat", "Add to chat".into(), "comment-add")
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             if this.mono {
                                 cx.emit(MonoResponseAction::Quote {
-                                    text: text.clone(),
+                                    text: quote_text.clone(),
                                     window: window.window_handle(),
                                 })
                             } else {
-                                cx.emit(ResponseRequest::QuoteSelection { text: text.clone() })
+                                cx.emit(ResponseRequest::QuoteSelection { text: quote_text.clone() })
                             }
                             this.selection.clear();
                             cx.notify();
-                        },
-                    )),
+                        })),
+                )
+            })
+            .when(quote && self.btw_enabled, |d| {
+                d.child(
+                    button("selection-ask-btw", crate::i18n::t("Ask /btw").into(), "comment-add")
+                        .debug_selector(|| "selection-ask-btw".into())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.emit(ResponseRequest::AskBtw { text: text.clone() });
+                            this.selection.clear();
+                            cx.notify();
+                        })),
                 )
             })
             .when(quote, |d| {
                 d.child(
-                    button("selection-note", "Add to notes", "response-note").on_click(
+                    button("selection-note", "Add to notes".into(), "response-note").on_click(
                         cx.listener(move |this, _, _, cx| {
                             if this.note_pending.insert(turn) {
                                 cx.emit(ResponseRequest::SaveNote {
@@ -732,6 +743,37 @@ mod tests {
             selection.menu = Some(gpui::point(px(10.), px(10.)));
         }
         (key, view.selected_text().unwrap())
+    }
+    #[gpui::test]
+    fn ask_btw_is_capability_gated_and_closes_selection(cx: &mut TestAppContext) {
+        let window = link_window(cx, "Hello **café**.");
+        let request = Rc::new(RefCell::new(None));
+        window
+            .update(cx, |view, _, cx| {
+                select_hello(view, cx);
+                view.selection.0.borrow_mut().menu = Some(gpui::point(px(160.), px(200.)));
+                let request = request.clone();
+                cx.subscribe(&cx.entity(), move |_, _, event: &ResponseRequest, _| {
+                    if let ResponseRequest::AskBtw { text } = event {
+                        *request.borrow_mut() = Some(text.clone());
+                    }
+                })
+                .detach();
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("selection-ask-btw").is_none());
+        window
+            .update(visual, |view, _, cx| view.set_btw_enabled(true, cx))
+            .unwrap();
+        visual.refresh().unwrap();
+        let bounds = visual.debug_bounds("selection-ask-btw").unwrap();
+        visual.simulate_click(bounds.center(), Default::default());
+        assert_eq!(request.borrow().as_deref(), Some("Hello"));
+        window
+            .update(visual, |view, _, _| assert!(view.selected_text().is_none()))
+            .unwrap();
     }
     #[gpui::test]
     fn menu_copy_shows_copied_then_closes_the_menu(cx: &mut TestAppContext) {

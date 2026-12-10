@@ -133,6 +133,17 @@ use response_menu::ResponseMenu;
 pub(crate) struct SessionChanged;
 /// The user sent or queued a message; a preview tab holding it becomes permanent.
 pub(crate) struct UserSubmitted;
+pub(crate) enum ComposerNavigation {
+    JumpNextPending {
+        exclude: i64,
+    },
+    SpawnBackgroundNewChat {
+        cwd: String,
+        worktree_cwd: Option<String>,
+        provider: String,
+        model: Option<String>,
+    },
+}
 pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
 /// The review card asked to open the session's recorded changes.
 pub(crate) struct OpenSessionChanges(pub(crate) crate::review::ReviewTab);
@@ -170,6 +181,7 @@ pub(crate) struct Conversation {
         std::path::PathBuf,
         Entity<crate::transcript::attachments::Photo>,
     >,
+    pasted_text_summaries: std::collections::HashMap<std::path::PathBuf, (usize, usize)>,
     attaching: bool,
     file_drag: bool,
     attachment_error: Option<String>,
@@ -254,8 +266,7 @@ pub(crate) struct Conversation {
     cancel: Arc<AtomicBool>,
     title_cancel: Option<Arc<AtomicBool>>,
     worktree_name_cancel: Option<Arc<AtomicBool>>,
-    _submission: Subscription,
-    _alternate_submission: Subscription,
+    _submissions: [Subscription; 3],
     response_events: Option<Subscription>,
     response_menu: Option<ResponseMenu>,
     response_request: Option<(usize, monocode_core::response::TransferKind, Instant)>,
@@ -552,8 +563,15 @@ impl Conversation {
         let submission = cx.subscribe(&input, |this, _, _: &input::Submitted, cx| this.send(cx));
         let alternate_submission = cx
             .subscribe(&input, |this, _, _: &input::AlternateSubmitted, cx| {
-                this.send_follow_up(true, cx)
+                if this.busy || this.stopping {
+                    this.send_follow_up(true, cx);
+                } else {
+                    this.send_and_next(cx);
+                }
             });
+        let submission_and_next = cx.subscribe(&input, |this, _, _: &input::SubmittedAndNext, cx| {
+            this.send_and_next(cx);
+        });
         let review =
             cx.new(|_| crate::session_review::SessionReview::new(summary.id, summary.cwd.clone()));
         let review_events = cx.subscribe(&review, |this, review, event, cx| match event {
@@ -647,6 +665,7 @@ impl Conversation {
             attachments: Vec::new(),
             pending_attachments: Vec::new(),
             attachment_photos: Default::default(),
+            pasted_text_summaries: Default::default(),
             attaching: false,
             file_drag: false,
             attachment_error: None,
@@ -727,8 +746,7 @@ impl Conversation {
             cancel: Arc::new(AtomicBool::new(false)),
             title_cancel: None,
             worktree_name_cancel: None,
-            _submission: submission,
-            _alternate_submission: alternate_submission,
+            _submissions: [submission, alternate_submission, submission_and_next],
             response_events: None,
             response_menu: None,
             response_request: None,
@@ -919,18 +937,47 @@ impl Conversation {
     fn send(&mut self, cx: &mut Context<Self>) {
         self.send_follow_up(false, cx);
     }
+    fn send_and_next(&mut self, cx: &mut Context<Self>) {
+        if self.needs_history_restore() {
+            if !self.is_remote() || !self.remote_send_guard(cx) {
+                self.defer_history_action(Self::send_and_next, cx);
+            }
+            return;
+        }
+        let was_has_messages = self.summary.has_messages;
+        if !self.send_follow_up(false, cx) {
+            return;
+        }
+        cx.emit(if was_has_messages {
+            ComposerNavigation::JumpNextPending {
+                exclude: self.summary.id,
+            }
+        } else {
+            ComposerNavigation::SpawnBackgroundNewChat {
+                cwd: self.summary.cwd.clone(),
+                worktree_cwd: self.settings.worktree_cwd.clone(),
+                provider: self.summary.provider.clone(),
+                model: self.model.clone(),
+            }
+        });
+    }
     /// `invert` sends a mid-turn message the opposite way from the follow-up
     /// preference: queued when it steers, steering when it queues.
-    fn send_follow_up(&mut self, invert: bool, cx: &mut Context<Self>) {
+    fn send_follow_up(&mut self, invert: bool, cx: &mut Context<Self>) -> bool {
         if self.is_remote() && self.remote_send_guard(cx) {
-            return;
+            return false;
         }
         if self.needs_history_restore() {
-            self.defer_history_action(move |this, cx| this.send_follow_up(invert, cx), cx);
-            return;
+            self.defer_history_action(
+                move |this, cx| {
+                    this.send_follow_up(invert, cx);
+                },
+                cx,
+            );
+            return false;
         }
         if self.submit_edited(cx) {
-            return;
+            return false;
         }
         let provider_command = self
             .completion
@@ -940,14 +987,14 @@ impl Conversation {
             // A provider runs a command only from plain text: with files it starts an ordinary turn.
             self.status = crate::i18n::t("Remove the attachments to run this command.");
             cx.notify();
-            return;
+            return false;
         }
         if !provider_command && self.handle_local_command(cx) {
-            return;
+            return false;
         }
         if self.settings.mono.is_some() {
             if self.attaching || self.input.read(cx).is_composing() {
-                return;
+                return false;
             }
             let text = self
                 .input
@@ -957,20 +1004,21 @@ impl Conversation {
             if !text.trim().is_empty() || !attachments.is_empty() {
                 cx.emit(mono::Submitted { text, attachments });
                 cx.notify();
+                return true;
             }
-            return;
+            return false;
         }
         if self.settings.worktree_removed {
             self.status = "Select a branch or worktree to continue this conversation.".into();
             cx.notify();
-            return;
+            return false;
         }
         if !self.loaded || (self.preparing_worktree && !self.busy && !self.stopping) {
-            return;
+            return false;
         }
         if self.draft_active(cx) {
             self.save_message_draft(cx);
-            return;
+            return false;
         }
         if !provider_command
             && !self.folder_selected
@@ -981,17 +1029,17 @@ impl Conversation {
             .is_some()
         {
             self.request_folder(cx);
-            return;
+            return false;
         }
         if self.attaching
             || (!provider_command
                 && !self.input.read(cx).has_message_text()
                 && self.attachments.is_empty())
         {
-            return;
+            return false;
         }
         if self.input.read(cx).is_composing() {
-            return;
+            return false;
         }
         let raw = self
             .input
@@ -1007,7 +1055,7 @@ impl Conversation {
             self.consume_mode_command(raw, cx)
         };
         if prompt.trim().is_empty() && self.attachments.is_empty() {
-            return;
+            return false;
         }
         self.completion
             .update(cx, |completion, cx| completion.dismiss(cx));
@@ -1047,16 +1095,18 @@ impl Conversation {
             if mode.is_some() {
                 self.clear_submitted_mode(cx);
             }
-            return;
+            return true;
         }
         self.planning_orchestration = self.settings.orchestrator;
         self.orchestration_plan = None;
         self.orchestration_error = None;
         cx.emit(UserSubmitted);
+        let generation = self.submission_generation;
         self.launch_prompt(prompt, cx);
         if self.busy && mode.is_some() {
             self.clear_submitted_mode(cx);
         }
+        self.submission_generation != generation
     }
     /// A message sent now joins the follow-ups instead of starting a turn.
     fn sends_as_follow_up(&self) -> bool {
@@ -1650,6 +1700,7 @@ impl Conversation {
 
 impl EventEmitter<SessionChanged> for Conversation {}
 impl EventEmitter<UserSubmitted> for Conversation {}
+impl EventEmitter<ComposerNavigation> for Conversation {}
 impl EventEmitter<ChooseFolder> for Conversation {}
 impl EventEmitter<OpenSessionChanges> for Conversation {}
 impl EventEmitter<OpenPaseoAgent> for Conversation {}
@@ -1919,6 +1970,16 @@ impl Conversation {
                 self.remote_plan_request(id, text, *build, cx)
             }
             ResponseRequest::QuoteSelection { text } => self.mono_quote(text, window, cx),
+            ResponseRequest::AskBtw { text } => {
+                let mut quoted = String::new();
+                for line in text.lines() {
+                    quoted.push_str("> ");
+                    quoted.push_str(line);
+                    quoted.push('\n');
+                }
+                quoted.push('\n');
+                self.open_btw(quoted, true, cx);
+            }
             ResponseRequest::EditLastTurn { turn } => self.begin_edit_last_turn(*turn, window, cx),
             ResponseRequest::PaseoRewind {
                 turn,
