@@ -516,7 +516,7 @@ impl Conversation {
                     .child(t("Archive finished"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_paseo_panel(cx);
-                        cx.emit(ArchiveSubagentsRequest { remote_agent_ids: remote_agent_ids.clone() });
+                        cx.emit(ArchiveSubagentsRequest { targets: remote_agent_ids.iter().cloned().map(|agent_id| crate::conversation::ArchiveSubagentTarget { server_id: None, agent_id }).collect() });
                     })))
             })
             .when(counts.archived > 0 && counts.active > 0, |d| {

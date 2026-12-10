@@ -49,7 +49,7 @@ use crate::{
 pub(crate) use accounts::UsageResumed;
 pub(crate) use find::{OpenGlobalSearch, bind_find_keys};
 pub(crate) use paseo_descendants::{CrossHostChild, DescendantsChanged, OpenPaseoAgent};
-pub(crate) use shell_events::{ArchiveSubagentsRequest, FanOutPrompt, ForkContextSeed, ForkSessionRequest};
+pub(crate) use shell_events::{ArchiveSubagentTarget, ArchiveSubagentsRequest, FanOutPrompt, ForkContextSeed, ForkSessionRequest};
 use gpui::{
     AnyElement, Context, CursorStyle, Entity, EventEmitter, Focusable, MouseButton, Role,
     SharedString, StyleRefinement, Subscription, Window, canvas, div, prelude::*, px,

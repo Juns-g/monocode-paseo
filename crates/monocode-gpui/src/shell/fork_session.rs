@@ -68,7 +68,7 @@ impl Shell {
         req: ArchiveSubagentsRequest,
         cx: &mut Context<Self>,
     ) {
-        if req.remote_agent_ids.is_empty() {
+        if req.targets.is_empty() {
             return;
         }
         let Some(project) = self.session_summaries.get(&source).and_then(|s| parse_remote_path(&s.cwd)) else {
@@ -76,7 +76,7 @@ impl Shell {
         };
         let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
-            archive_session_ids(&*locked(&store)?, &project.environment_id, &req.remote_agent_ids)
+            archive_session_ids(&*locked(&store)?, &project.environment_id, &req.targets.iter().map(|t| t.agent_id.clone()).collect::<Vec<_>>())
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;

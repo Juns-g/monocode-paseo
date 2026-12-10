@@ -5,10 +5,14 @@ use std::path::PathBuf;
 pub(crate) struct FanOutPrompt {
     pub(crate) source_session_id: i64,
     pub(crate) cwd: String,
+    pub(crate) source_workspace_id: Option<String>,
+    pub(crate) source_worktree_cwd: Option<String>,
+    pub(crate) replace_source_with_first: bool,
     pub(crate) prompt: String,
     pub(crate) attachments: Vec<PathBuf>,
     pub(crate) targets: Vec<crate::pickers::FanOutTarget>,
     pub(crate) per_model_worktree: bool,
+    pub(crate) fork_context: Option<ForkContextSeed>,
 }
 
 /// Seed payload attached to a newly forked session (non-destructive).
@@ -33,8 +37,14 @@ pub(crate) struct ForkSessionRequest {
     pub(crate) seed: ForkContextSeed,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArchiveSubagentTarget {
+    pub(crate) server_id: Option<String>,
+    pub(crate) agent_id: String,
+}
+
 /// Sent by the subagent popover "Archive finished" action.
 #[derive(Clone, Debug)]
 pub(crate) struct ArchiveSubagentsRequest {
-    pub(crate) remote_agent_ids: Vec<String>,
+    pub(crate) targets: Vec<ArchiveSubagentTarget>,
 }

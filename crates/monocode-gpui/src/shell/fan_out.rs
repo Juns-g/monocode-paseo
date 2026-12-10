@@ -88,7 +88,7 @@ impl Checkout {
 
 impl Shell {
     pub(super) fn fan_out_prompt(&mut self, req: FanOutPrompt, cx: &mut Context<Self>) {
-        let FanOutPrompt { source_session_id, cwd, prompt, attachments, targets, per_model_worktree } = req;
+        let FanOutPrompt { source_session_id, cwd, prompt, attachments, targets, per_model_worktree, .. } = req;
         if targets.is_empty() {
             return;
         }

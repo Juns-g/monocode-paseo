@@ -465,6 +465,7 @@ fn supported_remote_method(method: &str) -> bool {
             | "paseo.backgroundWork.list"
             | "paseo.backgroundWork.stop"
             | "paseo.forkContext"
+            | "paseo.archiveIfIdle"
             | "paseo.worktrees"
             | "paseo.readImage"
             | "paseo.descendants"
@@ -978,6 +979,7 @@ mod tests {
             "paseo.backgroundWork.list",
             "paseo.backgroundWork.stop",
             "paseo.forkContext",
+            "paseo.archiveIfIdle",
             "paseo.worktrees",
             "paseo.readImage",
             "paseo.descendants",
