@@ -40,13 +40,13 @@ test('prepareSend returns raw base64 images for every supported type and refuses
     ['image/webp',WEBP_BYTES],
     ['image/gif',GIF_BYTES],
   ];
-  assert.deepEqual(s.prepareSend(undefined),{refs:[],images:[]});
-  assert.deepEqual(s.prepareSend([]),{refs:[],images:[]});
+  assert.deepEqual(s.prepareSend(undefined),{refs:[],images:[],textAttachments:[]});
+  assert.deepEqual(s.prepareSend([]),{refs:[],images:[],textAttachments:[]});
   for(const [mimeType,bytes] of samples){
     const id=`11111111-1111-4111-8111-${String(samples.findIndex(x=>x[0]===mimeType)).padStart(12,'0')}`;
     s.upload({id,offset:0,size:bytes.length,data:b64(bytes)});
     const out=s.prepareSend([ref(id,{mimeType,size:bytes.length})]);
-    assert.deepEqual(out,{refs:[ref(id,{mimeType,size:bytes.length})],images:[{data:b64(bytes),mimeType}]});
+    assert.deepEqual(out,{refs:[ref(id,{mimeType,size:bytes.length})],images:[{data:b64(bytes),mimeType}],textAttachments:[]});
     assert.ok(!out.images[0].data.startsWith('data:'));
   }
   s.upload({id:ID,offset:0,size:PNG_BYTES.length,data:b64(PNG_BYTES)});

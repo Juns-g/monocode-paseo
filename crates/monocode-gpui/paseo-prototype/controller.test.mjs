@@ -174,7 +174,7 @@ test('send forwards images, allows image-only text, still rejects empty sends an
   {id:'a',text:'plain',messageId:'plain',activeTurnBehavior:'interrupt'}]);
  await assert.rejects(f.c.dispatch({...base,text:'  ',messageId:'empty'}),/Empty or oversized/);
  await assert.rejects(f.c.dispatch({...base,text:'',messageId:'empty2',images:[]}),/Empty or oversized/);
- await assert.rejects(f.c.dispatch({...base,text:'x',messageId:'bad',images:'nope'}),/Invalid image attachments/);
+ await assert.rejects(f.c.dispatch({...base,text:'x',messageId:'bad',images:'nope'}),/Invalid attachments/);
  f.client.sendAgentMessage=async()=>{throw Error('lost reply');};
  await assert.rejects(f.c.dispatch({...base,text:'',messageId:'lost',images}),/outcome unknown/);
  await assert.rejects(f.c.dispatch({...base,text:'',messageId:'lost',images}),/already used/);f.c.close();
