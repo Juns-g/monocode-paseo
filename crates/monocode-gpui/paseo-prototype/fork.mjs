@@ -6,8 +6,11 @@ export async function buildPaseoForkContext(host,{sessionId,boundaryMessageId,bo
   if(agent.archivedAt)throw Error('Archived Paseo conversations cannot be forked');
   const supportsCursor=features?.agentForkContextCursor!==false;
   let options={};
-  if(boundaryCursor&&supportsCursor){
-    options={boundaryCursor};
+  if(supportsCursor){
+    options={
+      ...(boundaryMessageId?{boundaryMessageId}:{}),
+      ...(boundaryCursor?{boundaryCursor}:{}),
+    };
   }else if(boundaryMessageId){
     options={boundaryMessageId};
   }else if(boundaryCursor){
