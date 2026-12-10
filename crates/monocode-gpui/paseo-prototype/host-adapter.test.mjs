@@ -1010,10 +1010,13 @@ const ATT='33333333-3333-4333-8333-333333333333';
 const PNG=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,1,2,3,4,5]);
 const upload=(host,id=ATT,bytes=PNG)=>host.request('attachments.upload',{id,offset:0,size:bytes.length,data:bytes.toString('base64')});
 const imageRef=(over={})=>({id:ATT,name:'shot.png',mimeType:'image/png',kind:'image',size:PNG.length,...over});
-test('environment.describe advertises attachment upload and read',async()=>{
+const TEXT_ATT='44444444-4444-4444-8444-444444444444';
+const textRef=(size,over={})=>({id:TEXT_ATT,name:'context.txt',mimeType:'text/plain',kind:'text',size,...over});
+test('environment.describe advertises attachment upload, read and Paseo text attachments',async()=>{
   const f=fixture();f.client.listAvailableProviders=async()=>({providers:[{provider:'hermes',available:true}]});
   const {result}=await f.host.request('environment.describe',{});
-  assert.ok(result.capabilities.includes('attachments.upload'));assert.ok(result.capabilities.includes('attachments.read'));f.close();
+  for(const cap of ['attachments.upload','attachments.read','paseo.text-attachments'])assert.ok(result.capabilities.includes(cap));
+  f.close();
 });
 test('uploaded image reaches the daemon once, retries return the receipt, and the transcript keeps a readable attachment',async()=>{
   const f=fixture(),sent=[];await f.host.directory();
@@ -1082,6 +1085,55 @@ test('Paseo >= 0.18.2 hosts stream image attachments via uploadFile only when up
   assert.equal(sent[0].images?.length,1);
   assert.equal(sent[0].attachments,undefined);
   f.close();
+});
+test('text-only and mixed sends forward text attachments and upload only the images',async()=>{
+  const f=fixture(),sent=[],uploads=[];try{
+    const features={uploadedImageAttachments:true};
+    f.client.getLastServerInfoMessage=()=>({serverId:SERVER,features});
+    const uploaded={type:'uploaded_file',id:'u-img',fileName:'shot.png',mimeType:'image/png',size:PNG.length,path:'/paseo/uploads/u-img/shot.png'};
+    f.client.uploadFile=async file=>{uploads.push(file);return {file:uploaded};};
+    f.client.sendAgentMessage=async(id,text,options)=>{sent.push({id,text,...options});};
+    const text='聊天记录 🌍\n';
+    const bytes=Buffer.from(text);
+    const plain=textRef(bytes.length),context={...plain,contextKind:'chat_history'};
+    const attachment={type:'text',mimeType:'text/plain',title:plain.name,text};
+    await upload(f.host,TEXT_ATT,bytes);
+    await upload(f.host);
+    const send=(commandId,attachments)=>f.host.request('commands.dispatch',{type:'send',sessionId:'a',commandId,text:'',attachments});
+    await send('text-only',[plain]);
+    await send('text-with-chunked-image',[imageRef(),context]);
+    features.uploadedImageAttachments=false;
+    await send('text-with-inline-image',[imageRef(),context]);
+    assert.deepEqual(sent.map(({text,images,attachments})=>({text,images,attachments})),[
+      {text:'',images:undefined,attachments:[attachment]},
+      {text:'',images:undefined,attachments:[{...attachment,contextKind:'chat_history'},{...uploaded,role:'image'}]},
+      {text:'',images:[{data:PNG.toString('base64'),mimeType:'image/png'}],attachments:[{...attachment,contextKind:'chat_history'}]},
+    ]);
+    assert.deepEqual(uploads,[{fileName:'shot.png',mimeType:'image/png',bytes:PNG}]);
+    assert.deepEqual(f.host.attachments.forMessage('a','text-with-chunked-image'),[imageRef(),context]);
+    await assert.rejects(f.host.request('attachments.read',{sessionId:'a',id:TEXT_ATT,offset:0}),/Image attachment not found/);
+  }finally{f.close();}
+});
+test('text attachments enforce UTF-8, MIME type, both size limits and the steer guard',async()=>{
+  const f=fixture();try{
+    const tooBig=2*1024*1024+1;
+    const send=(commandId,attachments,over={})=>f.host.command({type:'send',sessionId:'a',commandId,text:'x',attachments,...over});
+    await upload(f.host,TEXT_ATT,Buffer.from([0xc3,0x28]));
+    await assert.rejects(send('bad-utf8',[textRef(2)]),/UTF-8/);
+    await assert.rejects(send('bad-mime',[textRef(2,{mimeType:'text/html'})]),/纯文本附件/);
+    await assert.rejects(send('too-big',[textRef(tooBig)]),/2 MB/);
+    const large=Buffer.alloc(tooBig-1,0x61),chunkSize=512*1024;
+    for(let offset=0;offset<large.length;offset+=chunkSize){
+      const data=large.subarray(offset,offset+chunkSize).toString('base64');
+      await f.host.request('attachments.upload',{id:ATT,offset,size:large.length,data});
+    }
+    const ref=textRef(large.length,{id:ATT});
+    assert.equal(f.host.attachments.prepareSend([ref]).textAttachments[0].text.length,large.length);
+    await assert.rejects(send('too-big-total',Array(11).fill(ref)),/20 MB/);
+    f.a.activeTurn={turnId:'t'};f.a.status='running';
+    await assert.rejects(send('no-text-attachment-steer',[ref],{activeTurnBehavior:'steer',runId:'t'}),/仅支持纯文本.*附件/);
+    assert.equal(f.events.sends,0);
+  }finally{f.close();}
 });
 test('Paseo 0.18.1 normal send and new-chat create+send immediately observe running status and user_message without vanishing',async()=>{
   const f=fixture();
@@ -2630,6 +2682,129 @@ test('side question RPC forwards only the selected agent, job, question and exch
     for(const op of ['get','cancel'])
       await assert.rejects(f.host.request('paseo.sideQuestion.'+op,{...p,jobId:0}),/Invalid side question/);
     assert.equal(calls.length,3);assert.equal(f.events.sends,0);assert.equal(f.events.cancels,0);
+  }finally{f.close();}
+});
+
+test('background work RPCs gate host capabilities, validate the target and forward the exact stop token',async()=>{
+  const f=fixture(),calls=[];try{
+    const features={agentBackgroundWork:false,agentBackgroundWorkStop:false};
+    let serverId=SERVER;
+    f.client.getLastServerInfoMessage=()=>({serverId,features});
+    f.client.listAvailableProviders=async()=>({providers:[]});
+    const work={id:'work',kind:'shell',description:'Worker',startedAt:f.a.updatedAt,canStop:true,stopToken:'opaque'};
+    f.client.listAgentBackgroundWork=async id=>{calls.push(['list',id]);return [work];};
+    f.client.stopAgentBackgroundWork=async(...args)=>{calls.push(['stop',...args]);};
+    const caps=async()=>(await f.host.request('environment.describe',{})).result.capabilities.filter(cap=>cap.startsWith('paseo.backgroundWork'));
+    const params={sessionId:'a',agentId:'other',id:work.id,stopToken:work.stopToken};
+    const list=()=>f.host.request('paseo.backgroundWork.list',params);
+    const stop=(over={})=>f.host.request('paseo.backgroundWork.stop',{...params,...over});
+    assert.deepEqual(await caps(),[]);
+    await assert.rejects(list(),/Update the host/);
+    await assert.rejects(stop(),/Update the host/);
+    features.agentBackgroundWork=true;
+    assert.deepEqual(await caps(),['paseo.backgroundWork']);
+    assert.deepEqual((await list()).result,{items:[{...work,command:null,canStop:false,stopToken:null}]});
+    features.agentBackgroundWorkStop=true;
+    assert.deepEqual(await caps(),['paseo.backgroundWork','paseo.backgroundWork.stop']);
+    assert.deepEqual((await list()).result,{items:[{...work,command:null}]});
+    await assert.rejects(stop({id:' '}),/Invalid background work/);
+    await assert.rejects(stop({stopToken:0}),/Invalid background work/);
+    await assert.rejects(stop({sessionId:'missing'}),/Unknown Paseo agent/);
+    assert.deepEqual((await stop()).result,{ok:true});
+    serverId='different-daemon';
+    await assert.rejects(list(),/identity changed/);
+    await assert.rejects(stop(),/identity changed/);
+    f.host.connected=false;
+    assert.deepEqual(await caps(),[]);
+    assert.deepEqual(calls,[['list','a'],['list','a'],['stop','a',{id:'work',canStop:true,stopToken:'opaque'}]]);
+  }finally{f.close();}
+});
+
+test('background work observations update only their session revision, beat stale lists and release on disconnect or close',async()=>{
+  const f=fixture(),observers=[];let releases=0;try{
+    const features={agentBackgroundWork:false,agentBackgroundWorkStop:true};
+    f.client.getLastServerInfoMessage=()=>({serverId:SERVER,features});
+    f.client.observeAgentBackgroundWork=()=>({
+      subscribe:observer=>observers.push(observer),
+      release:async()=>{releases++;},
+    });
+    const connect=()=>{f.host.connected=false;f.host.connected=true;};
+    connect();
+    assert.equal(observers.length,0);
+    features.agentBackgroundWork=true;
+    connect();
+    f.host.connected=true;
+    assert.equal(observers.length,1);
+    const sync=async revision=>(await f.host.request('sessions.sync',{sessionId:'a',revision})).result;
+    const first=await sync(),{directoryAt,directoryGeneration}=f.host;
+    assert.deepEqual(first.value.session.paseoBackgroundWork,[]);
+    const work={id:'shell-1',kind:'shell',description:null,command:'sleep 5',startedAt:f.a.updatedAt,canStop:true,stopToken:'token'};
+    const push=(agentId,items,observer=observers.at(-1))=>observer.update({type:'agent.background_work.update',payload:{agentId,items}});
+    push('other',[work]);
+    assert.equal((await sync(first.value.revision)).kind,'unchanged');
+
+    let finishList;
+    const listStarted=new Promise(started=>{
+      f.client.listAgentBackgroundWork=()=>new Promise(resolve=>{finishList=resolve;started();});
+    });
+    const list=f.host.request('paseo.backgroundWork.list',{sessionId:'a'});
+    await listStarted;
+    push('a',[{...work,extra:'ignored'}]);
+    finishList([]);
+    assert.deepEqual((await list).result,{items:[work]});
+    const update=await sync(first.value.revision);
+    assert.equal(update.kind,'delta');
+    assert.deepEqual(update.blocks,[]);
+    assert.deepEqual(update.value.session.paseoBackgroundWork,[work]);
+    push('a',[]);
+    const cleared=await sync(update.value.revision);
+    assert.equal(cleared.kind,'delta');
+    assert.deepEqual(cleared.value.session.paseoBackgroundWork,[]);
+    assert.equal(f.host.directoryAt,directoryAt);
+    assert.equal(f.host.directoryGeneration,directoryGeneration);
+
+    connect();
+    assert.equal(releases,1);
+    assert.equal(observers.length,2);
+    push('a',[work],observers[0]);
+    assert.equal((await sync(cleared.value.revision)).kind,'unchanged');
+    f.host.close();
+    assert.equal(releases,2);
+  }finally{f.close();}
+});
+
+test('fork context is read-only for both idle and running agents and forwards only the requested boundaries',async()=>{
+  const f=fixture(),calls=[];try{
+    const features={agentForkContext:false};
+    f.client.getLastServerInfoMessage=()=>({serverId:SERVER,features});
+    f.client.listAvailableProviders=async()=>({providers:[]});
+    const attachment={type:'text',mimeType:'text/plain',contextKind:'chat_history',text:'Conversation'};
+    const boundaryCursor={epoch:'timeline',seq:0};
+    const payload={attachment,itemCount:3};
+    f.client.buildAgentForkContext=async(id,boundary)=>{calls.push([id,boundary]);return {...payload,...boundary};};
+    const fork=(over={})=>f.host.request('paseo.forkContext',{sessionId:'a',agentId:'other',...over});
+    const advertised=async()=>(await f.host.request('environment.describe',{})).result.capabilities.includes('paseo.fork');
+    assert.equal(await advertised(),false);
+    await assert.rejects(fork(),/Update the host/);
+    features.agentForkContext=true;
+    assert.equal(await advertised(),true);
+    assert.deepEqual((await fork()).result,{title:null,text:attachment.text,itemCount:3,boundaryMessageId:null,boundaryCursor:null});
+
+    f.a.status='running';f.a.activeTurn={turnId:'turn'};
+    attachment.title='Fork of conversation';
+    assert.deepEqual((await fork({boundaryMessageId:'msg',boundaryCursor})).result,{
+      title:attachment.title,text:attachment.text,itemCount:3,boundaryMessageId:'msg',boundaryCursor,
+    });
+    payload.attachment=null;
+    await assert.rejects(fork({boundaryCursor}),/no fork context/);
+    f.a.archivedAt=f.a.updatedAt;
+    await assert.rejects(fork(),/Archived Paseo/);
+    await assert.rejects(fork({sessionId:'missing'}),/Unknown Paseo agent/);
+    f.host.connected=false;
+    assert.equal(await advertised(),false);
+    await assert.rejects(fork(),/disconnected/);
+    assert.deepEqual(calls,[['a',{}],['a',{boundaryMessageId:'msg',boundaryCursor}],['a',{boundaryCursor}]]);
+    assert.deepEqual(f.events,{sends:0,cancels:0,writes:[]});
   }finally{f.close();}
 });
 

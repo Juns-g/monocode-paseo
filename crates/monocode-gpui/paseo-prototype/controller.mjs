@@ -1,5 +1,6 @@
 // One selected daemon-owned agent. No local session store, provider launch or retry outbox.
 export const PAGE = 100;
+export const STEER_ATTACHMENTS_ERROR='Paseo 追问（steer）仅支持纯文本，请等待当前轮次完成后发送附件。';
 export function isBusy(agent) { return !agent || !['idle','closed','error'].includes(agent.status) || agent.providerUnavailable || !!agent.activeTurn || !!agent.pendingPermissions?.length; }
 export function canArchiveWorkspace(w) {
   const git=w?.gitRuntime,diff=w?.diffStat;
@@ -161,6 +162,7 @@ export class Controller {
       const behavior=c.activeTurnBehavior??'interrupt';
       if(!['interrupt','steer','queue'].includes(behavior))throw Error('Unsupported send behavior');
       if(behavior==='steer'){
+        if(c.images?.length||c.attachments?.length)throw Error(STEER_ATTACHMENTS_ERROR);
         if(!c.turnId)throw Error('Steer requires an observed turn');
         if(!found.agent.activeTurn)return {deferred:true};
         if(found.agent.activeTurn.turnId!==c.turnId)throw Error('Turn changed; steer refused.');
@@ -172,7 +174,7 @@ export class Controller {
       if(!c.acknowledgeRace)throw Error('Paseo has no atomic idle-only send; explicit concurrent-send risk acknowledgement required.');
       const images=c.images??[];
       const attachments=c.attachments??[];
-      if(!Array.isArray(images)||!Array.isArray(attachments))throw Error('Invalid image attachments');
+      if(!Array.isArray(images)||!Array.isArray(attachments))throw Error('Invalid attachments');
       if((!c.text?.trim() && images.length===0 && attachments.length===0) || (c.text?.length??0)>65536)throw Error('Empty or oversized message');
       if(this.seen.has(c.messageId))throw Error('Send attempt already used; inspect history before explicitly trying a new message.');
       this.seen.add(c.messageId);if(this.seen.size>1000)this.seen.delete(this.seen.values().next().value);

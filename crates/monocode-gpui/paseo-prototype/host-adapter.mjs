@@ -3,12 +3,14 @@ import {deriveAgentStateBucket} from 'paseo-source/packages/protocol/src/agent-s
 import {createHash} from 'node:crypto';
 import {readFileSync,writeFileSync,renameSync,mkdirSync,realpathSync,statSync} from 'node:fs';
 import {join,isAbsolute,resolve,dirname,basename} from 'node:path';
-import {Controller,boundedEntries,joinEntries} from './controller.mjs';
+import {Controller,STEER_ATTACHMENTS_ERROR,boundedEntries,joinEntries} from './controller.mjs';
 import {parseQuestionFormQuestions} from 'paseo-source/packages/app/src/components/question-form-card-core.ts';
 import {fullAccessMode,nativeModel,nativeSettings,configuration} from './configuration.mjs';
 import {SyncTransfers} from '../../../host/sync-transfer.ts';
 import {PaseoUsageTracker} from './usage.mjs';
 import {AttachmentStore} from './attachments.mjs';
+import {PaseoBackgroundWork} from './background-work.mjs';
+import {buildPaseoForkContext} from './fork.mjs';
 import {normalizePosixPath,validateWorktreeSpec,listProjectWorktrees,verifyExistingWorktreeCwd} from './worktrees.mjs';
 import {supportedRewindModes,extractUserMessageId,rewindPaseoAgent} from './rewind.mjs';
 import {queryDescendants} from './descendants.mjs';
@@ -20,7 +22,7 @@ const CLEAR_ATTENTION_TIMEOUT_MS=5000; // The daemon can swallow a failed resume
 export const LOCAL_FS_CAPABILITIES=['files.read','files.list','files.index','files.search','files.searchContent','diff','git.branches','git.worktrees',
   'git.index','git.fileDiff','workspace.run'];
 export const BASE_CAPABILITIES=['sessions','approvals','questions','paseo.preserve-prose','paseo.configure','paseo.steer','paseo.project-icons','paseo.workspaces','paseo.worktrees','paseo.history-pages','sessions.no-delete','sessions.list-revision',
-  'attachments.upload','attachments.read','paseo.read-image','paseo.descendants','paseo.usage','paseo.rewind','paseo.nextInput'];
+  'attachments.upload','attachments.read','paseo.text-attachments','paseo.read-image','paseo.descendants','paseo.usage','paseo.rewind','paseo.nextInput'];
 export const CAPABILITIES=[...BASE_CAPABILITIES,'paseo.hosts',...LOCAL_FS_CAPABILITIES];
 const MAX_READ_IMAGE_BYTES=20*1024*1024;
 const MAX_READ_IMAGE_CHUNK=3*1024*1024;
@@ -269,19 +271,37 @@ export class PaseoHost {
     try{for(const [id,at] of JSON.parse(readFileSync(this.seenPath,'utf8')))if(typeof id==='string'&&Number.isFinite(at))this.seen.set(id,at);}catch{}
     this.transfers=new SyncTransfers();
     this.attachments=new AttachmentStore(directory);
+    this.backgroundWork=new PaseoBackgroundWork(this,id=>{
+      const h=this.histories.get(id);
+      if(h){h.dirty=true;h.generation++;}
+    });
     this.timelineBreaker=new TimelineBreaker(directory,options.timelineBreaker);
     this.timelineAttempts=new Map();
     this.timelineEpochSeq=0;
     this.closed=false;
     this.usage=new PaseoUsageTracker();
-    this.directoryAt=0;this.directoryRequests=0;this.directoryGeneration=0;this.statusSeq=0;this.mutationSeq=0;this.agentMutations=new Map();this.historyWork=new Map();this.connected=false;this.revision=Date.now();this.catalogs=new Map();this.icons=new Map();
+    this.directoryAt=0;this.directoryRequests=0;this.directoryGeneration=0;this.statusSeq=0;this.mutationSeq=0;this.agentMutations=new Map();this.historyWork=new Map();this._connected=false;this.revision=Date.now();this.catalogs=new Map();this.icons=new Map();
     this.pathCache=new Map();this.repoRootCache=new Map();this.imageCache=new Map();
+  }
+  get connected(){return this._connected;}
+  set connected(connected){
+    if(this.closed||this._connected===connected)return;
+    this._connected=connected;
+    if(!connected){this.backgroundWork.close();return;}
+    const observed=this.client.getLastServerInfoMessage()?.serverId;
+    if(observed&&(!this.serverId||observed===this.serverId))this.backgroundWork.observe();
   }
   sideQuestions(){return this.connected&&this.client.getLastServerInfoMessage()?.features?.agentSideQuestions===true;}
   capabilities(){
     const caps=[...(this.isRemoteHost?BASE_CAPABILITIES:CAPABILITIES)];
     if(typeof this.client.listCommands==='function')caps.push('paseo.commands');
     if(this.sideQuestions())caps.push('paseo.sideQuestions');
+    const features=this.connected?this.client.getLastServerInfoMessage()?.features:null;
+    if(features?.agentBackgroundWork===true){
+      caps.push('paseo.backgroundWork');
+      if(features.agentBackgroundWorkStop===true)caps.push('paseo.backgroundWork.stop');
+    }
+    if(features?.agentForkContext===true)caps.push('paseo.fork');
     return caps;
   }
   comparePath(path){return this.isRemoteHost?normalizePosixPath(path):canonicalPath(path);}
@@ -613,6 +633,8 @@ export class PaseoHost {
       paseoSideQuestions:sideQuestionsOffered(entry.agent),
       paseoRewindModes:supportedRewindModes(entry.agent,this.client.getLastServerInfoMessage()),
       historyWindow:{epoch:page.epoch,before:!tripped&&h.page?.hasOlder&&h.entries.length?h.entries[0].seqStart:null}};
+    const backgroundWork=this.backgroundWork.items(id);
+    if(backgroundWork)session.paseoBackgroundWork=backgroundWork;
     if(entry.agent.sessionMetrics?.length)session.paseoSessionMetrics=projectMetrics(entry.agent.sessionMetrics);
     const nextInput=s.status==='running'?null:nextInputToken(h.entries,id);
     if(nextInput)session.paseoNextInput={token:nextInput};
@@ -644,7 +666,8 @@ export class PaseoHost {
       this.histories.delete(id);this.histories.set(id,h);
       const updatedAt=entry.agent.updatedAt??null;
       const tripped=this.timelineBreaker.state(id,updatedAt,'tail');
-      const agentChanged=JSON.stringify(h.agent)!==JSON.stringify(entry.agent)||h.snapshot?.session.title!==summary(entry,entry.projectId).title;
+      const agentChanged=JSON.stringify(h.agent)!==JSON.stringify(entry.agent)||h.snapshot?.session.title!==summary(entry,entry.projectId).title
+        ||h.snapshot?.session.paseoBackgroundWork!==this.backgroundWork.items(id);
       if(tripped){
         if(h.subscription){h.subscription();h.subscription=null;}
         h.dirty=true;
@@ -977,16 +1000,16 @@ export class PaseoHost {
         }
       }else if(c.type==='send'){
         if(c.intent||c.draftBlockId||c.planBlockId)throw Error('此适配层暂不支持计划或草稿；请在 Paseo 发送。');
-        if(c.activeTurnBehavior==='steer'&&c.attachments?.length)throw Error('Paseo 追问（steer）仅支持纯文本，请等待当前轮次完成后发送图片。');
-        const {refs,images}=this.attachments.prepareSend(c.attachments);
+        if(c.activeTurnBehavior==='steer'&&c.attachments?.length)throw Error(STEER_ATTACHMENTS_ERROR);
+        const {refs,images,textAttachments}=this.attachments.prepareSend(c.attachments);
         // Bound before dispatch: the canonical timeline can echo the message before the send call returns.
         this.attachments.bindToMessage(agent.id,c.commandId,refs);
         const features=this.client.getLastServerInfoMessage()?.features;
-        const useChunkedImageUpload=refs.length>0
+        const useChunkedImageUpload=images.length>0
           &&typeof this.client.uploadFile==='function'
           &&features?.uploadedImageAttachments===true;
         const uploadedAttachments=useChunkedImageUpload
-          ?await this.attachments.uploadToPaseo(this.client,refs)
+          ?await this.attachments.uploadToPaseo(this.client,refs.filter(ref=>ref.kind==='image'))
           :[];
         if(useChunkedImageUpload)this.identity();
         const result=await control.dispatch({
@@ -995,7 +1018,7 @@ export class PaseoHost {
           messageId:c.commandId,
           text:c.text??'',
           images:useChunkedImageUpload?[]:images,
-          attachments:uploadedAttachments,
+          attachments:[...textAttachments,...uploadedAttachments],
           acknowledgeRace:true,
           activeTurnBehavior:c.activeTurnBehavior,
           turnId:c.runId,
@@ -1088,6 +1111,9 @@ export class PaseoHost {
     if(method==='paseo.worktrees')return {result:await listProjectWorktrees(this,p)};
     if(method==='paseo.usage')return {result:await this.usage.get(this.client,p)};
     if(method==='paseo.rewind')return {result:await rewindPaseoAgent(this,p)};
+    if(method==='paseo.backgroundWork.list')return {result:await this.backgroundWork.list(p)};
+    if(method==='paseo.backgroundWork.stop')return {result:await this.backgroundWork.stop(p)};
+    if(method==='paseo.forkContext')return {result:await buildPaseoForkContext(this,p)};
     if(['paseo.sideQuestion.start','paseo.sideQuestion.get','paseo.sideQuestion.cancel'].includes(method)){
       if(!this.sideQuestions())throw Error('Update the host to ask side questions.');
       if(typeof p?.sessionId!=='string'||!p.sessionId.trim())throw Error('Invalid side question session');
@@ -1362,5 +1388,5 @@ export class PaseoHost {
     if(['files.read','files.list','files.index','files.search','files.searchContent','git.diff','git.branches','git.worktrees','git.index','git.fileDiff'].includes(method)){this.prepareFiles(p);return null;}
     throw Error('此操作暂不支持，请在 Paseo 完成。');
   }
-  close(){this.closed=true;this.usage.close();this.imageCache.clear();for(const h of this.histories.values()){h.subscription?.();h.subscription=null;}this.client.close();}
+  close(){this.closed=true;this.backgroundWork.close();this.usage.close();this.imageCache.clear();for(const h of this.histories.values()){h.subscription?.();h.subscription=null;}this.client.close();}
 }
