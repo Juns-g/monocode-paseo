@@ -421,7 +421,7 @@ export class PaseoHost {
     const started=++this.directoryRequests;
     const generation=this.directoryGeneration,statusStart=this.statusSeq;
     this.directoryWork=(async()=>{
-      const entries=new Map(),projects=new Map();let cursor;const seen=new Set();
+      const entries=new Map(),projects=new Map();let cursor,olderProject;const seen=new Set();
       const cutoff=this.recentDays?Date.now()-this.recentDays*DAY_MS:null;
       const place=entry=>{
         const cwd=entry.project?.checkout?.cwd;if(!cwd)return;
@@ -433,7 +433,12 @@ export class PaseoHost {
         const page=await this.client.fetchAgentHistory(cutoff==null?{page:{limit:100,...(cursor?{cursor}:{})},filter:{includeArchived:true}}
           :{page:{limit:200,...(cursor?{cursor}:{})},filter:{includeArchived:false},sort:[{key:'updated_at',direction:'desc'}]});
         let older=false;
-        for(const entry of page.entries){if(cutoff!=null&&stamp(entry.agent.updatedAt)<cutoff){older=true;continue;}place(entry);}
+        for(const entry of page.entries){
+          if(cutoff!=null&&stamp(entry.agent.updatedAt)<cutoff){
+            older=true;
+            if(!olderProject&&entry.project?.checkout?.cwd)olderProject=entry.project;
+          }else place(entry);
+        }
         cursor=older?null:page.pageInfo?.nextCursor;
         if(cursor && seen.has(JSON.stringify(cursor)))throw Error('Repeated directory cursor');
         seen.add(JSON.stringify(cursor));
@@ -496,6 +501,19 @@ export class PaseoHost {
       }
       const liveProjects=new Set([...entries.values()].map(e=>e.projectId));
       for(const id of projects.keys())if(!liveProjects.has(id))projects.delete(id);
+      // Keep a project available for creation without reintroducing out-of-window sessions.
+      if(deferWorkspaces&&!projects.size){
+        if(olderProject){
+          const cwd=olderProject.checkout.cwd,id=`paseo:${cwd}`;
+          projects.set(id,{id,cwd,name:olderProject.projectName});
+        }else{
+          const inventory=await this.client.listProjects();
+          this.identity();
+          for(const {projectRootPath:cwd,projectDisplayName:name} of inventory.projects){
+            const id=`paseo:${cwd}`;projects.set(id,{id,cwd,name});
+          }
+        }
+      }
       // Discard snapshots that started before a local mutation so stale rows
       // never mutate statuses/seen or overwrite confirmed in-memory patches.
       if(this.directoryGeneration!==generation){this.directoryAt=0;return;}

@@ -2384,6 +2384,35 @@ test('windowed remote directory sorts newest-first, excludes archived, stops at 
   }finally{rf.close();}
 });
 
+test('remote project remains open for new sessions when the recent window is empty',async()=>{
+  const rf=remoteFixture('srv-dormant');
+  try{
+    rf.host.recentDays=7;
+    rf.a.updatedAt=new Date(Date.now()-8*86400000).toISOString();
+    let pages=0;
+    rf.client.fetchAgentHistory=async()=>{pages++;return {entries:[rf.e],pageInfo:{nextCursor:'older'}};};
+    const list=async params=>(await rf.host.request('projects.list',params)).result;
+    assert.deepEqual(await list({}),[]);
+    const [project]=await list({includeAll:true,includeIcons:true});
+    assert.equal(project.cwd,REMOTE_CWD);
+    assert.equal(pages,1);
+    assert.deepEqual((await rf.host.request('sessions.list',{projectId:project.id})).result,[]);
+    rf.client.createWorkspace=async({source})=>{
+      assert.deepEqual(source,{kind:'directory',path:REMOTE_CWD});
+      return {workspace:{id:'new-workspace'}};
+    };
+    rf.client.createAgent=async({agentId,workspaceId,config})=>({...rf.a,id:agentId,workspaceId,cwd:config.cwd});
+    const created=(await rf.host.request('commands.dispatch',{type:'create',commandId:'dormant-create',
+      projectId:project.id,harness:'codex',model:'codex:gpt-5.4'})).result;
+    assert.equal(created.paseoCreated,true);
+
+    rf.client.fetchAgentHistory=async()=>({entries:[],pageInfo:{}});
+    rf.client.listProjects=async()=>({projects:[{projectRootPath:'/idle',projectDisplayName:'Idle'}]});
+    await rf.host.directory(true);
+    assert.deepEqual((await list({includeAll:true})).map(p=>[p.cwd,p.name]),[['/idle','Idle']]);
+  }finally{rf.close();}
+});
+
 test('windowed remote directory serves a stale snapshot immediately and triggers exactly one background refresh',async()=>{
   const rf=remoteFixture('srv-swr');
   try{
