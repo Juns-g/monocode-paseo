@@ -3705,7 +3705,7 @@ mod tests {
                 &host_b_proj,
                 &[
                     serde_json::json!({"id":"ai-main","title":"Main Task","harness":"codex"}),
-                    serde_json::json!({"id":"ai-sub","title":"Sub Research","harness":"codex"}),
+                    serde_json::json!({"id":"ai-sub","title":"Sub Research","harness":"claude"}),
                 ],
             )
             .unwrap();
@@ -3783,6 +3783,13 @@ mod tests {
         visual.run_until_parked();
         visual.refresh().unwrap();
 
+        let provider_selector: &'static str =
+            Box::leak(format!("sidebar-child-provider-{ai_sub}").into_boxed_str());
+        assert!(
+            visual.debug_bounds(provider_selector).is_some(),
+            "expanded subagent row shows its harness icon"
+        );
+
         window
             .read_with(visual, |shell, cx| {
                 assert!(shell.sidebar_list.rows.iter().any(|row| matches!(
@@ -3793,7 +3800,8 @@ mod tests {
             })
             .unwrap();
 
-        // Clicking parent origin badge jumps straight to Mac parent conversation.
+        // Clicking parent origin badge jumps straight to Mac parent conversation
+        // without adding an unlisted project space or switching workspace.project.
         let badge_selector: &'static str =
             Box::leak(format!("sidebar-subagent-parent-{ai_sub}").into_boxed_str());
         let badge_bounds = visual.debug_bounds(badge_selector).unwrap();
@@ -3802,6 +3810,8 @@ mod tests {
         window
             .read_with(visual, |shell, _| {
                 assert_eq!(shell.workspace.active, Some(mac_parent));
+                assert_eq!(shell.workspace.project, host_b_proj.key);
+                assert_eq!(shell.workspace.projects, vec![host_b_proj.key.clone()]);
             })
             .unwrap();
 

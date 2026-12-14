@@ -67,9 +67,10 @@ impl Shell {
     ) -> Option<String> {
         let repo = project_repo_name(source_project)?;
         let (visible, all) = self.host_project_candidates(server_id, extra_visible, extra_all);
+        let search_hidden = self.sidebar_aggregate_hosts_enabled() || visible.is_empty();
         visible
             .iter()
-            .chain(all.iter())
+            .chain(search_hidden.then_some(all.iter()).into_iter().flatten())
             .find(|p| {
                 project_repo_name(p)
                     .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&repo))
@@ -191,32 +192,34 @@ impl Shell {
                 .extra
                 .get(crate::paseo_host::PROJECT_SELECTION),
         );
-        let local_env = self.paseo_local_environment();
-        let mut repos: Vec<String> = Vec::new();
-        let mut push_repo = |project_key: &str| {
-            let Some(repo) = project_repo_name(project_key) else {
-                return;
+        if self.sidebar_aggregate_hosts_enabled() {
+            let local_env = self.paseo_local_environment();
+            let mut repos: Vec<String> = Vec::new();
+            let mut push_repo = |project_key: &str| {
+                let Some(repo) = project_repo_name(project_key) else {
+                    return;
+                };
+                if !repos.iter().any(|existing| existing.eq_ignore_ascii_case(&repo)) {
+                    repos.push(repo);
+                }
             };
-            if !repos.iter().any(|existing| existing.eq_ignore_ascii_case(&repo)) {
-                repos.push(repo);
+            for p in &self.workspace.projects {
+                let on_local = local_env.is_none_or(|local| {
+                    monocode_core::remote::parse_remote_path(p)
+                        .is_some_and(|parsed| parsed.environment_id == local)
+                });
+                if on_local {
+                    push_repo(p);
+                }
             }
-        };
-        for p in &self.workspace.projects {
-            let on_local = local_env.is_none_or(|local| {
-                monocode_core::remote::parse_remote_path(p)
+            if local_env.is_none_or(|local| {
+                monocode_core::remote::parse_remote_path(&self.workspace.project)
                     .is_some_and(|parsed| parsed.environment_id == local)
-            });
-            if on_local {
-                push_repo(p);
+            }) {
+                push_repo(&self.workspace.project);
             }
+            selection.mirror_repos = repos;
         }
-        if local_env.is_none_or(|local| {
-            monocode_core::remote::parse_remote_path(&self.workspace.project)
-                .is_some_and(|parsed| parsed.environment_id == local)
-        }) {
-            push_repo(&self.workspace.project);
-        }
-        selection.mirror_repos = repos;
         selection
     }
 
@@ -439,7 +442,9 @@ impl Shell {
     /// matching local visible repo basenames (e.g. first `/ai` conversation appearing on
     /// a connected Devbox for a repo that had no conversations at startup).
     pub(super) fn discover_mirrored_remote_projects(&mut self, cx: &mut Context<Self>) {
-        if !crate::paseo_host::project_ui(&self.workspace.preferences) {
+        if !crate::paseo_host::project_ui(&self.workspace.preferences)
+            || !self.sidebar_aggregate_hosts_enabled()
+        {
             return;
         }
         let Some(local_env) = self.paseo_local_environment().map(str::to_owned) else {
@@ -3206,5 +3211,54 @@ mod tests {
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn non_aggregated_spaces_do_not_auto_mirror_or_resurrect_extra_remote_repo_workspaces(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        window
+            .update(cx, |shell, _, _| {
+                let mac_canal = "remote://srv-mac/Users/demo/work/canal-mono".to_owned();
+                let mac_ai = "remote://srv-mac/Users/demo/work/ai_scope".to_owned();
+                let boe_ai = "remote://srv-boe/remote/code/ai_scope".to_owned();
+                let ai_host_ai = "remote://srv-ai/remote/code/ai_scope".to_owned();
+                let ai_host_canal = "remote://srv-ai/remote/code/canal-mono".to_owned();
+
+                shell.workspace.preferences.extra.insert(
+                    crate::paseo_host::PROJECT_SELECTION.into(),
+                    serde_json::json!({
+                        "defaultNames": [],
+                        "added": [&mac_canal, &mac_ai, &boe_ai, &ai_host_ai]
+                    }),
+                );
+                shell.workspace.preferences.extra.insert(
+                    "paseo_environment".into(),
+                    serde_json::json!("srv-mac"),
+                );
+                shell.workspace.preferences.extra.insert(
+                    PASEO_AGGREGATE_REPO_HOSTS.into(),
+                    serde_json::json!(false),
+                );
+                shell.workspace.preferences.extra.insert(
+                    "paseo_all_projects".into(),
+                    serde_json::json!([&mac_canal, &mac_ai, &boe_ai, &ai_host_ai, &ai_host_canal]),
+                );
+                shell.workspace.projects =
+                    vec![mac_canal.clone(), mac_ai, boe_ai, ai_host_ai.clone()];
+                shell.workspace.project = mac_canal.clone();
+
+                assert!(
+                    shell.paseo_remote_project_selection().mirror_repos.is_empty(),
+                    "non-aggregated mode must not auto-mirror extra remote repos"
+                );
+                assert_eq!(
+                    shell.resolve_project_on_host("srv-ai", Some(&mac_canal), &[], &[]),
+                    Some(ai_host_ai),
+                    "host resolution stays on visible space instead of pulling hidden same-repo checkout"
+                );
+            })
+            .unwrap();
     }
 }

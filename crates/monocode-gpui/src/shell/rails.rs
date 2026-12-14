@@ -138,6 +138,7 @@ pub(super) enum ChildEntry {
 struct CrossHostPreview {
     title: String,
     place: String,
+    provider: String,
     bucket: crate::paseo_host::StatusBucket,
 }
 
@@ -161,7 +162,15 @@ impl Render for CrossHostPreview {
             })
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
                     .text_color(content(0.55))
+                    .when(!self.provider.is_empty(), |d| {
+                        d.child(provider_icon(&self.provider, 12.))
+                            .child(Kind::from_id(&self.provider).label())
+                            .child("·")
+                    })
                     .child(crate::i18n::t(self.bucket.label())),
             )
     }
@@ -622,13 +631,33 @@ impl Shell {
     fn paseo_child_row(
         &self,
         key: impl Into<gpui::ElementId>,
+        mark_selector: String,
         title: String,
+        provider: &str,
         bucket: crate::paseo_host::StatusBucket,
     ) -> gpui::Stateful<gpui::Div> {
         let color = status_bucket_color(bucket);
+        let status_label = crate::i18n::t(bucket.label());
+        let aria = if provider.is_empty() {
+            format!("{title}, {status_label}")
+        } else {
+            format!("{title}, {}, {status_label}", Kind::from_id(provider).label())
+        };
+        let harness_mark = if provider.is_empty() {
+            div()
+                .debug_selector(move || mark_selector)
+                .size(px(13.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("bot", 13.).text_color(content(0.45)))
+        } else {
+            provider_icon(provider, 13.).debug_selector(move || mark_selector)
+        };
         div()
             .id(key)
-            .aria_label(format!("{title}, {}", crate::i18n::t(bucket.label())))
+            .aria_label(aria)
             .role(Role::Button)
             .group("paseo-tree-child")
             .cursor_pointer()
@@ -645,6 +674,7 @@ impl Shell {
                     .border_1().border_color(color)
                     .child(div().m(px(1.)).size(px(5.)).rounded_full().bg(color).opacity(0.32)),
             )
+            .child(harness_mark)
             .child(
                 div().flex_1().min_w_0().truncate().text_size(px(12.))
                     .text_color(content(0.75)).child(title),
@@ -671,8 +701,21 @@ impl Shell {
         let key = format!("sidebar-cross-host-{parent}-{}-{}", target.server_id, target.agent_id);
         let split_key = format!("{key}-split");
         let local = self.rails.virtual_session_ids.get(&(parent, ix)).copied();
+        let provider = if !child.provider.is_empty() {
+            child.provider.clone()
+        } else if let Some(id) = local {
+            self.session_metadata(id, cx).summary.provider.clone()
+        } else {
+            String::new()
+        };
         let anchor = AnchorSlot::default();
-        self.paseo_child_row(gpui::SharedString::from(key.clone()), target.title.clone(), bucket)
+        self.paseo_child_row(
+            gpui::SharedString::from(key.clone()),
+            format!("{key}-provider"),
+            target.title.clone(),
+            &provider,
+            bucket,
+        )
             .debug_selector(move || key)
             .when(!place.is_empty(), |d| {
                 d.child(div().min_w_0().max_w(px(65.)).truncate().text_size(px(10.))
@@ -701,10 +744,12 @@ impl Shell {
                 let title = child.target.title;
                 let place = [child.project, child.host].into_iter()
                     .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                let preview_provider = provider.clone();
                 d.tooltip_show_delay(Duration::from_millis(250))
                     .tooltip(move |_, cx| cx.new(|_| CrossHostPreview {
                         title: title.clone(),
                         place: place.clone(),
+                        provider: preview_provider.clone(),
                         bucket,
                     }).into())
             })
@@ -883,10 +928,17 @@ impl Shell {
         self.sidebar_list.track_anchor(anchor.clone());
         let session = self.session_metadata(id, cx);
         let title = session.display_title();
+        let provider = session.summary.provider.clone();
         let project = &session.summary.cwd;
         let rail = self.rails.started.get(&id).map(|children| Rail::Started(children.clone()));
         let open = self.paseo_rail_open(id);
-        self.paseo_child_row(("sidebar-session", id as usize), title, self.child_status_bucket(id, cx))
+        self.paseo_child_row(
+            ("sidebar-session", id as usize),
+            format!("sidebar-child-provider-{id}"),
+            title,
+            &provider,
+            self.child_status_bucket(id, cx),
+        )
             .debug_selector(move || format!("sidebar-session-{id}"))
             .aria_selected(self.selected_sessions.contains(&id) || self.workspace.active == Some(id))
             .when(self.selected_sessions.contains(&id) || self.workspace.active == Some(id), |d| {

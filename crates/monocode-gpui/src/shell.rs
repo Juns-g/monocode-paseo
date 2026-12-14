@@ -5046,11 +5046,17 @@ impl Shell {
         if self.workspace.active != prev_active || self.workspace.tab_of(id) != prev_tab {
             self.navigation_revision = self.navigation_revision.wrapping_add(1);
         }
-        self.workspace.project = view.read(cx).summary.cwd.clone();
-        self.workspace
-            .project_focus
-            .insert(self.workspace.project.clone(), id);
-        self.workspace.collapsed.remove(&self.workspace.project);
+        let session_cwd = view.read(cx).summary.cwd.clone();
+        if !crate::paseo_host::project_ui(&self.workspace.preferences)
+            || self.workspace.projects.is_empty()
+            || self.workspace.projects.iter().any(|p| p == &session_cwd)
+        {
+            self.workspace.project = session_cwd;
+            self.workspace
+                .project_focus
+                .insert(self.workspace.project.clone(), id);
+            self.workspace.collapsed.remove(&self.workspace.project);
+        }
         view.update(cx, |v, cx| v.load(cx));
         // Refocusing a loaded Paseo row acknowledges its attention; a first
         // open does that itself once history installs.
@@ -5771,7 +5777,6 @@ impl Shell {
                                 .or_default()
                                 .logo = Some(icon_path);
                         }
-                        this.add_paseo_project(&opened.project_key, cx);
                         this.bump_remote_index_epoch(&opened.project_key);
                         let id = opened.session_id;
                         let before = this

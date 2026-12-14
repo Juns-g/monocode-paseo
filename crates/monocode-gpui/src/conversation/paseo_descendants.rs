@@ -35,6 +35,7 @@ impl gpui::EventEmitter<DescendantsChanged> for Conversation {}
 #[derive(Clone, Debug)]
 pub(crate) struct CrossHostChild {
     pub(crate) target: OpenPaseoAgent,
+    pub(crate) provider: String,
     pub(crate) status: String,
     pub(crate) needs_input: bool,
     pub(crate) updated_at: u64,
@@ -522,6 +523,7 @@ impl Conversation {
                     title: node.title.clone(),
                     open_in_split: false,
                 },
+                provider: node.provider.clone(),
                 status: node.status.clone(),
                 needs_input: node.needs_input,
                 updated_at: node.updated_at,
