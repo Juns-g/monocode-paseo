@@ -32,6 +32,16 @@ pub(super) enum Row {
     ClassicFolderNew(String),
     ClassicGap(usize),
     Status(crate::paseo_host::StatusBucket, usize),
+    SubagentsHeader {
+        count: usize,
+        open: bool,
+        alert: Option<(crate::paseo_host::StatusBucket, usize)>,
+    },
+    Subagent {
+        id: i64,
+        first: bool,
+        last: bool,
+    },
     Empty,
 }
 
@@ -49,6 +59,12 @@ fn filtered_paseo_entry(entry: &Entry, excluded: &HashSet<i64>) -> Option<Entry>
 
 pub(super) fn preview_active_header(count: usize) -> AnyElement {
     section_label("Active conversations").child(count.to_string()).into_any()
+}
+
+pub(super) fn preview_subagents_header(count: usize) -> AnyElement {
+    section_label("External subagents")
+        .child(count.to_string())
+        .into_any()
 }
 
 pub(super) struct SidebarList {
@@ -348,9 +364,20 @@ impl Shell {
         let by_status = paseo && self.paseo_group_by_status();
         let mut active = Vec::new();
         let mut status_ids = Vec::new();
+        let mut orphan_subagents = Vec::new();
         let filtered;
         let entries = if paseo {
             let main_only = self.paseo_main_only();
+            let grouped_ids: HashSet<i64> = entries
+                .iter()
+                .flat_map(|entry| match entry {
+                    Entry::Folder { sessions, .. }
+                    | Entry::Pinned { sessions }
+                    | Entry::Reminders { sessions, .. } => sessions.as_slice(),
+                    Entry::Session(_) => &[],
+                })
+                .copied()
+                .collect();
             let mut excluded = children.clone();
             for &id in all_ids {
                 if excluded.contains(&id) {
@@ -358,6 +385,9 @@ impl Shell {
                 }
                 if self.paseo_is_subagent(id) {
                     if main_only {
+                        excluded.insert(id);
+                    } else if !grouped_ids.contains(&id) {
+                        orphan_subagents.push(id);
                         excluded.insert(id);
                     }
                 } else if !by_status && self.paseo_active_first() {
@@ -369,6 +399,43 @@ impl Shell {
                 }
             }
             active.sort_by_key(|&(bucket, _)| bucket);
+            let created_sort = self
+                .workspace
+                .preferences
+                .extra
+                .get("paseo_sort")
+                .and_then(|v| v.as_str())
+                == Some("created");
+            orphan_subagents.sort_by(|a, b| {
+                let rank = |id: &i64| match self.sidebar_status_bucket(*id, cx) {
+                    StatusBucket::NeedsInput => 0u8,
+                    StatusBucket::Failed => 1,
+                    StatusBucket::Working => 2,
+                    StatusBucket::Attention | StatusBucket::Done => 3,
+                };
+                let stamp = |id: &i64| {
+                    if created_sort {
+                        self.remote_details
+                            .get(id)
+                            .and_then(|v| v["createdAt"].as_u64())
+                            .unwrap_or(0)
+                    } else {
+                        self.remote_details
+                            .get(id)
+                            .and_then(|v| v["enteredAt"].as_u64())
+                            .unwrap_or(self.session_metadata(*id, cx).summary.updated_at)
+                    }
+                };
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| stamp(b).cmp(&stamp(a)))
+                    .then_with(|| {
+                        self.session_metadata(*a, cx)
+                            .summary
+                            .title
+                            .cmp(&self.session_metadata(*b, cx).summary.title)
+                    })
+            });
             if by_status {
                 status_ids.extend(all_ids.iter().copied().filter(|id| !excluded.contains(id)));
             }
@@ -380,10 +447,44 @@ impl Shell {
         } else {
             entries
         };
+        let orphan_alert = if orphan_subagents.is_empty() {
+            None
+        } else {
+            let summary = self.child_rail_summary(&orphan_subagents, cx);
+            let top = summary.highest_priority();
+            matches!(
+                top,
+                StatusBucket::NeedsInput | StatusBucket::Failed | StatusBucket::Working
+            )
+            .then(|| (top, summary.top_count()))
+        };
+        let has_main = !active.is_empty() || !entries.is_empty();
+        let subagents_open = !self.paseo_subagents_collapsed_for(has_main);
+        let append_subagents = |rows: &mut Vec<Row>, gap: Option<Row>| {
+            if orphan_subagents.is_empty() {
+                return;
+            }
+            if let Some(gap) = gap {
+                rows.push(gap);
+            }
+            rows.push(Row::SubagentsHeader {
+                count: orphan_subagents.len(),
+                open: subagents_open,
+                alert: orphan_alert,
+            });
+            if subagents_open {
+                let len = orphan_subagents.len();
+                rows.extend(orphan_subagents.iter().enumerate().map(|(ix, id)| Row::Subagent {
+                    id: *id,
+                    first: ix == 0,
+                    last: ix + 1 == len,
+                }));
+            }
+        };
         if by_status {
             let mut rows = vec![Row::Navigation];
             let mut ids = status_ids;
-            let empty = ids.is_empty();
+            let empty = ids.is_empty() && orphan_subagents.is_empty();
             if let Some(entry @ Entry::Pinned { sessions }) = entries
                 .iter()
                 .find(|entry| matches!(entry, Entry::Pinned { .. }))
@@ -481,6 +582,8 @@ impl Shell {
                 });
                 rows.push(Row::Empty);
             }
+            let gap = (rows.len() > 1).then_some(Row::Gap);
+            append_subagents(&mut rows, gap);
             return rows;
         }
         let mut top = Vec::new();
@@ -493,6 +596,15 @@ impl Shell {
         }
         if self.workspace.classic_layout {
             let mut rows = self.build_classic_sidebar_rows_for(&groups, entries, children);
+            if !orphan_subagents.is_empty() && matches!(rows.get(rows.len().saturating_sub(2)), Some(Row::Empty)) {
+                rows.remove(rows.len() - 2);
+            }
+            let trailing_gap = rows.pop();
+            let has_items = rows.len() > 1;
+            append_subagents(&mut rows, has_items.then_some(Row::ClassicGap(6)));
+            if let Some(gap) = trailing_gap {
+                rows.push(gap);
+            }
             rows.splice(1..1, top);
             return rows;
         }
@@ -590,7 +702,7 @@ impl Shell {
             }
             rows.push(Row::Session(*id));
         }
-        if first && (!entries.is_empty() || !has_active) {
+        if first && orphan_subagents.is_empty() && (!entries.is_empty() || !has_active) {
             rows.push(Row::Heading {
                 label: "Sessions",
                 first: true,
@@ -599,6 +711,8 @@ impl Shell {
                 rows.push(Row::Empty);
             }
         }
+        let gap = (rows.len() > 2).then_some(Row::Gap);
+        append_subagents(&mut rows, gap);
         rows
     }
 
@@ -673,6 +787,7 @@ impl Shell {
             if let Some(
                 Row::Session(id)
                 | Row::GroupedSession { id, .. }
+                | Row::Subagent { id, .. }
                 | Row::ClassicGroupMember { id, .. },
             ) = self.sidebar_list.rows.get(ix)
                 && (self.rails.started.contains_key(id)
@@ -721,7 +836,15 @@ impl Shell {
         self.sidebar_list.visible_rows.borrow_mut().push(ix);
         let paseo = crate::paseo_host::project_ui(&self.workspace.preferences);
         let group_header = |row: &Row| {
-            matches!(row, Row::Active(_) | Row::Pinned | Row::Group(_) | Row::Status(..) | Row::Heading { .. })
+            matches!(
+                row,
+                Row::Active(_)
+                    | Row::Pinned
+                    | Row::Group(_)
+                    | Row::Status(..)
+                    | Row::SubagentsHeader { .. }
+                    | Row::Heading { .. }
+            )
         };
         let group_actions = paseo
             && group_header(&row)
@@ -800,6 +923,22 @@ impl Shell {
             }
             Row::ClassicGap(height) => return div().h(px(height as f32)).into_any(),
             Row::Status(bucket, count) => self.paseo_bucket_header(Some(bucket), count, cx),
+            Row::SubagentsHeader { count, open, alert } => {
+                self.paseo_subagents_header(count, open, alert, cx)
+            }
+            Row::Subagent { id, first, last } => {
+                let classic = self.workspace.classic_layout;
+                return div()
+                    .when(classic, |d| d.px(px(6.)))
+                    .when(!classic, |d| d.px_2())
+                    .child(
+                        div()
+                            .ml(px(10.))
+                            .when(first, |d| d.pt_1())
+                            .child(rails::step(last, self.paseo_orphan_subagent_entry(id, cx))),
+                    )
+                    .into_any();
+            }
             Row::Empty => div()
                 .px_2()
                 .py_2()
@@ -859,6 +998,57 @@ impl Shell {
                 this.refresh_paseo_session_visibility(cx);
             }))
             .into_any()
+    }
+
+    fn paseo_subagents_header(
+        &self,
+        count: usize,
+        open: bool,
+        alert: Option<(crate::paseo_host::StatusBucket, usize)>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id("paseo-subagents-group")
+            .debug_selector(|| "paseo-subagents-group".into())
+            .role(Role::Button)
+            .aria_expanded(open)
+            .cursor_pointer()
+            .h(px(28.))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .text_size(px(12.))
+            .text_color(content(0.5))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("{} · {count}", crate::i18n::t("External subagents"))),
+            )
+            .when(!open, |d| {
+                d.when_some(alert, |d, (bucket, top_count)| {
+                    let color = rails::status_bucket_color(bucket);
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.5))
+                            .text_color(color)
+                            .child(div().size(px(6.)).rounded_full().bg(color))
+                            .child(format!("{top_count} {}", crate::i18n::t(bucket.label()))),
+                    )
+                })
+            })
+            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12.))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_paseo_subagents_collapsed(open);
+                this.refresh_paseo_session_visibility(cx);
+            }))
+            .into_any_element()
     }
 
     fn paseo_group_actions(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -2415,7 +2605,7 @@ mod tests {
                         .sidebar_list
                         .rows
                         .iter()
-                        .any(|row| matches!(row, Row::Session(id) if *id == child))
+                        .any(|row| matches!(row, Row::Subagent { id, .. } if *id == child))
                 );
             })
             .unwrap();
@@ -3485,5 +3675,146 @@ mod tests {
         prefs.native_locale = Some("en".into());
         crate::i18n::configure(&prefs);
         assert_eq!(super::sidebar_nav_label("New"), "New");
+    }
+
+    #[gpui::test]
+    fn paseo_cross_host_orphan_subagents_fold_by_default_and_expand_with_parent_jump(
+        cx: &mut TestAppContext,
+    ) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let host_a_proj = store
+            .remember_remote_project(
+                "srv-mac",
+                &serde_json::json!({"id":"p-mac","cwd":"/work/canal"}),
+            )
+            .unwrap();
+        let host_b_proj = store
+            .remember_remote_project(
+                "srv-ai",
+                &serde_json::json!({"id":"p-ai","cwd":"/work/ai_scope"}),
+            )
+            .unwrap();
+        let mac_rows = store
+            .sync_remote_summaries(
+                &host_a_proj,
+                &[serde_json::json!({"id":"mac-parent","title":"Canal Lead","harness":"claude"})],
+            )
+            .unwrap();
+        let ai_rows = store
+            .sync_remote_summaries(
+                &host_b_proj,
+                &[
+                    serde_json::json!({"id":"ai-main","title":"Main Task","harness":"codex"}),
+                    serde_json::json!({"id":"ai-sub","title":"Sub Research","harness":"codex"}),
+                ],
+            )
+            .unwrap();
+        let mac_parent = mac_rows[0].summary.id;
+        let ai_main = ai_rows[0].summary.id;
+        let ai_sub = ai_rows[1].summary.id;
+        let window = paseo_shell(cx, store, &host_b_proj.key, ai_main);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.preferences.extra.insert(
+                    crate::paseo_host::PASEO_HOSTS.into(),
+                    serde_json::json!([
+                        {"serverId": "srv-mac", "enabled": true, "label": "Mac"},
+                        {"serverId": "srv-ai", "enabled": true, "label": "Devbox AI"}
+                    ]),
+                );
+                shell.remote_details.insert(
+                    mac_parent,
+                    serde_json::json!({"paseoAgentId": "mac-parent", "bucket": "done"}),
+                );
+                shell.remote_details.insert(
+                    ai_main,
+                    serde_json::json!({"paseoAgentId": "ai-main", "bucket": "done"}),
+                );
+                shell.remote_details.insert(
+                    ai_sub,
+                    serde_json::json!({
+                        "paseoAgentId": "ai-sub",
+                        "paseoSubagentParentId": "mac-parent",
+                        "paseoSubagentParentServerId": "srv-mac",
+                        "bucket": "running"
+                    }),
+                );
+
+                // Default collapsed in both Focused and Classic layouts and in both project/status groupings.
+                for classic in [false, true] {
+                    shell.workspace.classic_layout = classic;
+                    for grouping in ["project", "status"] {
+                        shell.change_session_filter(&format!("paseo-group:{grouping}"), cx);
+                        let rows = &shell.sidebar_list.rows;
+                        assert!(
+                            !rows.iter().any(|row| matches!(row, Row::Session(id) if *id == ai_sub)),
+                            "orphan subagent must not render as a top-level main session (classic={classic}, grouping={grouping})"
+                        );
+                        assert!(
+                            rows.iter().any(|row| matches!(
+                                row,
+                                Row::SubagentsHeader {
+                                    count: 1,
+                                    open: false,
+                                    alert: Some((crate::paseo_host::StatusBucket::Working, 1))
+                                }
+                            )),
+                            "classic={classic}, grouping={grouping}, rows={rows:?}"
+                        );
+                        assert!(
+                            !rows.iter().any(|row| matches!(row, Row::Subagent { .. })),
+                            "subagent group starts collapsed by default"
+                        );
+                        assert!(!shell.sidebar_navigation_ids(cx).contains(&ai_sub));
+                    }
+                }
+                shell.workspace.classic_layout = false;
+                shell.change_session_filter("paseo-group:project", cx);
+            })
+            .unwrap();
+
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        // Clicking header expands subagents into compact child-rail rows with parent jump pill.
+        let header_bounds = visual.debug_bounds("paseo-subagents-group").unwrap();
+        visual.simulate_click(header_bounds.center(), Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        window
+            .read_with(visual, |shell, cx| {
+                assert!(shell.sidebar_list.rows.iter().any(|row| matches!(
+                    row,
+                    Row::Subagent { id, first: true, last: true } if *id == ai_sub
+                )));
+                assert!(shell.sidebar_navigation_ids(cx).contains(&ai_sub));
+            })
+            .unwrap();
+
+        // Clicking parent origin badge jumps straight to Mac parent conversation.
+        let badge_selector: &'static str =
+            Box::leak(format!("sidebar-subagent-parent-{ai_sub}").into_boxed_str());
+        let badge_bounds = visual.debug_bounds(badge_selector).unwrap();
+        visual.simulate_click(badge_bounds.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert_eq!(shell.workspace.active, Some(mac_parent));
+            })
+            .unwrap();
+
+        // Re-open host_b_proj and confirm Main-only completely hides the section.
+        window
+            .update(visual, |shell, w, cx| {
+                shell.activate_session(ai_main, w, cx);
+                shell.change_session_filter("paseo-main-only", cx);
+                assert!(!shell.sidebar_list.rows.iter().any(|row| matches!(
+                    row,
+                    Row::SubagentsHeader { .. } | Row::Subagent { .. }
+                )));
+            })
+            .unwrap();
     }
 }

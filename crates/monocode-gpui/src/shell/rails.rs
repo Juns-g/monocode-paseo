@@ -167,6 +167,45 @@ impl Render for CrossHostPreview {
     }
 }
 
+struct ParentJumpTooltip(String);
+
+impl Render for ParentJumpTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(content(0.15))
+            .bg(pane_fill())
+            .text_size(px(11.))
+            .text_color(content(0.85))
+            .child(self.0.clone())
+    }
+}
+
+#[derive(Clone)]
+enum ParentJump {
+    Local(i64),
+    Remote(crate::conversation::OpenPaseoAgent),
+}
+
+struct OrphanParentBadge {
+    label: String,
+    tooltip: String,
+    jump: Option<ParentJump>,
+}
+
+pub(super) fn status_bucket_color(bucket: crate::paseo_host::StatusBucket) -> gpui::Hsla {
+    use crate::paseo_host::StatusBucket;
+    match bucket {
+        StatusBucket::NeedsInput | StatusBucket::Attention => rgb(0xf59e0b).into(),
+        StatusBucket::Failed => rgb(0xf43f5e).into(),
+        StatusBucket::Working => rgb(0x38bdf8).into(),
+        StatusBucket::Done => rgb(0x34d399).into(),
+    }
+}
+
 fn cross_host_bucket(child: &crate::conversation::CrossHostChild) -> crate::paseo_host::StatusBucket {
     use crate::paseo_host::StatusBucket;
     if child.needs_input {
@@ -351,6 +390,7 @@ impl Shell {
 
     pub(super) fn sidebar_preview_delay(&self, id: i64) -> Duration {
         let child = self.paseo_nested_child(id)
+            || self.paseo_is_subagent(id)
             || self.rails.virtual_session_ids.values().any(|&child| child == id);
         Duration::from_millis(if child { 250 } else { 120 })
     }
@@ -585,13 +625,7 @@ impl Shell {
         title: String,
         bucket: crate::paseo_host::StatusBucket,
     ) -> gpui::Stateful<gpui::Div> {
-        use crate::paseo_host::StatusBucket;
-        let color: gpui::Hsla = match bucket {
-            StatusBucket::NeedsInput | StatusBucket::Attention => rgb(0xf59e0b).into(),
-            StatusBucket::Failed => rgb(0xf43f5e).into(),
-            StatusBucket::Working => rgb(0x38bdf8).into(),
-            StatusBucket::Done => rgb(0x34d399).into(),
-        };
+        let color = status_bucket_color(bucket);
         div()
             .id(key)
             .aria_label(format!("{title}, {}", crate::i18n::t(bucket.label())))
@@ -681,7 +715,170 @@ impl Shell {
             .into_any_element()
     }
 
+    fn orphan_parent_badge(&self, id: i64, cx: &App) -> OrphanParentBadge {
+        let remote = self.remote_details.get(&id).and_then(paseo_parent);
+        let local_parent = remote
+            .and_then(|(agent, server)| {
+                self.build_agent_lookup()
+                    .resolve(self.session_env_id(id).as_deref(), agent, server)
+                    .filter(|&parent| parent != id)
+            })
+            .or_else(|| {
+                self.started_by
+                    .get(&id)
+                    .copied()
+                    .filter(|&parent| {
+                        parent != id
+                            && (self.session_summaries.contains_key(&parent)
+                                || self.sessions.contains_key(&parent))
+                    })
+            });
+        if let Some(parent_id) = local_parent {
+            let parent_meta = self.session_metadata(parent_id, cx);
+            let parent_title = parent_meta.display_title();
+            let parent_cwd = &parent_meta.summary.cwd;
+            let child_env = self.session_env_id(id);
+            let parent_env = self.session_env_id(parent_id);
+            let host_part = parent_env
+                .as_deref()
+                .filter(|env| Some(*env) != child_env.as_deref())
+                .map(|env| {
+                    crate::conversation::paseo_descendants::short_host_label(
+                        &self.host_label_for(env),
+                    )
+                })
+                .filter(|s| !s.is_empty());
+            let proj_part = (*parent_cwd != self.workspace.project)
+                .then(|| self.project_label(parent_cwd))
+                .filter(|s| !s.is_empty());
+            let label = match (host_part, proj_part) {
+                (Some(h), Some(p)) => format!("{h} · {p}"),
+                (Some(h), None) => h,
+                (None, Some(p)) => p,
+                (None, None) => parent_title.clone(),
+            };
+            return OrphanParentBadge {
+                label,
+                tooltip: crate::i18n::t("Jump to parent: {title}")
+                    .replace("{title}", &parent_title),
+                jump: Some(ParentJump::Local(parent_id)),
+            };
+        }
+        if let Some((agent_id, server_opt)) = remote {
+            let server_id = server_opt
+                .map(str::to_owned)
+                .or_else(|| self.session_env_id(id));
+            let host_label = server_opt
+                .map(|srv| self.host_label_for(srv))
+                .unwrap_or_default();
+            let label = (!host_label.is_empty())
+                .then(|| crate::conversation::paseo_descendants::short_host_label(&host_label))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| crate::i18n::t("Subagent"));
+            return OrphanParentBadge {
+                label,
+                tooltip: crate::i18n::t("Jump to parent conversation"),
+                jump: server_id.map(|server_id| {
+                    ParentJump::Remote(crate::conversation::OpenPaseoAgent {
+                        server_id,
+                        host_label,
+                        agent_id: agent_id.to_owned(),
+                        cwd: String::new(),
+                        title: String::new(),
+                        open_in_split: false,
+                    })
+                }),
+            };
+        }
+        OrphanParentBadge {
+            label: crate::i18n::t("Subagent"),
+            tooltip: String::new(),
+            jump: None,
+        }
+    }
+
+    fn render_orphan_parent_badge(
+        &self,
+        id: i64,
+        badge: OrphanParentBadge,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pill = div()
+            .flex_shrink_0()
+            .max_w(px(96.))
+            .px(px(4.))
+            .rounded(px(4.))
+            .bg(content(0.05))
+            .truncate()
+            .text_size(px(10.))
+            .line_height(px(15.))
+            .text_color(content(0.5));
+        let Some(jump) = badge.jump else {
+            return pill.child(badge.label).into_any_element();
+        };
+        let tip = badge.tooltip;
+        pill.id(("sidebar-subagent-parent", id as usize))
+            .debug_selector(move || format!("sidebar-subagent-parent-{id}"))
+            .cursor_pointer()
+            .hover(|s| s.bg(content(0.12)).text_color(content(0.85)))
+            .child(format!("↗ {}", badge.label))
+            .when(!tip.is_empty(), |d| {
+                d.tooltip(move |_, cx| cx.new(|_| ParentJumpTooltip(tip.clone())).into())
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                match &jump {
+                    ParentJump::Local(parent_id) => {
+                        if event.modifiers().alt {
+                            this.open_session_in_right_split(*parent_id, window, cx);
+                        } else {
+                            this.activate_session(*parent_id, window, cx);
+                        }
+                    }
+                    ParentJump::Remote(target) => {
+                        this.pending_paseo_agent_open = Some(crate::conversation::OpenPaseoAgent {
+                            open_in_split: event.modifiers().alt,
+                            ..target.clone()
+                        });
+                        cx.notify();
+                    }
+                }
+            }))
+            .into_any_element()
+    }
+
+    pub(super) fn paseo_orphan_subagent_entry(
+        &self,
+        id: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let badge = self.orphan_parent_badge(id, cx);
+        let row = self.paseo_local_child_row_inner(id, Some(badge), cx);
+        let subtree = self
+            .rails
+            .started
+            .get(&id)
+            .filter(|_| self.paseo_rail_open(id))
+            .map(|children| self.paseo_tree(id, children, 2, cx));
+        div()
+            .flex()
+            .flex_col()
+            .child(row)
+            .children(subtree)
+            .into_any_element()
+    }
+
     fn paseo_local_child_row(&self, id: i64, cx: &mut Context<Self>) -> AnyElement {
+        self.paseo_local_child_row_inner(id, None, cx)
+    }
+
+    fn paseo_local_child_row_inner(
+        &self,
+        id: i64,
+        origin_badge: Option<OrphanParentBadge>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let anchor = self.session_row_bounds.get(&id).cloned().unwrap_or_default();
         self.sidebar_list.track_anchor(anchor.clone());
         let session = self.session_metadata(id, cx);
@@ -695,7 +892,7 @@ impl Shell {
             .when(self.selected_sessions.contains(&id) || self.workspace.active == Some(id), |d| {
                 d.bg(content(0.1))
             })
-            .when(*project != self.workspace.project, |d| {
+            .when(origin_badge.is_none() && *project != self.workspace.project, |d| {
                 let tag = self
                     .aggregated_remote_host_label(project)
                     .filter(|_| self.project_in_sidebar_scope(&self.workspace.project, project))
@@ -711,6 +908,7 @@ impl Shell {
                         .child(tag),
                 )
             })
+            .children(origin_badge.map(|badge| self.render_orphan_parent_badge(id, badge, cx)))
             .when(self.deleting.contains(&id), |d| d.opacity(0.5))
             .child(anchor.probe())
             .children(self.paseo_child_rail_button(id, rail.as_ref().map(|rail| (rail, open)), cx))

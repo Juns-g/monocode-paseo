@@ -31,6 +31,18 @@ impl Shell {
         self.workspace.preferences.extra.insert(paseo_group_key(bucket).into(), collapsed.into());
     }
 
+    pub(super) fn paseo_subagents_collapsed_for(&self, has_main: bool) -> bool {
+        !self.sidebar_search_reveals_groups()
+            && self.paseo_sidebar_flag("paseo_subagents_collapsed", has_main)
+    }
+
+    pub(super) fn set_paseo_subagents_collapsed(&mut self, collapsed: bool) {
+        self.workspace
+            .preferences
+            .extra
+            .insert("paseo_subagents_collapsed".into(), collapsed.into());
+    }
+
     pub(super) fn refresh_paseo_session_visibility(&mut self, cx: &mut Context<Self>) {
         self.close_preview(cx);
         self.invalidate_chrome(cx);

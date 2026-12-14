@@ -113,7 +113,7 @@ impl Shell {
             .or_else(|| all.into_iter().next())
     }
 
-    fn host_label_for(&self, server_id: &str) -> String {
+    pub(super) fn host_label_for(&self, server_id: &str) -> String {
         self.paseo_hosts()
             .iter()
             .find(|h| h.server_id.as_deref() == Some(server_id))

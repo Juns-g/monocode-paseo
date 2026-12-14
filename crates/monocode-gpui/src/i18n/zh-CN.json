@@ -2409,5 +2409,9 @@
   "Enter: Queue": "回车：排队",
   "Enter: Steer": "回车：插队",
   "Queued ({count})": "排队中 ({count})",
-  "Send now": "立即发送"
+  "Send now": "立即发送",
+  "External subagents": "跨项目子对话",
+  "Subagent": "子对话",
+  "Jump to parent conversation": "跳至父对话",
+  "Jump to parent: {title}": "跳至父对话：{title}"
 }

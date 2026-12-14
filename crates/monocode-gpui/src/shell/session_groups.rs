@@ -417,6 +417,7 @@ impl Shell {
             self.set_paseo_group_collapsed(Some(bucket), collapsed);
         }
         self.set_paseo_group_collapsed(None, collapsed);
+        self.set_paseo_subagents_collapsed(collapsed);
         self.rails.paseo_folded_query = (collapsed && !self.query.is_empty()).then(|| self.query.clone());
         self.rails.paseo_disclosures.values_mut().for_each(|open| *open = !collapsed);
         for &parent in self.rails.started.keys() {
@@ -443,6 +444,7 @@ impl Shell {
             for row in rows {
                 if let Row::Session(id)
                 | Row::GroupedSession { id, .. }
+                | Row::Subagent { id, .. }
                 | Row::ClassicGroupMember { id, .. } = row {
                     self.append_paseo_navigation(id, &mut navigation, cx);
                 }

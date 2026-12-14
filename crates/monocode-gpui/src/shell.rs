@@ -9037,6 +9037,27 @@ impl Shell {
                                 d.child(icon("chevron-down", 12.))
                             })
                             .into_any(),
+                        Row::SubagentsHeader { count, .. } => {
+                            sidebar_list::preview_subagents_header(*count)
+                        }
+                        Row::Subagent { id, first, last } => {
+                            return div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .child(div().ml(px(10.)).when(*first, |d| d.pt_1()).child(
+                                    rails::step(
+                                        *last,
+                                        self.preview_session_card(
+                                            *id,
+                                            true,
+                                            &cache.started,
+                                            active_id,
+                                            cx,
+                                        ),
+                                    ),
+                                ))
+                                .into_any();
+                        }
                         Row::Empty => div()
                             .px_2()
                             .py_2()
