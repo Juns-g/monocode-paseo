@@ -90,6 +90,7 @@ impl Shell {
     }
 
     fn scoped_tabs(&self, cx: &App) -> Vec<TitleTab> {
+        let scope_projects = self.sidebar_scope_projects_for(&self.workspace.project);
         self.workspace
             .title_order
             .iter()
@@ -102,14 +103,12 @@ impl Shell {
                 TitleTab::Session(tab) => {
                     self.workspace.tabs.contains(tab) && {
                         let id = self.workspace.scope_pane(*tab);
-                        self.session_summaries
-                            .contains_key(&self.workspace.session_for_pane(id))
-                            && self
-                                .session_metadata(self.workspace.session_for_pane(id), cx)
-                                .summary
-                                .cwd
-                                == self.workspace.project
-                            && self.in_worktree_scope(id, cx)
+                        let session_id = self.workspace.session_for_pane(id);
+                        self.session_summaries.contains_key(&session_id) && {
+                            let cwd = &self.session_metadata(session_id, cx).summary.cwd;
+                            scope_projects.iter().any(|p| p == cwd)
+                                && (cwd != &self.workspace.project || self.in_worktree_scope(id, cx))
+                        }
                     }
                 }
                 TitleTab::Mono {

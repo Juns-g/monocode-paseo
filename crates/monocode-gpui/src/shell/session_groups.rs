@@ -296,7 +296,8 @@ impl Shell {
         self.project_groups_for(&self.workspace.project)
     }
     pub(super) fn project_groups_for(&self, project: &str) -> Groups {
-        self.groups.get(project).cloned().unwrap_or_default()
+        let owner = self.sidebar_groups_owner_for(project);
+        self.groups.get(&owner).cloned().unwrap_or_default()
     }
     /// A Paseo sub agent currently nested on its parent's rail.
     pub(super) fn paseo_nested_child(&self, id: i64) -> bool {
@@ -323,8 +324,14 @@ impl Shell {
         }
     }
     pub(super) fn ensure_project_groups(&mut self) -> bool {
-        let project = self.workspace.project.clone();
-        self.ensure_groups_for(&project)
+        let projects = self.sidebar_scope_projects_for(&self.workspace.project);
+        let mut ok = true;
+        for project in projects {
+            if !self.ensure_groups_for(&project) {
+                ok = false;
+            }
+        }
+        ok
     }
     pub(super) fn update_groups(
         &mut self,
@@ -335,7 +342,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let project = self.workspace.project.clone();
+        let project = self.sidebar_groups_owner_for(&self.workspace.project);
         let groups = self.groups.entry(project.clone()).or_default();
         change(groups);
         let groups = groups.clone();
@@ -750,7 +757,7 @@ impl Shell {
                     due_at,
                     fired_at: None,
                 }));
-                let project = self.workspace.project.clone();
+                let project = self.sidebar_groups_owner_for(&self.workspace.project);
                 if let Some(groups) = self.groups.get_mut(&project) {
                     groups.reminders_collapsed = false;
                 }

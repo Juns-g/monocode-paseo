@@ -59,7 +59,7 @@ impl Checkout {
         let id = summary.id;
         let configure = || -> Result<_, String> {
             let attachments = if copy_attachments {
-                copy_fan_out_attachments(store, id, attachments)?
+                copy_session_attachments(store, id, attachments)?
             } else {
                 attachments.to_vec()
             };
@@ -93,7 +93,7 @@ impl Checkout {
     }
 }
 
-fn copy_fan_out_attachments(
+pub(super) fn copy_session_attachments(
     store: &Database,
     id: i64,
     attachments: &[PathBuf],
@@ -143,6 +143,8 @@ impl Shell {
         let is_remote = monocode_core::remote::parse_remote_path(&cwd).is_some();
         let store = self.store.clone();
         let client = self.remote.clone();
+        *self.fan_out_sources.entry(source_session_id).or_insert(0) += 1;
+        self.navigation_revision += 1;
         let revision = self.navigation_revision;
         let work = cx.background_executor().spawn(async move {
             let checkout = if per_model_worktree || replace_source_with_first {
@@ -160,6 +162,12 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(count) = this.fan_out_sources.get_mut(&source_session_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        this.fan_out_sources.remove(&source_session_id);
+                    }
+                }
                 let errors = Rc::new(RefCell::new(Vec::new()));
                 let results = result.unwrap_or_else(|error| {
                     errors.borrow_mut().push(error);
@@ -228,7 +236,7 @@ impl Shell {
                     this.persist(cx);
                 }
                 if replaced.is_some() {
-                    this.discard_fan_out_draft(source_session_id, cx);
+                    this.discard_draft_session(source_session_id, cx);
                 } else if replace_source_with_first && !errors.borrow().is_empty() {
                     if let Some(view) = this.sessions.get(&source_session_id).cloned() {
                         view.update(cx, |view, cx| {
@@ -257,7 +265,7 @@ impl Shell {
         }
     }
 
-    fn discard_fan_out_draft(&mut self, id: i64, cx: &mut Context<Self>) {
+    pub(super) fn discard_draft_session(&mut self, id: i64, cx: &mut Context<Self>) {
         self.deleting.insert(id);
         let store = self.store.clone();
         let work = cx.background_executor().spawn(async move { Store::delete_shared(&store, id) });
@@ -492,7 +500,7 @@ mod tests {
             (source, source_file, children)
         };
         let copies = children.map(|id| {
-            copy_fan_out_attachments(&store, id, std::slice::from_ref(&source_file)).unwrap()[0].clone()
+            copy_session_attachments(&store, id, std::slice::from_ref(&source_file)).unwrap()[0].clone()
         });
         Store::delete_shared(&store, source).unwrap();
         assert!(!source_file.exists());

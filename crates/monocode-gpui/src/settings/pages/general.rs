@@ -103,6 +103,66 @@ impl SettingsView {
             ),
         ];
         if crate::paseo_host::project_ui(&p) {
+            let hosts: Vec<crate::paseo_host::RemoteHostInfo> = p
+                .extra
+                .get(crate::paseo_host::PASEO_HOSTS)
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            if hosts.len() > 1 {
+                let mut options: Vec<(String, gpui::SharedString, Option<AnyElement>)> =
+                    Vec::with_capacity(hosts.len() + 1);
+                options.push((
+                    String::new(),
+                    crate::i18n::t("Follow current project").into(),
+                    None,
+                ));
+                for host in &hosts {
+                    if !crate::shell::footer_status::host_enabled(host) {
+                        continue;
+                    }
+                    let Some(server_id) = host.server_id.clone() else {
+                        continue;
+                    };
+                    options.push((
+                        server_id,
+                        crate::shell::footer_status::host_display_name(host).into(),
+                        None,
+                    ));
+                }
+                let selected = p
+                    .default_new_chat_host
+                    .as_deref()
+                    .filter(|id| options.iter().any(|(v, _, _)| v == id))
+                    .unwrap_or("");
+                workspace.insert(
+                    0,
+                    self.row(
+                        Some("default-new-chat-host"),
+                        false,
+                        crate::i18n::t("Default for new chats"),
+                        Some(
+                            crate::i18n::t(
+                                "Choose which Paseo host new conversations start on by default.",
+                            )
+                            .into(),
+                        ),
+                        vec![self.select(
+                            "default-new-chat-host",
+                            "Default for new chats",
+                            selected,
+                            options,
+                            Some(220.),
+                            cx,
+                            |this, v, cx| {
+                                this.update(cx, |p| {
+                                    p.default_new_chat_host = (!v.is_empty()).then_some(v);
+                                })
+                            },
+                        )],
+                    ),
+                );
+            }
             workspace.insert(
                 0,
                 self.row(

@@ -15,11 +15,19 @@ impl Shell {
         }
         match event {
             ComposerNavigation::JumpNextPending { exclude } => {
-                let (_, entries) = self.global_agent_entries(cx);
-                if let Some(entry) = entries.into_iter().find(|entry| {
-                    entry.id != *exclude && entry.bucket != StatusBucket::Working
-                }) {
-                    let id = entry.id;
+                let snap = self.global_agents_snapshot(cx);
+                let next = snap
+                    .main_entries
+                    .iter()
+                    .chain(snap.sub_entries.iter())
+                    .find(|entry| entry.id != *exclude && entry.bucket == StatusBucket::NeedsInput)
+                    .or_else(|| {
+                        snap.main_entries.iter().find(|entry| {
+                            entry.id != *exclude && entry.bucket != StatusBucket::Working
+                        })
+                    })
+                    .map(|entry| entry.id);
+                if let Some(id) = next {
                     let shell = cx.weak_entity();
                     cx.defer(move |cx| {
                         let _ = shell.update_in(cx, |this, window, cx| {
@@ -203,6 +211,38 @@ mod tests {
             assert_eq!(chat.settings.worktree_cwd.as_deref(), Some("/work/monocode-copy"));
             assert!(!chat.summary.has_messages && chat.input.read(cx).content.is_empty());
             assert!(chat.input.focus_handle(cx).is_focused(w));
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn send_and_next_skips_attention_subagents_but_jumps_to_needs_input_subagents(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, subagent, source) = super::super::tests::window(cx);
+        let main_other = window.update(cx, |shell, _, cx| {
+            let main_other = locked(&shell.store).unwrap().create("codex", "/work/monocode").unwrap();
+            let id = main_other.id;
+            shell.session_summaries.insert(id, main_other);
+            shell.order.push(id);
+            shell.started_by.insert(subagent, source);
+            shell.remote_details.insert(subagent, json!({"bucket": "attention"}));
+            shell.remote_details.insert(id, json!({"bucket": "attention"}));
+            shell.sessions[&source].update(cx, |_, cx| {
+                cx.emit(ComposerNavigation::JumpNextPending { exclude: source });
+            });
+            id
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |shell, _, cx| {
+            assert_eq!(shell.workspace.active, Some(main_other));
+            shell.remote_details.insert(subagent, json!({"bucket": "needs_input"}));
+            shell.sessions[&main_other].update(cx, |_, cx| {
+                cx.emit(ComposerNavigation::JumpNextPending { exclude: main_other });
+            });
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |shell, _, _| {
+            assert_eq!(shell.workspace.active, Some(subagent));
         }).unwrap();
     }
 }

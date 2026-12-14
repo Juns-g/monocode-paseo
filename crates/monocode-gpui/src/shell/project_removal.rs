@@ -75,6 +75,9 @@ impl Shell {
         cx.notify();
     }
     pub(super) fn unarchive_project(&mut self, path: &str, cx: &mut Context<Self>) {
+        if crate::paseo_host::project_ui(&self.workspace.preferences) {
+            self.add_paseo_project(path, cx);
+        }
         self.workspace.add_project(path);
         self.persist(cx);
         self.sync_settings(cx);
@@ -169,7 +172,29 @@ impl Shell {
         for pane in panes {
             self.close_pane(pane, window, cx);
         }
+        self.project_archive_revision = self.project_archive_revision.wrapping_add(1);
         self.workspace.projects.retain(|p| p != path);
+        self.remote_revisions.remove(path);
+        if crate::paseo_host::project_ui(&self.workspace.preferences) {
+            let mut config = crate::paseo_host::ProjectSelection::read(
+                self.workspace
+                    .preferences
+                    .extra
+                    .get(crate::paseo_host::PROJECT_SELECTION),
+            );
+            config.added.retain(|p| p != path);
+            if !config.removed.iter().any(|p| p == path) {
+                config.removed.push(path.to_owned());
+            }
+            self.workspace.preferences.extra.insert(
+                crate::paseo_host::PROJECT_SELECTION.into(),
+                serde_json::to_value(config).expect("project selection"),
+            );
+            self.workspace.preferences.extra.insert(
+                "paseo_visible_projects".into(),
+                serde_json::json!(self.workspace.projects),
+            );
+        }
         self.workspace.project_rail_pinned.remove(path);
         if self.workspace.project == path {
             let next = self

@@ -275,11 +275,21 @@ impl Shell {
         self.sidebar_list.clear_bounds();
     }
 
-    fn sidebar_scope(&self) -> String {
+    pub(super) fn sidebar_scope(&self) -> String {
+        let mut projects = self.sidebar_scope_projects_for(&self.workspace.project);
+        let worktree = if projects.len() > 1 {
+            self.worktree_focus
+                .get(&self.workspace.project)
+                .map_or("", |focus| focus.path.as_str())
+        } else {
+            self.working_copy()
+        };
+        projects.sort();
         format!(
-            "{}\0{}\0{}\0{:?}\0{}\0{}\0{}\0{:?}\0{:?}",
-            self.workspace.project,
-            self.working_copy(),
+            "{}\0{}\0{}\0{}\0{:?}\0{}\0{}\0{}\0{:?}\0{:?}",
+            projects.join("\x1f"),
+            self.sidebar_aggregate_hosts_enabled(),
+            worktree,
             self.query,
             self.workspace.session_filters,
             self.workspace.preferences.show_archived,

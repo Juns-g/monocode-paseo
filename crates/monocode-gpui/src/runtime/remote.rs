@@ -22,6 +22,7 @@ pub(crate) struct ProjectIndex {
     pub(crate) revision: Option<String>,
     pub(crate) lock_ms: f64,
     pub(crate) structural_revision: Option<String>,
+    pub(crate) fetch_epoch: u64,
 }
 pub(crate) fn refresh_project_index(
     store: &Database,
@@ -44,6 +45,7 @@ pub(crate) fn refresh_project_index(
         (project, guard.remote_mutations())
     };
     let machine = client.machine_for_environment(&project.environment_id)?;
+    let fetch_epoch = monocode_core::store::Store::next_remote_sync_epoch();
     let mut params = json!({"projectId":project.project_id});
     if conditional {
         params["withRevision"] = json!(true);
@@ -65,15 +67,17 @@ pub(crate) fn refresh_project_index(
         Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
         Err(_) => return Err("Native session store unavailable".into()),
     };
-    // A rename/archive/pin ran while this list was in flight: the host may
-    // have answered from before it. Keep the local state; the next index confirms.
-    if guard.remote_mutations() != mutations {
+    // A rename/archive/pin or newer index sync ran while this list was in flight:
+    // the host may have answered from before it. Keep the newer state.
+    if guard.remote_mutations() != mutations || guard.remote_sync_epoch(&project.key) >= fetch_epoch
+    {
         return Ok(None);
     }
     let started = std::time::Instant::now();
     let registered = guard.sync_remote_summaries(&project, values)?;
+    guard.advance_remote_sync_epoch(&project.key, fetch_epoch);
     let started_by = guard.started_links()?;
-    let presentation=registered.iter().zip(values).map(|(r,v)|(r.summary.id,serde_json::json!({"bucket":v["paseoBucket"],"enteredAt":v["paseoStatusEnteredAt"],"createdAt":v["createdAt"],"workspaceAnchor":v["paseoWorkspaceAnchor"],"paseoAgentId":v["id"],"paseoCwd":v["cwd"],"paseoArchiveParentAgentId":v.get("paseoArchiveParentAgentId").unwrap_or(&v["paseoParentAgentId"])}))).collect();
+    let presentation=registered.iter().zip(values).map(|(r,v)|(r.summary.id,serde_json::json!({"bucket":v["paseoBucket"],"enteredAt":v["paseoStatusEnteredAt"],"createdAt":v["createdAt"],"workspaceAnchor":v["paseoWorkspaceAnchor"],"paseoAgentId":v["id"],"paseoCwd":v["cwd"],"paseoArchiveParentAgentId":v.get("paseoArchiveParentAgentId").unwrap_or(&v["paseoParentAgentId"]),"paseoSubagentParentId":v["paseoSubagentParentId"],"paseoSubagentParentServerId":v["paseoSubagentParentServerId"]}))).collect();
     let summaries = registered
         .into_iter()
         .zip(values)
@@ -95,6 +99,7 @@ pub(crate) fn refresh_project_index(
         revision: response["revision"].as_str().map(str::to_owned),
         lock_ms,
         structural_revision: response["structuralRevision"].as_str().map(str::to_owned),
+        fetch_epoch,
     }))
 }
 

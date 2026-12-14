@@ -177,12 +177,30 @@ impl StatusBucket {
     }
 }
 
+pub(crate) fn project_repo_name(project_key: &str) -> Option<String> {
+    let raw = monocode_core::remote::parse_remote_path(project_key)
+        .map(|p| p.host_path)
+        .unwrap_or_else(|| project_key.to_owned());
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 pub(crate) const PROJECT_SELECTION: &str = "paseo_project_selection";
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct ProjectSelection {
     pub(crate) default_names: Vec<String>,
     pub(crate) added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) removed: Vec<String>,
+    /// Transient repo basenames (e.g. `ai_scope`) active on the local host that
+    /// should be auto-mirrored from connected remote hosts when visible and not removed.
+    #[serde(skip)]
+    pub(crate) mirror_repos: Vec<String>,
 }
 impl ProjectSelection {
     pub(crate) fn read(value: Option<&Value>) -> Self {
@@ -191,9 +209,25 @@ impl ProjectSelection {
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default()
     }
+    pub(crate) fn is_removed(&self, key: &str) -> bool {
+        self.removed.iter().any(|p| p == key)
+    }
     pub(crate) fn includes(&self, key: &str, name: &str, available: bool) -> bool {
+        if self.is_removed(key) {
+            return false;
+        }
         self.added.iter().any(|p| p == key)
             || (available && self.default_names.iter().any(|n| n == name))
+    }
+    pub(crate) fn matches_mirrored_repo(&self, key: &str, available: bool) -> Option<String> {
+        if !available || self.is_removed(key) || self.mirror_repos.is_empty() {
+            return None;
+        }
+        let repo = project_repo_name(key)?;
+        self.mirror_repos
+            .iter()
+            .any(|wanted| wanted.eq_ignore_ascii_case(&repo))
+            .then(|| repo.to_ascii_lowercase())
     }
 }
 pub(crate) fn project_ui(preferences: &crate::settings::Preferences) -> bool {
@@ -348,8 +382,10 @@ pub(crate) struct ConnectedRemoteHost {
     pub(crate) labels: std::collections::HashMap<String, String>,
     pub(crate) icons: std::collections::HashMap<String, String>,
     pub(crate) summaries: Vec<(monocode_core::store::Session, bool, bool, bool)>,
+    pub(crate) retained: std::collections::HashSet<i64>,
     pub(crate) presentation: std::collections::HashMap<i64, Value>,
     pub(crate) started_by: std::collections::HashMap<i64, i64>,
+    pub(crate) synced_project_epochs: std::collections::HashMap<String, u64>,
 }
 
 pub(crate) fn connect_remote_host(
@@ -415,13 +451,22 @@ pub(crate) fn connect_remote_host(
         let guard = store.lock().map_err(|_| "Store unavailable")?;
         guard.ephemeral_remote_status(&machine.environment_id);
         let mut items = Vec::with_capacity(rows.len());
+        let mut mirrored_repos = std::collections::HashSet::new();
         for project in rows {
             let remote = guard.remember_remote_project(&machine.environment_id, project)?;
             let is_visible = visible
                 .as_array()
                 .is_some_and(|v| v.iter().any(|p| p["id"] == project["id"]));
             let name = project["name"].as_str().unwrap_or("Paseo");
-            let chosen = selection.includes(&remote.key, name, is_visible);
+            let explicit = selection.includes(&remote.key, name, is_visible);
+            if explicit && let Some(repo) = project_repo_name(&remote.key) {
+                mirrored_repos.insert(repo.to_ascii_lowercase());
+            }
+            let mirrored = !explicit
+                && selection
+                    .matches_mirrored_repo(&remote.key, is_visible)
+                    .is_some_and(|repo| mirrored_repos.insert(repo));
+            let chosen = explicit || mirrored;
             items.push((remote, project.clone(), is_visible, chosen));
         }
         items
@@ -433,8 +478,12 @@ pub(crate) fn connect_remote_host(
     } else {
         remembered
             .iter()
-            .position(|(_, _, is_visible, _)| *is_visible)
-            .or(Some(0))
+            .position(|(remote, _, is_visible, _)| *is_visible && !selection.is_removed(&remote.key))
+            .or_else(|| {
+                remembered
+                    .iter()
+                    .position(|(remote, _, _, _)| !selection.is_removed(&remote.key))
+            })
     };
 
     let mut fetched_sessions = Vec::new();
@@ -448,6 +497,7 @@ pub(crate) fn connect_remote_host(
         }
         if include {
             chosen_projects.push(remote.key.clone());
+            let fetch_epoch = Store::next_remote_sync_epoch();
             let response = connections.request(
                 &machine.id,
                 "sessions.list",
@@ -458,16 +508,24 @@ pub(crate) fn connect_remote_host(
                 .or_else(|| response["values"].as_array())
                 .ok_or("Invalid Paseo sessions")?
                 .clone();
-            fetched_sessions.push((remote, values));
+            fetched_sessions.push((remote, values, fetch_epoch));
         }
     }
 
-    let (summaries, presentation, started_by) = {
+    let (summaries, retained_ids, presentation, started_by, synced_project_epochs) = {
         let guard = store.lock().map_err(|_| "Store unavailable")?;
         let mut all_summaries = Vec::new();
         let mut all_presentation = std::collections::HashMap::new();
-        for (remote, values) in &fetched_sessions {
+        let mut synced_project_epochs = std::collections::HashMap::new();
+        for (remote, values, fetch_epoch) in &fetched_sessions {
+            // Skip stale snapshots when a newer foreground refresh or mutation already
+            // synced this project while connect_remote_host was fetching other projects.
+            if guard.remote_sync_epoch(&remote.key) >= *fetch_epoch {
+                continue;
+            }
             let registered = guard.sync_remote_summaries(remote, values)?;
+            guard.advance_remote_sync_epoch(&remote.key, *fetch_epoch);
+            synced_project_epochs.insert(remote.key.clone(), *fetch_epoch);
             for (r, v) in registered.into_iter().zip(values) {
                 all_presentation.insert(
                     r.summary.id,
@@ -478,16 +536,37 @@ pub(crate) fn connect_remote_host(
                         "workspaceAnchor": v["paseoWorkspaceAnchor"],
                         "paseoCwd": v["cwd"],
                         "paseoArchiveParentAgentId": v.get("paseoArchiveParentAgentId").unwrap_or(&v["paseoParentAgentId"]),
+                        "paseoSubagentParentId": v["paseoSubagentParentId"],
+                        "paseoSubagentParentServerId": v["paseoSubagentParentServerId"],
                         "paseoAgentId": v["id"],
                     }),
                 );
                 all_summaries.push((r.summary, r.running, r.needs_input, v["draft"] == true));
             }
         }
-        let retained: std::collections::HashSet<_> = chosen_projects.iter().cloned().collect();
-        guard.compact_remote_cache(&machine.environment_id, &retained)?;
+        let mut retained_projects: std::collections::HashSet<_> =
+            chosen_projects.iter().cloned().collect();
+        // Retain any project on this host that was synced or added during this process
+        // (e.g. manually added from the project menu while reconnect was in flight) so
+        // `compact_remote_cache` never drops live sidebar session mappings.
+        retained_projects.extend(guard.synced_remote_projects(&machine.environment_id));
+        guard.compact_remote_cache(&machine.environment_id, &retained_projects)?;
+        // Derive surviving session IDs from Store so local unsent drafts & in-flight outbox
+        // entries are preserved across reconnects just like `refresh_project_index`.
+        let retained_ids: std::collections::HashSet<i64> = guard
+            .sessions()?
+            .into_iter()
+            .filter(|s| retained_projects.contains(&s.cwd))
+            .map(|s| s.id)
+            .collect();
         let started_by = guard.started_links()?;
-        (all_summaries, all_presentation, started_by)
+        (
+            all_summaries,
+            retained_ids,
+            all_presentation,
+            started_by,
+            synced_project_epochs,
+        )
     };
 
     Ok(ConnectedRemoteHost {
@@ -498,9 +577,159 @@ pub(crate) fn connect_remote_host(
         labels,
         icons,
         summaries,
+        retained: retained_ids,
         presentation,
         started_by,
+        synced_project_epochs,
     })
+}
+
+/// Checks an already-connected remote Paseo host for newly visible projects matching
+/// `missing_repos` (e.g. a Devbox repo whose first `/ai` chat started after connect).
+/// Returns `Ok(None)` when no new matching project is discovered.
+pub(crate) fn discover_mirrored_remote_projects(
+    directory: &Path,
+    store: &Arc<Mutex<Store>>,
+    connections: &Connections,
+    server_id: &str,
+    host_label: &str,
+    selection: &ProjectSelection,
+    already_visible: &std::collections::HashSet<String>,
+    missing_repos: &[String],
+) -> Result<Option<ConnectedRemoteHost>, String> {
+    if missing_repos.is_empty() {
+        return Ok(None);
+    }
+    let machine = connections.machine_for_environment(server_id)?;
+    let visible = connections.request(&machine.id, "projects.list", json!({}))?;
+    let projects = connections.request(
+        &machine.id,
+        "projects.list",
+        json!({"includeAll":true,"includeIcons":true}),
+    )?;
+    let rows = projects.as_array().ok_or("Invalid Paseo projects")?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let label = if host_label.trim().is_empty() {
+        server_id.to_owned()
+    } else {
+        host_label.trim().to_owned()
+    };
+
+    let mut labels = std::collections::HashMap::new();
+    let mut icons = std::collections::HashMap::new();
+    let mut all_projects = Vec::new();
+    let mut newly_chosen = Vec::new();
+    let mut matched_repos = std::collections::HashSet::new();
+    let mut to_fetch = Vec::new();
+
+    {
+        let guard = store.lock().map_err(|_| "Store unavailable")?;
+        for project in rows {
+            let remote = guard.remember_remote_project(&machine.environment_id, project)?;
+            let is_visible = visible
+                .as_array()
+                .is_some_and(|v| v.iter().any(|p| p["id"] == project["id"]));
+            let raw_name = project["name"].as_str().unwrap_or("Paseo");
+            labels.insert(remote.key.clone(), format!("{raw_name} · {label}"));
+            all_projects.push(remote.key.clone());
+            if let Some(icon_path) = cache_project_icon(directory, &remote.key, project)? {
+                icons.insert(remote.key.clone(), icon_path);
+            }
+            if already_visible.contains(&remote.key) || !is_visible || selection.is_removed(&remote.key) {
+                continue;
+            }
+            if let Some(repo) = project_repo_name(&remote.key)
+                && missing_repos.iter().any(|w| w.eq_ignore_ascii_case(&repo))
+                && matched_repos.insert(repo.to_ascii_lowercase())
+            {
+                newly_chosen.push(remote.key.clone());
+                to_fetch.push(remote);
+            }
+        }
+    }
+
+    if to_fetch.is_empty() {
+        return Ok(None);
+    }
+
+    let mut fetched_sessions = Vec::new();
+    for remote in to_fetch {
+        let fetch_epoch = Store::next_remote_sync_epoch();
+        let response = connections.request(
+            &machine.id,
+            "sessions.list",
+            json!({"projectId": remote.project_id}),
+        )?;
+        let values = response
+            .as_array()
+            .or_else(|| response["values"].as_array())
+            .ok_or("Invalid Paseo sessions")?
+            .clone();
+        fetched_sessions.push((remote, values, fetch_epoch));
+    }
+
+    let (summaries, retained_ids, presentation, started_by, synced_project_epochs) = {
+        let guard = store.lock().map_err(|_| "Store unavailable")?;
+        let mut all_summaries = Vec::new();
+        let mut all_presentation = std::collections::HashMap::new();
+        let mut synced_project_epochs = std::collections::HashMap::new();
+        for (remote, values, fetch_epoch) in &fetched_sessions {
+            if guard.remote_sync_epoch(&remote.key) >= *fetch_epoch {
+                continue;
+            }
+            let registered = guard.sync_remote_summaries(remote, values)?;
+            guard.advance_remote_sync_epoch(&remote.key, *fetch_epoch);
+            synced_project_epochs.insert(remote.key.clone(), *fetch_epoch);
+            for (r, v) in registered.into_iter().zip(values) {
+                all_presentation.insert(
+                    r.summary.id,
+                    json!({
+                        "bucket": v["paseoBucket"],
+                        "enteredAt": v["paseoStatusEnteredAt"],
+                        "createdAt": v["createdAt"],
+                        "workspaceAnchor": v["paseoWorkspaceAnchor"],
+                        "paseoCwd": v["cwd"],
+                        "paseoArchiveParentAgentId": v.get("paseoArchiveParentAgentId").unwrap_or(&v["paseoParentAgentId"]),
+                        "paseoSubagentParentId": v["paseoSubagentParentId"],
+                        "paseoSubagentParentServerId": v["paseoSubagentParentServerId"],
+                        "paseoAgentId": v["id"],
+                    }),
+                );
+                all_summaries.push((r.summary, r.running, r.needs_input, v["draft"] == true));
+            }
+        }
+        let chosen_set: std::collections::HashSet<_> = newly_chosen.iter().cloned().collect();
+        let retained_ids: std::collections::HashSet<i64> = guard
+            .sessions()?
+            .into_iter()
+            .filter(|s| chosen_set.contains(&s.cwd))
+            .map(|s| s.id)
+            .collect();
+        let started_by = guard.started_links()?;
+        (
+            all_summaries,
+            retained_ids,
+            all_presentation,
+            started_by,
+            synced_project_epochs,
+        )
+    };
+
+    Ok(Some(ConnectedRemoteHost {
+        server_id: machine.environment_id,
+        label,
+        projects: newly_chosen,
+        all_projects,
+        labels,
+        icons,
+        summaries,
+        retained: retained_ids,
+        presentation,
+        started_by,
+        synced_project_epochs,
+    }))
 }
 
 pub(crate) struct OpenedPaseoAgent {
@@ -643,6 +872,8 @@ pub(crate) fn ensure_remote_agent_session(
         "workspaceAnchor": matched_session["paseoWorkspaceAnchor"],
         "paseoCwd": matched_session["cwd"],
         "paseoArchiveParentAgentId": matched_session.get("paseoArchiveParentAgentId").unwrap_or(&matched_session["paseoParentAgentId"]),
+        "paseoSubagentParentId": matched_session["paseoSubagentParentId"],
+        "paseoSubagentParentServerId": matched_session["paseoSubagentParentServerId"],
         "paseoAgentId": matched_session["id"],
     }));
     let running = matched_session["status"].as_str() == Some("running");
@@ -834,6 +1065,7 @@ pub(crate) fn start(directory: &Path) -> Result<Host, String> {
         .as_ref()
         .and_then(|v| v["project"].as_str())
         .map(str::to_owned);
+    let mut remembered_local = Vec::new();
     for project in projects.as_array().ok_or("Invalid Paseo projects")? {
         let remote = db.remember_remote_project(&machine.environment_id, project)?;
         let is_visible = visible
@@ -864,22 +1096,64 @@ pub(crate) fn start(directory: &Path) -> Result<Host, String> {
         if let Some(icon_path) = cache_project_icon(directory, &remote.key, project)? {
             host.icons.insert(remote.key.clone(), icon_path);
         }
+        remembered_local.push((remote, is_visible));
     }
-    host.cwd = host
-        .projects
-        .first()
-        .or_else(|| host.all_projects.first())
-        .cloned()
-        .ok_or("Paseo has no projects")?;
+    if host.all_projects.is_empty() {
+        return Err("Paseo has no projects".into());
+    }
     if host.projects.is_empty() {
+        let fallback_local = remembered_local
+            .iter()
+            .find(|(remote, is_visible)| *is_visible && !host.selection.is_removed(&remote.key))
+            .or_else(|| {
+                remembered_local
+                    .iter()
+                    .find(|(remote, _)| !host.selection.is_removed(&remote.key))
+            });
+        if let Some((remote, _)) = fallback_local {
+            let sessions = connections.request(
+                &machine.id,
+                "sessions.list",
+                json!({"projectId": remote.project_id}),
+            )?;
+            let values = sessions.as_array().ok_or("Invalid Paseo sessions")?;
+            db.sync_remote_summaries(remote, values)?;
+            host.projects.push(remote.key.clone());
+        }
+    }
+    host.cwd = resolve_boot_cwd(&host.projects, &host.selection, selected.as_deref());
+    if host.projects.is_empty() && !host.selection.is_removed(&host.cwd) {
         host.projects.push(host.cwd.clone());
     }
     let retained: std::collections::HashSet<_> = host.projects.iter().cloned().collect();
     // Hidden project directories can be fetched on demand; no background registration.
-    let _ = selected;
     db.compact_remote_cache(&machine.environment_id, &retained)?;
     host.store = Some(db);
     Ok(host)
+}
+
+/// Resolves the active startup project without resurrecting explicitly removed local projects.
+fn resolve_boot_cwd(
+    chosen_local_projects: &[String],
+    selection: &ProjectSelection,
+    saved_project: Option<&str>,
+) -> String {
+    if let Some(first) = chosen_local_projects.first() {
+        return first.clone();
+    }
+    if let Some(saved) = saved_project
+        .filter(|s| !s.is_empty() && !selection.is_removed(s))
+    {
+        return saved.to_owned();
+    }
+    if let Some(added) = selection
+        .added
+        .iter()
+        .find(|p| !p.is_empty() && !selection.is_removed(p))
+    {
+        return added.clone();
+    }
+    std::env::var("HOME").unwrap_or_else(|_| "/".into())
 }
 
 fn check_scratch(directory: &Path) -> Result<(), String> {
@@ -1225,6 +1499,7 @@ pub(crate) mod tests {
         let config = ProjectSelection {
             default_names: vec!["Workspace".into(), "Helpers".into()],
             added: vec![],
+            ..Default::default()
         };
         assert!(config.includes("daily", "Workspace", true));
         assert!(config.includes("bots", "Helpers", true));
@@ -1232,10 +1507,52 @@ pub(crate) mod tests {
         assert!(!config.includes("daily", "Workspace", false));
         let mut config = config;
         config.added.push("fixture".into());
+        config.removed.push("daily".into());
+        config.mirror_repos.push("ai_scope".into());
+        assert!(!config.includes("daily", "Workspace", true));
+        assert_eq!(
+            config.matches_mirrored_repo("remote://srv-b/data00/work/ai_scope", true),
+            Some("ai_scope".into())
+        );
+        assert_eq!(
+            config.matches_mirrored_repo("remote://srv-b/data00/work/ai_scope", false),
+            None
+        );
+        config
+            .removed
+            .push("remote://srv-b/data00/work/ai_scope".into());
+        assert_eq!(
+            config.matches_mirrored_repo("remote://srv-b/data00/work/ai_scope", true),
+            None
+        );
         let value = serde_json::to_value(config).unwrap();
+        assert!(value.get("mirrorRepos").is_none());
         let restored = ProjectSelection::read(Some(&value));
         assert!(restored.includes("fixture", "fixture", false));
+        assert!(!restored.includes("daily", "Workspace", true));
+        assert!(restored.mirror_repos.is_empty());
         assert!(!project_ui(&crate::settings::Preferences::default()));
+
+        // Archiving the last local project must not resurrect it on restart.
+        let archived_only = ProjectSelection {
+            default_names: vec![],
+            added: vec![],
+            removed: vec!["remote://srv-mac/Users/demo/ai_scope".into()],
+            mirror_repos: vec![],
+        };
+        let cwd = resolve_boot_cwd(
+            &[],
+            &archived_only,
+            Some("remote://srv-mac/Users/demo/ai_scope"),
+        );
+        assert_ne!(cwd, "remote://srv-mac/Users/demo/ai_scope");
+        assert!(!archived_only.is_removed(&cwd));
+        let cwd_with_saved_remote = resolve_boot_cwd(
+            &[],
+            &archived_only,
+            Some("remote://srv-boe/data00/ai_scope"),
+        );
+        assert_eq!(cwd_with_saved_remote, "remote://srv-boe/data00/ai_scope");
     }
     #[gpui::test]
     fn paseo_default_shell_exposes_new_chat_and_dispatches_selected_project_draft(
@@ -1952,6 +2269,213 @@ pub(crate) mod tests {
                 assert_eq!(shell.workspace.project, "remote://paseo-fixture/fixture");
             })
             .unwrap();
+
+        drop(boe_server);
+        drop(local_server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_remote_host_does_not_prune_session_discovered_by_newer_refresh() {
+        const TOKEN: &str = "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII";
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-reconnect-race-{}",
+            monocode_core::mono::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("paseo-host-token"), TOKEN).unwrap();
+
+        let store = Arc::new(Mutex::new(Store::open(&dir.join("store.sqlite3")).unwrap()));
+        let proj_a = "remote://srv-devbox-boe/data00/code/repo-a";
+        let proj_b = "remote://srv-devbox-boe/data00/code/repo-b";
+        let remote_a = {
+            let guard = store.lock().unwrap();
+            guard
+                .remember_remote_project(
+                    "srv-devbox-boe",
+                    &json!({"id": "p-a", "cwd": "/data00/code/repo-a", "name": "repo-a"}),
+                )
+                .unwrap()
+        };
+        let store_for_pb = store.clone();
+        let remote_a_for_pb = remote_a.clone();
+
+        let boe_server = MockLoopbackHost::spawn(
+            "srv-devbox-boe",
+            TOKEN,
+            vec!["sessions", "paseo.workspaces"],
+            move |method, params| match method {
+                "projects.list" => Ok(json!([
+                    {
+                        "id": "p-a",
+                        "cwd": "/data00/code/repo-a",
+                        "name": "repo-a",
+                        "exists": true,
+                        "active": true
+                    },
+                    {
+                        "id": "p-b",
+                        "cwd": "/data00/code/repo-b",
+                        "name": "repo-b",
+                        "exists": true,
+                        "active": true
+                    }
+                ])),
+                "sessions.list" => match params["projectId"].as_str() {
+                    Some("p-a") => Ok(json!([{
+                        "id": "ag-old",
+                        "title": "Old Chat",
+                        "harness": "codex",
+                        "model": "codex:gpt-5.4",
+                        "status": "idle",
+                        "updatedAt": 1000,
+                        "paseoBucket": "done",
+                        "paseoWorkspaceAnchor": true
+                    }])),
+                    Some("p-b") => {
+                        // While reconnect is waiting on `p-b` after already fetching stale `p-a`,
+                        // a newer foreground refresh discovers `/ai Fresh Chat` in `p-a` and
+                        // commits it to Store with a strictly greater sync epoch.
+                        let fg_epoch = Store::next_remote_sync_epoch();
+                        let guard = store_for_pb.lock().unwrap();
+                        let newer_list = vec![
+                            json!({
+                                "id": "ag-old",
+                                "title": "Old Chat",
+                                "harness": "codex",
+                                "model": "codex:gpt-5.4",
+                                "status": "idle",
+                                "updatedAt": 1000,
+                                "paseoBucket": "done",
+                                "paseoWorkspaceAnchor": true
+                            }),
+                            json!({
+                                "id": "ag-new-ai",
+                                "title": "/ai Fresh Chat",
+                                "harness": "codex",
+                                "model": "codex:gpt-5.4",
+                                "status": "idle",
+                                "updatedAt": 2000,
+                                "paseoBucket": "attention",
+                                "paseoWorkspaceAnchor": true
+                            }),
+                        ];
+                        guard
+                            .sync_remote_summaries(&remote_a_for_pb, &newer_list)
+                            .unwrap();
+                        assert!(guard.advance_remote_sync_epoch(&remote_a_for_pb.key, fg_epoch));
+                        // Round 3 Blocker #1: user also adds a previously hidden project `p-c`
+                        // (not in reconnect's `selection.added` or mirrored repos) and foreground
+                        // refreshes its session while reconnect is still in flight.
+                        let remote_c = guard
+                            .remember_remote_project(
+                                "srv-devbox-boe",
+                                &json!({"id": "p-c", "cwd": "/data00/code/hidden-c", "name": "hidden-c"}),
+                            )
+                            .unwrap();
+                        let c_epoch = Store::next_remote_sync_epoch();
+                        guard
+                            .sync_remote_summaries(
+                                &remote_c,
+                                &[json!({
+                                    "id": "ag-hidden-c",
+                                    "title": "Manually Added Project Chat",
+                                    "harness": "codex",
+                                    "model": "codex:gpt-5.4",
+                                    "status": "idle",
+                                    "updatedAt": 2500,
+                                    "paseoBucket": "done",
+                                    "paseoWorkspaceAnchor": true
+                                })],
+                            )
+                            .unwrap();
+                        assert!(guard.advance_remote_sync_epoch(&remote_c.key, c_epoch));
+                        Ok(json!([{
+                            "id": "ag-b",
+                            "title": "Repo B Chat",
+                            "harness": "codex",
+                            "model": "codex:gpt-5.4",
+                            "status": "idle",
+                            "updatedAt": 1500,
+                            "paseoBucket": "done",
+                            "paseoWorkspaceAnchor": true
+                        }]))
+                    }
+                    _ => Ok(json!([])),
+                },
+                _ => Err(format!("unexpected boe method {method}")),
+            },
+        );
+        let boe_endpoint = boe_server.endpoint.clone();
+        let local_server = MockLoopbackHost::spawn(
+            "srv-mac",
+            TOKEN,
+            vec!["sessions", "paseo.workspaces"],
+            move |method, _| match method {
+                "paseo.hosts.connect" => Ok(json!({
+                    "serverId": "srv-devbox-boe",
+                    "label": "devbox-boe",
+                    "status": "online",
+                    "endpoint": boe_endpoint,
+                    "isRemote": true,
+                })),
+                _ => Err(format!("unexpected local method {method}")),
+            },
+        );
+
+        let connections = Arc::new(Connections::new(&dir));
+        connections
+            .connect("Paseo".into(), local_server.endpoint.clone(), TOKEN.into())
+            .unwrap();
+        connections
+            .connect("devbox-boe".into(), boe_server.endpoint.clone(), TOKEN.into())
+            .unwrap();
+
+        let selection = ProjectSelection {
+            default_names: vec![],
+            added: vec![proj_a.into(), proj_b.into()],
+            removed: vec![],
+            mirror_repos: vec![],
+        };
+        let connected = connect_remote_host(
+            &dir,
+            &store,
+            &connections,
+            "srv-mac",
+            "srv-devbox-boe",
+            &selection,
+        )
+        .expect("reconnect succeeded");
+
+        // `p-a` must NOT be in `synced_project_epochs`, while `p-b` IS synced,
+        // and `ag-new-ai` must still exist in Store!
+        assert!(
+            !connected.synced_project_epochs.contains_key(proj_a),
+            "stale reconnect snapshot for repo-a must be skipped: {:?}",
+            connected.synced_project_epochs
+        );
+        assert!(
+            connected.synced_project_epochs.contains_key(proj_b),
+            "fresh reconnect snapshot for repo-b must still apply"
+        );
+        let surviving = store
+            .lock()
+            .unwrap()
+            .find_remote_session_id("srv-devbox-boe", "ag-new-ai")
+            .unwrap();
+        assert!(
+            surviving.is_some(),
+            "newer /ai session must remain mapped in Store after slower reconnect finishes"
+        );
+        let surviving_c = store
+            .lock()
+            .unwrap()
+            .find_remote_session_id("srv-devbox-boe", "ag-hidden-c")
+            .unwrap();
+        assert!(
+            surviving_c.is_some(),
+            "sessions in a project added during reconnect must survive compact_remote_cache"
+        );
 
         drop(boe_server);
         drop(local_server);

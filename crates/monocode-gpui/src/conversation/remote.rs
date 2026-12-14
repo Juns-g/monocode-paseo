@@ -654,8 +654,24 @@ impl Conversation {
             && !self.summary.has_messages
             && self.remote_state.capabilities.contains("paseo.workspaces")
     }
+    pub(super) fn paseo_host_draft(&self, cx: &gpui::App) -> bool {
+        self.is_remote()
+            && self.remote_state.unbound
+            && !self.summary.has_messages
+            && cx
+                .try_global::<crate::settings::Preferences>()
+                .is_some_and(crate::paseo_host::project_ui)
+    }
     pub(super) fn is_remote(&self) -> bool {
         self.summary.cwd.starts_with("remote://")
+    }
+    #[cfg(test)]
+    pub(crate) fn set_remote_client(&mut self, client: Arc<monocode_core::remote::Connections>) {
+        self.remote_state.client = Some(client);
+    }
+    #[cfg(test)]
+    pub(crate) fn remote_error(&self) -> Option<&str> {
+        self.remote_state.error.as_deref()
     }
     pub(crate) fn remote_connection_error(&mut self, error: &str, cx: &mut Context<Self>) {
         if self.is_remote() && !self.busy {
@@ -1804,6 +1820,146 @@ impl Conversation {
                     .description(description)
                     .icon(if is_wt { "folder-tree" } else { "folder" })
                     .checked(self.settings.remote_workspace_id.as_deref() == Some(id))
+                    .into(),
+                );
+            }
+        }
+        items
+    }
+    pub(super) fn paseo_draft_host_trigger(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let prefs = cx.try_global::<crate::settings::Preferences>()?;
+        let hosts: Vec<crate::paseo_host::RemoteHostInfo> = prefs
+            .extra
+            .get(crate::paseo_host::PASEO_HOSTS)
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        if hosts.len() <= 1 {
+            return None;
+        }
+        let current_env = monocode_core::remote::parse_remote_path(&self.summary.cwd)
+            .map(|p| p.environment_id);
+        let current = hosts
+            .iter()
+            .find(|h| h.server_id.as_deref() == current_env.as_deref() && current_env.is_some())
+            .or_else(|| hosts.iter().find(|h| !h.is_remote))?;
+        let display_name = crate::shell::footer_status::host_display_name(current);
+        let (_, dot_color, _, _) = crate::shell::footer_status::host_visual(current, None);
+        let enabled = self.can_switch_draft_host(cx);
+        let dimmed = !enabled;
+        let open = self.menu_is(ComposerMenu::Host);
+        Some(
+            div()
+                .id("composer-host")
+                .debug_selector(|| "paseo-host-selector".into())
+                .role(Role::Button)
+                .aria_label(format!("{}: {}", crate::i18n::t("Target host"), display_name))
+                .aria_expanded(open)
+                .cursor_pointer()
+                .min_w_0()
+                .h(px(24.))
+                .ml(px(-6.))
+                .px(px(6.))
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(12.))
+                .text_color(if open { content(1.) } else { content(0.65) })
+                .when(open, |d| d.bg(content(0.08)))
+                .when(!open, |d| {
+                    d.hover(|s| s.bg(content(0.08)).text_color(content(1.)))
+                })
+                .when(dimmed, |d| d.opacity(0.4))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(self.host_anchor.probe())
+                .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
+                .child(
+                    div()
+                        .max_w(px(160.))
+                        .min_w_0()
+                        .truncate()
+                        .child(display_name),
+                )
+                .child(icon("chevron-down", 12.).text_color(content(0.45)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if enabled {
+                        this.toggle_menu(ComposerMenu::Host, window, cx);
+                    }
+                }))
+                .into_any_element(),
+        )
+    }
+    pub(super) fn paseo_host_menu_items(&self, cx: &gpui::App) -> Vec<MenuItem> {
+        let Some(prefs) = cx.try_global::<crate::settings::Preferences>() else {
+            return Vec::new();
+        };
+        let hosts: Vec<crate::paseo_host::RemoteHostInfo> = prefs
+            .extra
+            .get(crate::paseo_host::PASEO_HOSTS)
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let current_env = monocode_core::remote::parse_remote_path(&self.summary.cwd)
+            .map(|p| p.environment_id);
+        let default_host = prefs
+            .default_new_chat_host
+            .as_deref()
+            .filter(|s| !s.is_empty());
+        let mut items = Vec::with_capacity(hosts.len() + 3);
+        items.push(MenuItem::Header(crate::i18n::t("Target host").into()));
+        for host in &hosts {
+            let is_current = host
+                .server_id
+                .as_deref()
+                .is_some_and(|id| current_env.as_deref() == Some(id));
+            let is_default = host
+                .server_id
+                .as_deref()
+                .is_some_and(|id| default_host == Some(id));
+            let (status_label, dot_color, selectable, _) =
+                crate::shell::footer_status::host_visual(host, None);
+            let value = if is_default {
+                format!("{status_label} · {}", crate::i18n::t("Default"))
+            } else {
+                status_label
+            };
+            let action_id = match &host.server_id {
+                Some(id) => format!("draft-host:{id}"),
+                None => format!("draft-host-unready:{}", host.registration_id),
+            };
+            items.push(
+                MenuAction::new(action_id, crate::shell::footer_status::host_display_name(host))
+                    .icon(if host.is_remote {
+                        "globe"
+                    } else {
+                        "circle-dot"
+                    })
+                    .icon_color(dot_color)
+                    .value(value)
+                    .checked(is_current)
+                    .disabled(!selectable)
+                    .into(),
+            );
+        }
+        if let Some(current_id) = current_env.as_deref() {
+            items.push(MenuItem::Separator);
+            if default_host == Some(current_id) {
+                items.push(
+                    MenuAction::new(
+                        "default-host:clear",
+                        crate::i18n::t("Use current project as default"),
+                    )
+                    .icon("check")
+                    .into(),
+                );
+            } else {
+                items.push(
+                    MenuAction::new(
+                        format!("default-host:{current_id}"),
+                        crate::i18n::t("Set as default for new chats"),
+                    )
+                    .icon("pin")
                     .into(),
                 );
             }

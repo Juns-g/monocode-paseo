@@ -1,6 +1,7 @@
 mod accounts;
 mod actions;
-mod footer_status;
+pub(crate) mod footer_status;
+mod host_routing;
 mod app_commands;
 mod app_views;
 mod automation_runs;
@@ -518,6 +519,8 @@ pub(crate) enum MenuTarget {
     Actions,
     /// The footer host connection status menu.
     FooterHosts,
+    /// The sidebar New Chat host picker menu.
+    NewChatHost,
     /// The title strip's new-tab button, when terminals open in the title bar.
     NewTab,
 }
@@ -793,9 +796,17 @@ pub(crate) struct Shell {
     remote_dir: std::path::PathBuf,
     remote: Arc<monocode_core::remote::Connections>,
     paseo_connecting_host: Option<String>,
+    paseo_auto_connecting: HashSet<String>,
+    paseo_auto_connect_backoff: HashMap<String, std::time::Instant>,
+    paseo_imported_hosts: HashSet<String>,
+    paseo_mirror_discovering: HashSet<String>,
     paseo_hosts_refreshing: bool,
     remote_project_picker: Option<remote_projects::Open>,
     remote_refreshing: bool,
+    background_remote_refreshing: bool,
+    background_remote_cursor: usize,
+    project_archive_revision: u64,
+    remote_project_applied_epoch: HashMap<String, u64>,
     remote_revisions: HashMap<String, String>,
     remote_details: HashMap<i64, serde_json::Value>,
     remote_marks: HashMap<i64, (bool, bool)>,
@@ -835,6 +846,10 @@ pub(crate) struct Shell {
     footer_hosts_anchor: AnchorSlot,
     footer_agents_anchor: AnchorSlot,
     global_agents_open: bool,
+    global_agents_tab: footer_status::GlobalAgentsTab,
+    new_chat_host_anchor: AnchorSlot,
+    switching_draft_host: Option<i64>,
+    fan_out_sources: HashMap<i64, usize>,
     new_tab_anchor: AnchorSlot,
     /// The dock terminal each action last ran in, by project and action id.
     action_terminals: HashMap<(String, String), gpui::WeakEntity<Terminal>>,
@@ -912,6 +927,7 @@ pub(crate) struct Shell {
     /// User navigation invalidates pending requests that would otherwise
     /// focus a new session in a tab or project the user has already left.
     navigation_revision: u64,
+    host_route_revision: u64,
     pending_project_blanks: HashSet<String>,
     new_tab_task: Option<gpui::Task<()>>,
     worktree_focus: HashMap<String, crate::worktree_switcher::WorktreeFocus>,
@@ -1052,6 +1068,7 @@ impl Shell {
         .detach();
         let remote_clock = cx.spawn(async move |this, cx| {
             let mut ticks: u64 = 0;
+            let mut due_ticks: u64 = 0;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(3))
@@ -1069,8 +1086,20 @@ impl Shell {
                 if !due {
                     continue;
                 }
+                due_ticks = due_ticks.wrapping_add(1);
+                let poll_background = due_ticks.is_multiple_of(2);
+                let poll_hosts =
+                    !cfg!(test) && crate::paseo_host::active() && ticks.is_multiple_of(20);
                 if this
-                    .update(cx, |this, cx| this.refresh_remote_projects(cx))
+                    .update(cx, |this, cx| {
+                        this.refresh_remote_projects(cx);
+                        if poll_background {
+                            this.refresh_background_remote_projects(cx);
+                        }
+                        if poll_hosts {
+                            this.refresh_paseo_hosts(cx);
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -1254,9 +1283,17 @@ impl Shell {
             remote_dir,
             remote,
             paseo_connecting_host: None,
+            paseo_auto_connecting: HashSet::new(),
+            paseo_auto_connect_backoff: HashMap::new(),
+            paseo_imported_hosts: HashSet::new(),
+            paseo_mirror_discovering: HashSet::new(),
             paseo_hosts_refreshing: false,
             remote_project_picker: None,
             remote_refreshing: false,
+            background_remote_refreshing: false,
+            background_remote_cursor: 0,
+            project_archive_revision: 0,
+            remote_project_applied_epoch: HashMap::new(),
             remote_revisions: HashMap::new(),
             remote_details: Default::default(),
             remote_marks: HashMap::new(),
@@ -1291,6 +1328,10 @@ impl Shell {
             footer_hosts_anchor: AnchorSlot::default(),
             footer_agents_anchor: AnchorSlot::default(),
             global_agents_open: false,
+            global_agents_tab: footer_status::GlobalAgentsTab::default(),
+            new_chat_host_anchor: AnchorSlot::default(),
+            switching_draft_host: None,
+            fan_out_sources: HashMap::new(),
             new_tab_anchor: AnchorSlot::default(),
             action_terminals: HashMap::new(),
             deleting: HashSet::new(),
@@ -1355,6 +1396,7 @@ impl Shell {
             history: VisitHistory::default(),
             preview_tabs: crate::paseo_host::active(),
             navigation_revision: 0,
+            host_route_revision: 0,
             pending_project_blanks: HashSet::new(),
             new_tab_task: None,
             worktree_focus,
@@ -1548,6 +1590,14 @@ impl Shell {
             })
             .detach();
         }
+        if !cfg!(test) && crate::paseo_host::active() {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.auto_connect_remote_paseo_hosts(cx);
+                });
+            })
+            .detach();
+        }
         this
     }
     fn update_chat_visibility(&mut self, cx: &mut Context<Self>) {
@@ -1604,6 +1654,9 @@ impl Shell {
         self.trim_session_histories(&shown, cx);
     }
     fn add(&mut self, summary: Session, cx: &mut Context<Self>) {
+        if summary.cwd.starts_with("remote://") {
+            self.bump_remote_index_epoch(&summary.cwd);
+        }
         self.workspace.add_project(&summary.cwd);
         self.add_loaded(summary, cx);
     }
@@ -1694,6 +1747,18 @@ impl Shell {
             &view,
             move |this, _, event: &crate::conversation::ArchiveSubagentsRequest, cx| {
                 this.archive_subagents(id, event.clone(), cx);
+            },
+        ));
+        self.observations.push(cx.subscribe(
+            &view,
+            |this, _, event: &crate::conversation::SwitchDraftHost, cx| {
+                this.switch_draft_host(event.clone(), cx);
+            },
+        ));
+        self.observations.push(cx.subscribe(
+            &view,
+            |this, _, event: &crate::conversation::SetDefaultNewChatHost, cx| {
+                this.handle_set_default_new_chat_host(event, cx);
             },
         ));
         self.observations.push(cx.subscribe(
@@ -5133,7 +5198,10 @@ impl Shell {
         cx.notify();
     }
     fn ensure_project_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.active.is_some() || self.mono_active(cx) {
+        if self.workspace.active.is_some()
+            || self.mono_active(cx)
+            || self.project_is_archived_or_removed(&self.workspace.project)
+        {
             return;
         }
         if let Some(id) = self.order.iter().copied().find(|id| {
@@ -5162,9 +5230,11 @@ impl Shell {
         }
     }
     fn add_paseo_project(&mut self, path: &str, cx: &mut Context<Self>) {
-        if !crate::paseo_host::project_ui(&self.workspace.preferences)
-            || self.workspace.projects.iter().any(|p| p == path)
-        {
+        if !crate::paseo_host::project_ui(&self.workspace.preferences) {
+            return;
+        }
+        self.workspace.archived_projects.retain(|p| p != path);
+        if self.workspace.projects.iter().any(|p| p == path) {
             return;
         }
         let mut config = crate::paseo_host::ProjectSelection::read(
@@ -5176,16 +5246,31 @@ impl Shell {
         if !config.added.iter().any(|p| p == path) {
             config.added.push(path.into());
         }
+        config.removed.retain(|p| p != path);
         self.workspace.preferences.extra.insert(
             crate::paseo_host::PROJECT_SELECTION.into(),
             serde_json::to_value(config).expect("project selection"),
         );
-        self.workspace.projects.push(path.into());
+        self.workspace.add_project(path);
+        self.remote_revisions.remove(path);
+        if path.starts_with("remote://")
+            && let Ok(guard) = self.store.try_lock()
+        {
+            guard.bump_remote_sync_epoch(path);
+        }
         self.workspace.preferences.extra.insert(
             "paseo_visible_projects".into(),
             serde_json::json!(self.workspace.projects),
         );
         self.persist(cx);
+        if !self.paseo_imported_hosts.is_empty()
+            && self.paseo_local_environment().is_some_and(|local| {
+                monocode_core::remote::parse_remote_path(path)
+                    .is_some_and(|parsed| parsed.environment_id == local)
+            })
+        {
+            self.discover_mirrored_remote_projects(cx);
+        }
     }
     pub(crate) fn paseo_local_environment(&self) -> Option<&str> {
         self.workspace
@@ -5312,30 +5397,49 @@ impl Shell {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.paseo_hosts_refreshing = false;
-                if let Ok(hosts) = result
-                    && this.paseo_hosts() != hosts
-                {
-                    this.workspace.preferences.extra.insert(
-                        crate::paseo_host::PASEO_HOSTS.into(),
-                        serde_json::to_value(&hosts).unwrap_or_default(),
-                    );
-                    if let Some(target) = this
-                        .menu
-                        .as_ref()
-                        .map(|m| m.target.clone())
-                        .filter(|t| matches!(t, MenuTarget::Header | MenuTarget::FooterHosts))
-                    {
-                        let mut new_events = Vec::new();
-                        let (_, items, _, _) =
-                            this.menu_items(&target, &mut new_events, window, cx);
-                        if let Some(open) = &mut this.menu {
-                            open._events = new_events;
-                            open.menu
-                                .update(cx, |menu, cx| menu.replace_items(items, cx));
+                if let Ok(hosts) = result {
+                    for host in &hosts {
+                        if host.is_remote
+                            && (!footer_status::host_enabled(host)
+                                || (!host.connected && host.status != "online"))
+                            && let Some(id) = host.server_id.as_deref()
+                        {
+                            this.paseo_imported_hosts.remove(id);
                         }
                     }
-                    this.invalidate_chrome(cx);
-                    cx.notify();
+                    if this.paseo_hosts() != hosts {
+                        this.workspace.preferences.extra.insert(
+                            crate::paseo_host::PASEO_HOSTS.into(),
+                            serde_json::to_value(&hosts).unwrap_or_default(),
+                        );
+                        cx.set_global(this.workspace.preferences.clone());
+                        if let Some(target) = this
+                            .menu
+                            .as_ref()
+                            .map(|m| m.target.clone())
+                            .filter(|t| {
+                                matches!(
+                                    t,
+                                    MenuTarget::Header
+                                        | MenuTarget::FooterHosts
+                                        | MenuTarget::NewChatHost
+                                )
+                            })
+                        {
+                            let mut new_events = Vec::new();
+                            let (_, items, _, _) =
+                                this.menu_items(&target, &mut new_events, window, cx);
+                            if let Some(open) = &mut this.menu {
+                                open._events = new_events;
+                                open.menu
+                                    .update(cx, |menu, cx| menu.replace_items(items, cx));
+                            }
+                        }
+                        this.invalidate_chrome(cx);
+                        cx.notify();
+                    }
+                    this.auto_connect_remote_paseo_hosts(cx);
+                    this.discover_mirrored_remote_projects(cx);
                 }
             });
         })
@@ -5397,24 +5501,16 @@ impl Shell {
         };
         if target_server_id == local_env {
             let prefix = format!("remote://{local_env}/");
-            let all_projects: Vec<String> = self
-                .workspace
-                .preferences
-                .extra
-                .get("paseo_all_projects")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
             let target = preferred_project
                 .filter(|p| p.starts_with(&prefix))
                 .or_else(|| {
-                    self.workspace
-                        .projects
-                        .iter()
-                        .find(|p| p.starts_with(&prefix))
-                        .cloned()
-                })
-                .or_else(|| all_projects.into_iter().find(|p| p.starts_with(&prefix)));
+                    self.resolve_project_on_host(
+                        &local_env,
+                        Some(&self.workspace.project),
+                        &[],
+                        &[],
+                    )
+                });
             if let Some(project_key) = target {
                 self.add_paseo_project(&project_key, cx);
                 self.prime_paseo_project_tab(&project_key);
@@ -5427,6 +5523,7 @@ impl Shell {
             return;
         }
         self.paseo_connecting_host = Some(target_server_id.clone());
+        self.paseo_auto_connect_backoff.remove(&target_server_id);
         self.error = None;
         self.invalidate_chrome(cx);
         cx.notify();
@@ -5434,12 +5531,7 @@ impl Shell {
         let directory = self.remote_dir.clone();
         let store = self.store.clone();
         let connections = self.remote.clone();
-        let selection = crate::paseo_host::ProjectSelection::read(
-            self.workspace
-                .preferences
-                .extra
-                .get(crate::paseo_host::PROJECT_SELECTION),
-        );
+        let selection = self.paseo_remote_project_selection();
         let work = cx.background_executor().spawn(async move {
             crate::paseo_host::connect_remote_host(
                 &directory,
@@ -5456,99 +5548,20 @@ impl Shell {
                 this.paseo_connecting_host = None;
                 match result {
                     Ok(connected) => {
-                        let mut hosts = this.paseo_hosts();
-                        for h in &mut hosts {
-                            if h.server_id.as_deref() == Some(connected.server_id.as_str()) {
-                                h.connected = true;
-                                h.status = "online".into();
-                                if !connected.label.is_empty() {
-                                    h.label = connected.label.clone();
-                                }
-                            }
-                        }
-                        this.workspace.preferences.extra.insert(
-                            crate::paseo_host::PASEO_HOSTS.into(),
-                            serde_json::to_value(&hosts).unwrap_or_default(),
-                        );
-
-                        let mut all: Vec<String> = this
-                            .workspace
-                            .preferences
-                            .extra
-                            .get("paseo_all_projects")
-                            .cloned()
-                            .and_then(|v| serde_json::from_value(v).ok())
-                            .unwrap_or_default();
-                        for key in &connected.all_projects {
-                            if !all.iter().any(|existing| existing == key) {
-                                all.push(key.clone());
-                            }
-                        }
-                        this.workspace
-                            .preferences
-                            .extra
-                            .insert("paseo_all_projects".into(), serde_json::json!(all));
-
-                        for (key, label) in connected.labels {
-                            this.workspace
-                                .project_appearance
-                                .entry(key)
-                                .or_insert_with(|| {
-                                    monocode_core::project_appearance::ProjectAppearance {
-                                        name: label,
-                                        ..Default::default()
-                                    }
-                                });
-                        }
-                        for (key, path) in connected.icons {
-                            this.workspace
-                                .project_appearance
-                                .entry(key)
-                                .or_default()
-                                .logo = Some(path);
-                        }
-
-                        let previous: HashMap<i64, Option<String>> = connected
-                            .presentation
-                            .keys()
-                            .map(|id| {
-                                (
-                                    *id,
-                                    this.remote_details
-                                        .get(id)
-                                        .and_then(|d| d["bucket"].as_str())
-                                        .map(str::to_owned),
-                                )
-                            })
-                            .collect();
-                        this.remote_details.extend(connected.presentation);
-                        for (summary, running, waiting, draft) in connected.summaries {
-                            let id = summary.id;
-                            this.started_by.remove(&id);
-                            if let Some(parent) = connected.started_by.get(&id) {
-                                this.started_by.insert(id, *parent);
-                            }
-                            if draft {
-                                this.draft_sessions.insert(id);
-                            } else {
-                                this.draft_sessions.remove(&id);
-                            }
-                            if !this.session_summaries.contains_key(&id) {
-                                this.order.push(id);
-                            }
-                            this.session_summaries.insert(id, summary);
-                            let before = previous.get(&id).and_then(|b| b.as_deref());
-                            this.apply_remote_row(id, before, running, waiting, cx);
-                        }
-
-                        for p in &connected.projects {
-                            this.add_paseo_project(p, cx);
-                        }
-                        let prefix = format!("remote://{}/", connected.server_id);
+                        let source_project = this.workspace.project.clone();
+                        let (server_id, projects, all_projects) =
+                            this.apply_connected_remote_host(connected, cx);
+                        let prefix = format!("remote://{server_id}/");
                         let target = preferred_project
                             .filter(|p| p.starts_with(&prefix))
-                            .or_else(|| connected.projects.first().cloned())
-                            .or_else(|| connected.all_projects.first().cloned());
+                            .or_else(|| {
+                                this.resolve_project_on_host(
+                                    &server_id,
+                                    Some(&source_project),
+                                    &projects,
+                                    &all_projects,
+                                )
+                            });
                         if let Some(project_key) = target {
                             this.add_paseo_project(&project_key, cx);
                             this.prime_paseo_project_tab(&project_key);
@@ -5598,12 +5611,7 @@ impl Shell {
         let directory = self.remote_dir.clone();
         let store = self.store.clone();
         let connections = self.remote.clone();
-        let selection = crate::paseo_host::ProjectSelection::read(
-            self.workspace
-                .preferences
-                .extra
-                .get(crate::paseo_host::PROJECT_SELECTION),
-        );
+        let selection = self.paseo_remote_project_selection();
         let work = cx.background_executor().spawn(async move {
             crate::paseo_host::ensure_remote_agent_session(
                 &directory,
@@ -5624,90 +5632,7 @@ impl Shell {
                 match result {
                     Ok(opened) => {
                         if let Some(connected) = opened.connected_host {
-                            let mut hosts = this.paseo_hosts();
-                            for h in &mut hosts {
-                                if h.server_id.as_deref() == Some(connected.server_id.as_str()) {
-                                    h.connected = true;
-                                    h.status = "online".into();
-                                    if !connected.label.is_empty() {
-                                        h.label = connected.label.clone();
-                                    }
-                                }
-                            }
-                            this.workspace.preferences.extra.insert(
-                                crate::paseo_host::PASEO_HOSTS.into(),
-                                serde_json::to_value(&hosts).unwrap_or_default(),
-                            );
-                            let mut all: Vec<String> = this
-                                .workspace
-                                .preferences
-                                .extra
-                                .get("paseo_all_projects")
-                                .cloned()
-                                .and_then(|v| serde_json::from_value(v).ok())
-                                .unwrap_or_default();
-                            for key in &connected.all_projects {
-                                if !all.iter().any(|existing| existing == key) {
-                                    all.push(key.clone());
-                                }
-                            }
-                            this.workspace
-                                .preferences
-                                .extra
-                                .insert("paseo_all_projects".into(), serde_json::json!(all));
-                            for (key, label) in connected.labels {
-                                this.workspace
-                                    .project_appearance
-                                    .entry(key)
-                                    .or_insert_with(|| {
-                                        monocode_core::project_appearance::ProjectAppearance {
-                                            name: label,
-                                            ..Default::default()
-                                        }
-                                    });
-                            }
-                            for (key, path) in connected.icons {
-                                this.workspace
-                                    .project_appearance
-                                    .entry(key)
-                                    .or_default()
-                                    .logo = Some(path);
-                            }
-                            let previous: HashMap<i64, Option<String>> = connected
-                                .presentation
-                                .keys()
-                                .map(|id| {
-                                    (
-                                        *id,
-                                        this.remote_details
-                                            .get(id)
-                                            .and_then(|d| d["bucket"].as_str())
-                                            .map(str::to_owned),
-                                    )
-                                })
-                                .collect();
-                            this.remote_details.extend(connected.presentation);
-                            for (summary, running, waiting, draft) in connected.summaries {
-                                let id = summary.id;
-                                this.started_by.remove(&id);
-                                if let Some(parent) = connected.started_by.get(&id) {
-                                    this.started_by.insert(id, *parent);
-                                }
-                                if draft {
-                                    this.draft_sessions.insert(id);
-                                } else {
-                                    this.draft_sessions.remove(&id);
-                                }
-                                if !this.session_summaries.contains_key(&id) {
-                                    this.order.push(id);
-                                }
-                                this.session_summaries.insert(id, summary);
-                                let before = previous.get(&id).and_then(|b| b.as_deref());
-                                this.apply_remote_row(id, before, running, waiting, cx);
-                            }
-                            for p in &connected.projects {
-                                this.add_paseo_project(p, cx);
-                            }
+                            this.apply_connected_remote_host(connected, cx);
                         }
                         if let Some(label) = opened.project_label {
                             this.workspace
@@ -5728,6 +5653,7 @@ impl Shell {
                                 .logo = Some(icon_path);
                         }
                         this.add_paseo_project(&opened.project_key, cx);
+                        this.bump_remote_index_epoch(&opened.project_key);
                         let id = opened.session_id;
                         let before = this
                             .remote_details
@@ -5742,7 +5668,7 @@ impl Shell {
                         } else {
                             this.draft_sessions.remove(&id);
                         }
-                        if !this.session_summaries.contains_key(&id) {
+                        if !this.order.contains(&id) {
                             this.order.push(id);
                         }
                         this.session_summaries.insert(id, opened.summary);
@@ -5802,6 +5728,22 @@ impl Shell {
         .detach();
     }
     pub(super) fn new_chat(&mut self, cx: &mut Context<Self>) {
+        let current_env = monocode_core::remote::parse_remote_path(&self.workspace.project)
+            .map(|p| p.environment_id);
+        if let Some(target_host) = self.effective_new_chat_host()
+            && (current_env.as_deref() != Some(target_host.as_str())
+                || self.remote_host_needs_reconnect(&target_host))
+        {
+            self.new_chat_on_host(target_host, cx);
+            return;
+        }
+        if crate::paseo_host::project_ui(&self.workspace.preferences)
+            && let Some(env) = current_env
+            && self.remote_host_needs_reconnect(&env)
+        {
+            self.new_chat_on_host(env, cx);
+            return;
+        }
         self.create_session(self.default_choice(cx), false, cx);
     }
     fn create(&mut self, kind: Kind, cx: &mut Context<Self>) {
@@ -5825,9 +5767,25 @@ impl Shell {
         folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let store = self.store.clone();
         let cwd = self.workspace.project.clone();
+        self.create_session_in_project(cwd, choice, only_if_empty, folder, false, cx);
+    }
+    pub(super) fn create_session_in_project(
+        &mut self,
+        cwd: String,
+        choice: new_chat_choice::NewChatChoice,
+        only_if_empty: bool,
+        folder: Option<String>,
+        switch_project: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.store.clone();
         let focus = self.worktree_focus.get(&cwd).cloned();
+        // Capture the owning folder project synchronously so toggling cross-host
+        // aggregation before creation finishes never drops folder membership.
+        let folder_owner = folder
+            .as_ref()
+            .map(|_| self.sidebar_groups_owner_for(&cwd));
         // The project folder as a selected checkout is not a separate worktree.
         let copy = focus.clone().filter(|f| {
             monocode_core::files::path_key(&f.path) != monocode_core::files::path_key(&cwd)
@@ -5836,7 +5794,11 @@ impl Shell {
         if only_if_empty && !self.pending_project_blanks.insert(blank_key.clone()) {
             return;
         }
+        if !only_if_empty {
+            self.host_route_revision += 1;
+        }
         let navigation_revision = self.navigation_revision;
+        let archive_revision = self.project_archive_revision;
         let defaults = session_loading::NewSessionDefaults::read(
             choice,
             &cwd,
@@ -5861,14 +5823,32 @@ impl Shell {
                 match result {
                     Ok((summary, settings)) => {
                         let id = summary.id;
+                        if this.project_is_archived_or_removed(&cwd) {
+                            if only_if_empty || this.project_archive_revision != archive_revision {
+                                let store = this.store.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ =
+                                            monocode_core::store::Store::delete_shared(&store, id);
+                                    })
+                                    .detach();
+                                this.invalidate_chrome(cx);
+                                cx.notify();
+                                return;
+                            }
+                            // Explicit creation (`!only_if_empty`) inside an already-archived
+                            // project (e.g. opened via Cmd+K history) restores both archive stores.
+                            this.add_paseo_project(&cwd, cx);
+                        }
                         this.add(summary, cx);
-                        if let Some(folder) = &folder {
-                            let groups = this.groups.entry(cwd.clone()).or_default();
+                        if let (Some(folder), Some(group_project)) = (&folder, &folder_owner) {
+                            let _ = this.ensure_groups_for(group_project);
+                            let groups = this.groups.entry(group_project.clone()).or_default();
                             groups.add_to_folder(folder, id);
                             let groups = groups.clone();
-                            let project = cwd.clone();
+                            let save_project = group_project.clone();
                             this.store_write("save folders", cx, move |store| {
-                                store.save_groups(&project, &groups)
+                                store.save_groups(&save_project, &groups)
                             });
                         }
                         if let Some(view) = this.sessions.get(&id) {
@@ -5877,7 +5857,8 @@ impl Shell {
                         this.seed_worktree(id, copy.as_ref(), cx);
                         // A pending blank belongs to the copy that requested it;
                         // navigation to another copy must never redirect that request.
-                        if this.workspace.project != cwd
+                        let stale_project = !switch_project && this.workspace.project != cwd;
+                        if stale_project
                             || this.worktree_focus.get(&cwd).map(|f| &f.path)
                                 != focus.as_ref().map(|f| &f.path)
                             || if only_if_empty {
@@ -6627,7 +6608,10 @@ impl Shell {
                 cx.notify();
             }),
         );
-        let refresh_hosts = matches!(target, MenuTarget::Header | MenuTarget::FooterHosts);
+        let refresh_hosts = matches!(
+            target,
+            MenuTarget::Header | MenuTarget::FooterHosts | MenuTarget::NewChatHost
+        );
         self.global_agents_open = false;
         self.menu = Some(ShellMenu {
             target,
@@ -6671,7 +6655,13 @@ impl Shell {
             MenuTarget::FooterHosts => (
                 crate::i18n::t("Hosts").into(),
                 self.footer_hosts_menu_items(),
-                240.,
+                260.,
+                MenuStyle::Explorer,
+            ),
+            MenuTarget::NewChatHost => (
+                crate::i18n::t("New chat on host").into(),
+                self.new_chat_host_menu_items(),
+                260.,
                 MenuStyle::Explorer,
             ),
             MenuTarget::NewTab => (
@@ -6926,7 +6916,11 @@ impl Shell {
                     |this, _, picked: &ProjectPicked, window, cx| {
                         this.close_menu(cx);
                         match picked {
-                            ProjectPicked::Project(path) if *path != this.workspace.project => {
+                            ProjectPicked::Project(path)
+                                if *path != this.workspace.project
+                                    || !this.workspace.projects.iter().any(|p| p == path)
+                                    || this.project_is_archived_or_removed(path) =>
+                            {
                                 this.select_paseo_project_or_connect(path.clone(), window, cx);
                             }
                             ProjectPicked::Project(_) | ProjectPicked::Mono(_) => {}
@@ -7139,6 +7133,7 @@ impl Shell {
             MenuTarget::RunningTerminals => self.run_running_terminals_menu(action, window, cx),
             MenuTarget::Actions => self.run_actions_menu(action, window, cx),
             MenuTarget::FooterHosts => self.run_footer_hosts_menu(action, window, cx),
+            MenuTarget::NewChatHost => self.run_new_chat_host_menu(action, cx),
             MenuTarget::NewTab => match action {
                 "terminal" => self.new_title_terminal(window, cx),
                 _ => self.new_chat(cx),
@@ -7602,6 +7597,9 @@ impl Shell {
                 )
             });
         let suffix = self.session_suffix(id, &session, compact, cx);
+        let remote_host_tag = (!nested)
+            .then(|| self.aggregated_remote_host_label(&session.summary.cwd))
+            .flatten();
         let body = if compact {
             div()
                 .w_full()
@@ -7610,23 +7608,49 @@ impl Shell {
                 .gap(px(if nested { 6. } else { 8. }))
                 .child(mark)
                 .child(title)
+                .when_some(remote_host_tag, |d, host_tag| {
+                    d.child(
+                        div()
+                            .debug_selector(move || format!("session-host-{id}"))
+                            .flex_shrink_0()
+                            .max_w(px(84.))
+                            .truncate()
+                            .px(px(4.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(content(0.06))
+                            .text_size(px(10.))
+                            .line_height(px(13.))
+                            .text_color(content(0.45))
+                            .child(host_tag),
+                    )
+                })
                 .when(nested && session.summary.cwd != self.workspace.project, |d| {
-                    // A child from another project, as the child panel names it.
+                    // A child from another project or host, as the child panel names it.
+                    let tag = self
+                        .aggregated_remote_host_label(&session.summary.cwd)
+                        .filter(|_| {
+                            self.project_in_sidebar_scope(
+                                &self.workspace.project,
+                                &session.summary.cwd,
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            std::path::Path::new(&session.summary.cwd)
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or(&session.summary.cwd)
+                                .to_owned()
+                        });
                     d.child(
                         div()
                             .debug_selector(move || format!("session-project-{id}"))
                             .min_w_0()
-                            .max_w(px(72.))
+                            .max_w(px(78.))
                             .truncate()
                             .text_size(px(11.))
                             .text_color(content(0.4))
-                            .child(
-                                std::path::Path::new(&session.summary.cwd)
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .unwrap_or(&session.summary.cwd)
-                                    .to_owned(),
-                            ),
+                            .child(tag),
                     )
                 })
                 .when(has_badges, |d| d.child(badges))
@@ -7682,7 +7706,24 @@ impl Shell {
                                         .min_w_0()
                                         .truncate()
                                         .child(workspace_label),
-                                ),
+                                )
+                                .when_some(remote_host_tag, |d, host_tag| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(move || format!("session-host-{id}"))
+                                            .flex_shrink_0()
+                                            .max_w(px(84.))
+                                            .truncate()
+                                            .px(px(4.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(content(0.06))
+                                            .text_size(px(10.))
+                                            .line_height(px(12.))
+                                            .text_color(content(0.45))
+                                            .child(host_tag),
+                                    )
+                                }),
                         )
                         .when(has_badges, |d| d.child(badges))
                         .child(
@@ -7993,23 +8034,46 @@ impl Shell {
             .session_filters
             .time
             .start(monocode_core::time::now_ms());
+        let scope_projects = self.sidebar_scope_projects_for(project);
+        let paseo_ui = crate::paseo_host::project_ui(&self.workspace.preferences);
+        let lookup = (cross_parents.is_some() && paseo_ui).then(|| self.build_agent_lookup());
         // No selected worktree means the whole project, as in the desktop
         // sidebar. Tab restoration still uses the stricter execution scope.
         let listable = |id: i64| {
-            if let Some(parents) = cross_parents
-                && !self
-                    .started_by
-                    .get(&id)
-                    .is_some_and(|caller| parents.contains(caller))
-            {
-                return false;
+            if let Some(parents) = cross_parents {
+                let mut parent_match = None;
+                if let Some(lookup) = lookup.as_ref()
+                    && let Some(details) = self.remote_details.get(&id)
+                    && let Some((parent_agent_id, explicit_server)) =
+                        footer_status::detail_subagent_parent(details)
+                {
+                    let resolved = lookup
+                        .resolve(
+                            self.session_env_id(id).as_deref(),
+                            parent_agent_id,
+                            explicit_server,
+                        )
+                        .filter(|&p| p != id);
+                    if resolved.is_some() || explicit_server.is_some() {
+                        parent_match = Some(resolved.is_some_and(|p| parents.contains(&p)));
+                    }
+                }
+                let matches_parent = parent_match.unwrap_or_else(|| {
+                    self.started_by
+                        .get(&id)
+                        .is_some_and(|caller| parents.contains(caller))
+                });
+                if !matches_parent {
+                    return false;
+                }
             }
             let s = self.session_metadata(id, cx);
+            let in_scope = scope_projects.iter().any(|p| p == &s.summary.cwd);
             !self
                 .monos
                 .as_ref()
                 .is_some_and(|m| m.read(cx).hidden_session(id))
-                && (s.summary.cwd == project) == cross_parents.is_none()
+                && in_scope == cross_parents.is_none()
                 && s.summary.has_messages
                 && !self.orchestration_worker(id)
                 && (cross_parents.is_some() || self.in_sidebar_worktree_scope_for(project, id, cx))
@@ -9348,29 +9412,150 @@ impl Shell {
                                     .when(
                                         crate::paseo_host::project_ui(&self.workspace.preferences),
                                         |d| {
-                                            d.child(
-                                                div()
-                                                    .id("sidebar-new-chat")
-                                                    .debug_selector(|| "sidebar-new-chat".into())
-                                                    .role(Role::Button)
-                                                    .aria_label("New chat")
-                                                    .cursor(CursorStyle::Arrow)
-                                                    .h(px(28.))
-                                                    .px_2()
-                                                    .gap_1()
-                                                    .rounded_md()
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(12.))
-                                                    .text_color(content(1.))
-                                                    .bg(content(0.1))
-                                                    .hover(|s| s.bg(content(0.18)))
-                                                    .child(icon("plus", 14.))
-                                                    .child(crate::i18n::t("New chat"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.new_chat(cx)
-                                                    })),
-                                            )
+                                            let multi_host = self.paseo_hosts().len() > 1;
+                                            let host_menu_open =
+                                                self.menu_open(&MenuTarget::NewChatHost);
+                                            if multi_host {
+                                                d.child(
+                                                    div()
+                                                        .relative()
+                                                        .flex()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .h(px(28.))
+                                                        .rounded_md()
+                                                        .bg(content(0.1))
+                                                        .child(self.new_chat_host_anchor.probe())
+                                                        .child(
+                                                            div()
+                                                                .id("sidebar-new-chat")
+                                                                .debug_selector(|| {
+                                                                    "sidebar-new-chat".into()
+                                                                })
+                                                                .role(Role::Button)
+                                                                .aria_label("New chat")
+                                                                .cursor(CursorStyle::Arrow)
+                                                                .h_full()
+                                                                .pl(px(7.))
+                                                                .pr(px(6.))
+                                                                .gap_1()
+                                                                .rounded_l_md()
+                                                                .flex()
+                                                                .items_center()
+                                                                .text_size(px(12.))
+                                                                .text_color(content(1.))
+                                                                .hover(|s| s.bg(content(0.1)))
+                                                                .child(icon("plus", 13.))
+                                                                .child(crate::i18n::t("New chat"))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Right,
+                                                                    cx.listener(
+                                                                        |this,
+                                                                         event: &MouseDownEvent,
+                                                                         window,
+                                                                         cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.open_menu(
+                                                                                MenuTarget::NewChatHost,
+                                                                                Anchor::Point(
+                                                                                    event.position,
+                                                                                ),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.new_chat(cx)
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(1.))
+                                                                .h(px(14.))
+                                                                .bg(content(0.14)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("sidebar-new-chat-host")
+                                                                .debug_selector(|| {
+                                                                    "sidebar-new-chat-host".into()
+                                                                })
+                                                                .role(Role::Button)
+                                                                .aria_label(crate::i18n::t(
+                                                                    "Choose host for new chat",
+                                                                ))
+                                                                .aria_expanded(host_menu_open)
+                                                                .cursor(CursorStyle::Arrow)
+                                                                .w(px(20.))
+                                                                .h_full()
+                                                                .rounded_r_md()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_color(content(0.78))
+                                                                .when(host_menu_open, |d| {
+                                                                    d.bg(content(0.12))
+                                                                })
+                                                                .when(!host_menu_open, |d| {
+                                                                    d.hover(|s| {
+                                                                        s.bg(content(0.1))
+                                                                            .text_color(content(1.))
+                                                                    })
+                                                                })
+                                                                .child(icon("chevron-down", 11.))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        if this.menu_open(
+                                                                            &MenuTarget::NewChatHost,
+                                                                        ) {
+                                                                            this.close_menu(cx);
+                                                                        } else {
+                                                                            let anchor = Anchor::Slot(
+                                                                                this.new_chat_host_anchor
+                                                                                    .clone(),
+                                                                            );
+                                                                            this.open_menu(
+                                                                                MenuTarget::NewChatHost,
+                                                                                anchor,
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                            } else {
+                                                d.child(
+                                                    div()
+                                                        .id("sidebar-new-chat")
+                                                        .debug_selector(|| {
+                                                            "sidebar-new-chat".into()
+                                                        })
+                                                        .role(Role::Button)
+                                                        .aria_label("New chat")
+                                                        .cursor(CursorStyle::Arrow)
+                                                        .h(px(28.))
+                                                        .px_2()
+                                                        .gap_1()
+                                                        .rounded_md()
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(px(12.))
+                                                        .text_color(content(1.))
+                                                        .bg(content(0.1))
+                                                        .hover(|s| s.bg(content(0.18)))
+                                                        .child(icon("plus", 14.))
+                                                        .child(crate::i18n::t("New chat"))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.new_chat(cx)
+                                                        })),
+                                                )
+                                            }
                                         },
                                     )
                                     .when(self.workspace.sidebar_search_visible, |d| {

@@ -27,6 +27,8 @@ pub(crate) struct Preferences {
     pub action_opens_terminal: bool,
     /// Show the project Actions quick-command button in the bottom footer.
     pub show_footer_actions: bool,
+    /// Preferred Paseo host server_id for new chats (`None` follows the current project).
+    pub default_new_chat_host: Option<String>,
     /// Legacy: the new layout opens the terminal as a right panel tab, not a
     /// dock. Read when `terminal_placement` is unset, and kept in step with it.
     pub terminal_in_panel: bool,
@@ -138,6 +140,7 @@ impl Default for Preferences {
             close_to_tray: true,
             action_opens_terminal: true,
             show_footer_actions: false,
+            default_new_chat_host: None,
             terminal_in_panel: false,
             terminal_placement: String::new(),
             theme: "dark".into(),

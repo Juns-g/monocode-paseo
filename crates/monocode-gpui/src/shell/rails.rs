@@ -181,7 +181,28 @@ impl Shell {
         cx: &App,
     ) -> (HashMap<i64, Vec<i64>>, HashSet<i64>) {
         let listed: HashSet<i64> = ids.iter().copied().collect();
-        let caller = |id: i64| {
+        let paseo_ui = crate::paseo_host::project_ui(&self.workspace.preferences);
+        let lookup = paseo_ui.then(|| self.build_agent_lookup());
+        let caller = |id: i64| -> Option<i64> {
+            if let Some(lookup) = lookup.as_ref()
+                && let Some(details) = self.remote_details.get(&id)
+                && let Some((parent_agent_id, explicit_server)) =
+                    footer_status::detail_subagent_parent(details)
+            {
+                let resolved = lookup
+                    .resolve(
+                        self.session_env_id(id).as_deref(),
+                        parent_agent_id,
+                        explicit_server,
+                    )
+                    .filter(|&p| p != id);
+                if let Some(parent) = resolved {
+                    return listed.contains(&parent).then_some(parent);
+                }
+                if explicit_server.is_some() {
+                    return None;
+                }
+            }
             self.started_by
                 .get(&id)
                 .copied()
@@ -651,7 +672,9 @@ impl Shell {
         };
         let (mut started, children) = (started, children);
         // An open parent's tree names children on other hosts; they are rows
-        // only while it is open, and nothing while it has no tree.
+        // only while it is open, and nothing while it has no tree. Once a child
+        // is already loaded in `started[parent]` as a real session, drop its
+        // virtual duplicate so it never appears twice on the parent's rail.
         self.rails.virtuals = if crate::paseo_host::project_ui(&self.workspace.preferences) {
             // Only a parent open in a tab or pane has a live tree; a closed
             // one's cached view is stale.
@@ -659,7 +682,33 @@ impl Shell {
             ids.iter()
                 .filter(|id| open.contains(id))
                 .filter_map(|id| {
-                    let kids = self.sessions.get(id)?.read(cx).cross_host_children();
+                    let real_children: HashSet<(Option<String>, &str)> = started
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|child_id| {
+                            let agent_id = self
+                                .remote_details
+                                .get(child_id)?
+                                .get("paseoAgentId")?
+                                .as_str()
+                                .filter(|s| !s.is_empty())?;
+                            Some((self.session_env_id(*child_id), agent_id))
+                        })
+                        .collect();
+                    let kids: Vec<_> = self
+                        .sessions
+                        .get(id)?
+                        .read(cx)
+                        .cross_host_children()
+                        .into_iter()
+                        .filter(|child| {
+                            !real_children.contains(&(
+                                Some(child.target.server_id.clone()),
+                                child.target.agent_id.as_str(),
+                            ))
+                        })
+                        .collect();
                     (!kids.is_empty()).then_some((*id, kids))
                 })
                 .collect()

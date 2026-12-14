@@ -123,6 +123,7 @@ enum ComposerMenu {
     Recent,
     Access,
     Account,
+    Host,
     Workspace,
     /// A Mono's model setting pill: 0 is effort, then each model control.
     Setting(usize),
@@ -159,6 +160,26 @@ enum PostSendNavigation {
     FollowUp(String),
 }
 pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
+/// An unsent Paseo draft asked to move to a different target host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SwitchDraftHost {
+    pub(crate) source_id: i64,
+    pub(crate) server_id: String,
+}
+/// A composer host picker asked to update the default host for new conversations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SetDefaultNewChatHost(pub(crate) Option<String>);
+/// Draft state preserved when switching an unsent Paseo draft onto another host.
+#[derive(Clone, Debug)]
+pub(crate) struct DraftTransferPayload {
+    pub(crate) text: String,
+    pub(crate) attachments: Vec<std::path::PathBuf>,
+    pub(crate) pasted_text_summaries: Vec<(std::path::PathBuf, (usize, usize))>,
+    pub(crate) provider: Kind,
+    pub(crate) model: Option<String>,
+    pub(crate) fork_context: Option<ForkContextSeed>,
+    pub(crate) fan_out_targets: Vec<crate::pickers::FanOutTarget>,
+}
 /// The review card asked to open the session's recorded changes.
 pub(crate) struct OpenSessionChanges(pub(crate) crate::review::ReviewTab);
 pub(crate) struct Conversation {
@@ -264,6 +285,7 @@ pub(crate) struct Conversation {
     model_anchor: AnchorSlot,
     access_anchor: AnchorSlot,
     account_anchor: AnchorSlot,
+    host_anchor: AnchorSlot,
     workspace_anchor: AnchorSlot,
     git_action_anchor: AnchorSlot,
     /// Files this session's edit tools changed, across its whole history.
@@ -759,6 +781,7 @@ impl Conversation {
             model_anchor: AnchorSlot::default(),
             access_anchor: AnchorSlot::default(),
             account_anchor: AnchorSlot::default(),
+            host_anchor: AnchorSlot::default(),
             workspace_anchor: AnchorSlot::default(),
             git_action_anchor: AnchorSlot::default(),
             session_edits: Vec::new(),
@@ -1853,6 +1876,8 @@ impl EventEmitter<FanOutPrompt> for Conversation {}
 impl EventEmitter<ForkSessionRequest> for Conversation {}
 impl EventEmitter<ArchiveSubagentsRequest> for Conversation {}
 impl EventEmitter<ChooseFolder> for Conversation {}
+impl EventEmitter<SwitchDraftHost> for Conversation {}
+impl EventEmitter<SetDefaultNewChatHost> for Conversation {}
 impl EventEmitter<OpenSessionChanges> for Conversation {}
 impl EventEmitter<OpenPaseoAgent> for Conversation {}
 impl EventEmitter<Transfer> for Conversation {}
@@ -1860,6 +1885,64 @@ impl EventEmitter<composer_features::StartOrchestration> for Conversation {}
 impl EventEmitter<composer_features::StopOrchestration> for Conversation {}
 
 impl Conversation {
+    pub(crate) fn draft_transfer_payload(&self, cx: &gpui::App) -> DraftTransferPayload {
+        DraftTransferPayload {
+            text: self.input.read(cx).content.to_string(),
+            attachments: self.attachments.clone(),
+            pasted_text_summaries: self
+                .pasted_text_summaries
+                .iter()
+                .map(|(path, summary)| (path.clone(), *summary))
+                .collect(),
+            provider: Kind::from_id(&self.summary.provider),
+            model: self.model.clone().or_else(|| self.settings.model.clone()),
+            fork_context: self.fork_context.clone(),
+            fan_out_targets: self.fan_out.targets.clone(),
+        }
+    }
+    pub(crate) fn apply_draft_transfer(
+        &mut self,
+        payload: DraftTransferPayload,
+        copied_attachments: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if !payload.text.is_empty() && self.input.read(cx).content.is_empty() {
+            self.input
+                .update(cx, |input, cx| input.set_text(payload.text, cx));
+        }
+        if self.attachments.is_empty() && !copied_attachments.is_empty() {
+            for (old, new) in payload.attachments.iter().zip(&copied_attachments) {
+                if let Some((_, summary)) = payload
+                    .pasted_text_summaries
+                    .iter()
+                    .find(|(path, _)| path == old)
+                {
+                    self.pasted_text_summaries.insert(new.clone(), *summary);
+                }
+            }
+            self.attachments = copied_attachments;
+        }
+        if self.fork_context.is_none()
+            && let Some(seed) = payload.fork_context
+        {
+            self.apply_fork_context(seed, cx);
+        }
+        if self.fan_out.targets.is_empty() && payload.fan_out_targets.len() >= 2 {
+            self.fan_out.targets = payload.fan_out_targets;
+        }
+        cx.notify();
+    }
+    #[cfg(test)]
+    pub(crate) fn push_test_attachment(&mut self, path: std::path::PathBuf) {
+        self.attachments.push(path);
+    }
+    pub(crate) fn can_switch_draft_host(&self, cx: &gpui::App) -> bool {
+        self.paseo_host_draft(cx)
+            && !self.busy
+            && !self.stopping
+            && !self.attaching
+            && !self.remote_state.pending
+    }
     pub(crate) fn install_transfer(
         &mut self,
         settings: Settings,
@@ -2567,6 +2650,23 @@ impl Conversation {
             self.paseo_workspace_choice(id, cx);
             return;
         }
+        if let Some(server_id) = id.strip_prefix("draft-host:") {
+            if self.can_switch_draft_host(cx) {
+                cx.emit(SwitchDraftHost {
+                    source_id: self.summary.id,
+                    server_id: server_id.to_owned(),
+                });
+            }
+            return;
+        }
+        if id == "default-host:clear" {
+            cx.emit(SetDefaultNewChatHost(None));
+            return;
+        }
+        if let Some(server_id) = id.strip_prefix("default-host:") {
+            cx.emit(SetDefaultNewChatHost(Some(server_id.to_owned())));
+            return;
+        }
         if id == "save-agent-preset" {
             self.save_paseo_preset(cx);
             return;
@@ -2997,6 +3097,7 @@ impl Conversation {
             ComposerMenu::Model | ComposerMenu::Recent => &self.model_anchor,
             ComposerMenu::Access => &self.access_anchor,
             ComposerMenu::Account => &self.account_anchor,
+            ComposerMenu::Host => &self.host_anchor,
             ComposerMenu::Workspace => &self.workspace_anchor,
             ComposerMenu::GitActions => &self.git_action_anchor,
             ComposerMenu::Setting(ix) => self
@@ -3137,6 +3238,12 @@ impl Conversation {
                     .unwrap_or_default();
                 ("Switch account", items, 250., MenuStyle::Explorer)
             }
+            ComposerMenu::Host => (
+                "Target host",
+                self.paseo_host_menu_items(cx),
+                260.,
+                MenuStyle::Explorer,
+            ),
             ComposerMenu::Workspace => {
                 if self.paseo_workspace_draft() {
                     let items = self.paseo_workspace_menu_items(events, window, cx);
@@ -3839,8 +3946,35 @@ impl Conversation {
     fn workspace_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let draft = !self.summary.has_messages;
         let paseo_draft = self.paseo_workspace_draft();
+        let paseo_host_draft = self.paseo_host_draft(cx);
+        let host_trigger = paseo_host_draft
+            .then(|| self.paseo_draft_host_trigger(cx))
+            .flatten();
         if self.paseo_controls() && !paseo_draft {
-            return None;
+            return host_trigger.map(|trigger| {
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .pt(px(6.))
+                    .px(px(15.))
+                    .child(trigger)
+                    .into_any_element()
+            });
+        }
+        if paseo_host_draft && !paseo_draft && !self.paseo_controls() {
+            return host_trigger.map(|trigger| {
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .pt(px(6.))
+                    .px(px(15.))
+                    .child(trigger)
+                    .into_any_element()
+            });
         }
         let linked =
             self.git.as_ref().is_some_and(|s| s.linked) || self.settings.worktree_cwd.is_some();
@@ -3934,6 +4068,7 @@ impl Conversation {
                 .gap(px(10.))
                 .pt(px(6.))
                 .px(px(15.))
+                .children(host_trigger)
                 .child(workspace)
                 .when_some(branch, |d, branch| {
                     let detached = !new && self.git.as_ref().is_some_and(|s| s.detached);

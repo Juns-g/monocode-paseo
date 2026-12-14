@@ -439,6 +439,7 @@ impl Store {
         self.commit_remote_sessions(&sessions, Vec::new())?;
         if bound_new_host_id {
             self.bump_remote_mutations();
+            self.bump_remote_sync_epoch(&session.project.key);
         }
         Ok(())
     }
@@ -615,6 +616,9 @@ impl Store {
             self.stage_remote_prune(&mut sessions, project, &live, &mut settings_to_commit)?;
         }
         self.commit_remote_sessions(&sessions, settings_to_commit)?;
+        if !prune && !result.is_empty() {
+            self.bump_remote_sync_epoch(&project.key);
+        }
         Ok(result)
     }
     fn upsert_remote_summary(
@@ -788,6 +792,46 @@ impl Store {
     pub(crate) fn bump_remote_mutations(&self) {
         self.remote_mutations.set(self.remote_mutations.get() + 1);
     }
+    /// Monotonic process-wide epoch shared by remote index fetches, reconnects,
+    /// and local mutations so an older `sessions.list` can never overwrite or prune
+    /// sessions discovered by a newer refresh.
+    pub fn next_remote_sync_epoch() -> u64 {
+        static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn remote_sync_epoch(&self, project_key: &str) -> u64 {
+        self.remote_sync_epochs
+            .borrow()
+            .get(project_key)
+            .copied()
+            .unwrap_or(0)
+    }
+    pub fn advance_remote_sync_epoch(&self, project_key: &str, epoch: u64) -> bool {
+        let mut epochs = self.remote_sync_epochs.borrow_mut();
+        let entry = epochs.entry(project_key.to_owned()).or_insert(0);
+        if epoch <= *entry {
+            return false;
+        }
+        *entry = epoch;
+        true
+    }
+    pub fn bump_remote_sync_epoch(&self, project_key: &str) -> u64 {
+        let epoch = Self::next_remote_sync_epoch();
+        self.advance_remote_sync_epoch(project_key, epoch);
+        epoch
+    }
+    /// Remote project keys on `environment_id` that were actively synced or added
+    /// during this process lifetime, so concurrent reconnect compaction never drops
+    /// live sidebar session mappings.
+    pub fn synced_remote_projects(&self, environment_id: &str) -> Vec<String> {
+        let prefix = format!("remote://{environment_id}/");
+        self.remote_sync_epochs
+            .borrow()
+            .iter()
+            .filter(|(key, epoch)| **epoch > 0 && key.starts_with(&prefix))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
     /// Patches a remote session without holding `store`'s mutex across the
     /// blocking `sessions.update` RPC. Returns `Ok(true)` if the session was
     /// remote and handled, `Ok(false)` if it is a local session.
@@ -814,11 +858,13 @@ impl Store {
                 let client = crate::remote::default_connections()?;
                 let machine = remote.machine(&client)?;
                 guard.bump_remote_mutations();
+                guard.bump_remote_sync_epoch(&remote.project.key);
                 (
                     client,
                     machine.id,
                     session_id.clone(),
                     remote.project.project_id.clone(),
+                    remote.project.key.clone(),
                 )
             } else {
                 // Draft has no host identity yet: persist atomically under this
@@ -828,13 +874,14 @@ impl Store {
                 return Ok(true);
             }
         };
-        let (client, machine_id, session_id, project_id) = remote_call;
+        let (client, machine_id, session_id, project_id, project_key) = remote_call;
         let mut params = patch.clone();
         params["sessionId"] = json!(session_id);
         params["projectId"] = json!(project_id);
         let result = client.request(&machine_id, "sessions.update", params);
         if let Ok(guard) = lock() {
             guard.bump_remote_mutations();
+            guard.bump_remote_sync_epoch(&project_key);
         }
         result?;
         let guard = lock()?;
@@ -907,10 +954,13 @@ impl Store {
         let remove_local = |guard: &Store| -> Result<Option<std::path::PathBuf>, String> {
             let dir = guard.thread_dir(id).ok().flatten();
             let mut sessions = guard.remote_sessions()?;
-            sessions.remove(&id);
+            let removed_project = sessions.remove(&id).map(|r| r.project.key);
             guard.hide_legacy_remote_sessions([id])?;
             guard.commit_remote_sessions(&sessions, Vec::new())?;
             guard.bump_remote_mutations();
+            if let Some(project_key) = removed_project {
+                guard.bump_remote_sync_epoch(&project_key);
+            }
             Ok(dir)
         };
         let remote_call = {
@@ -922,6 +972,7 @@ impl Store {
                 let client = crate::remote::default_connections()?;
                 let machine = remote.machine(&client)?;
                 guard.bump_remote_mutations();
+                guard.bump_remote_sync_epoch(&remote.project.key);
                 (
                     client,
                     machine.id,
@@ -960,8 +1011,10 @@ impl Store {
             params["sessionId"] = json!(session_id);
             params["projectId"] = json!(remote.project.project_id);
             self.remote_mutations.set(self.remote_mutations.get() + 1);
+            self.bump_remote_sync_epoch(&remote.project.key);
             let result = client.request(&machine.id, "sessions.update", params);
             self.remote_mutations.set(self.remote_mutations.get() + 1);
+            self.bump_remote_sync_epoch(&remote.project.key);
             result?;
         }
         if let Some(title) = patch["title"].as_str() {

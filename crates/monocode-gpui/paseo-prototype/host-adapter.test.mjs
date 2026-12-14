@@ -111,6 +111,7 @@ test('same-workspace siblings and detached subagents nest under workspace anchor
       {...f.e,agent:{...f.a,id:'sibling',title:parentUuid,runtimeInfo:{extra:{title:'Optimize Conversation Document and Webpage'}},createdAt:3000,labels:{}}},
       {...f.e,agent:{...f.a,id:'detached-labeled',title:'Labeled subagent',createdAt:4000,labels:{'paseo.parent-server-id':SERVER,parent_agent:'sibling'}}},
       {...f.e,agent:{...f.a,id:'foreign',title:'Foreign subagent',createdAt:5000,labels:{'paseo.parent-server-id':'other-server',parent_agent:'sibling'}}},
+      {...f.e,agent:{...f.a,id:'collab-ws',workspaceId:'w3',title:'Cross-host collab subagent',createdAt:5500,labels:{'collab.by':'mac-leader'}}},
       {...f.e,agent:{...f.a,id:'other-ws',workspaceId:'w2',title:'Independent workspace',createdAt:6000,labels:{}}},
     ],pageInfo:{}});
     await f.host.directory();
@@ -122,7 +123,15 @@ test('same-workspace siblings and detached subagents nest under workspace anchor
     assert.equal(rows.find(r=>r.id==='detached-ws').paseoParentAgentId,'root');
     assert.equal(rows.find(r=>r.id==='detached-labeled').paseoParentAgentId,'sibling');
     assert.equal(rows.find(r=>r.id==='foreign').paseoParentAgentId,null);
+    assert.equal(rows.find(r=>r.id==='foreign').paseoSubagentParentId,'sibling');
+    assert.equal(rows.find(r=>r.id==='foreign').paseoSubagentParentServerId,'other-server');
+    assert.equal(rows.find(r=>r.id==='collab-ws').paseoWorkspaceAnchor,true);
+    assert.equal(rows.find(r=>r.id==='collab-ws').paseoParentAgentId,null);
+    assert.equal(rows.find(r=>r.id==='collab-ws').paseoArchiveParentAgentId,null);
+    assert.equal(rows.find(r=>r.id==='collab-ws').paseoSubagentParentId,'mac-leader');
+    assert.equal(rows.find(r=>r.id==='collab-ws').paseoSubagentParentServerId,null);
     assert.equal(rows.find(r=>r.id==='other-ws').paseoParentAgentId,null);
+    assert.equal(rows.find(r=>r.id==='other-ws').paseoSubagentParentId,null);
   }finally{f.close();}
 });
 test('actual native Blocks retain all prose, tool state, stable ids, user timestamps and completed duration',()=>{

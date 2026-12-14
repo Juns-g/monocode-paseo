@@ -340,8 +340,11 @@ impl Shell {
                                     .items_center()
                                     .gap_0p5()
                                     .child(self.file_search_button(cx))
-                                    .child(
-                                        icon_button(
+                                    .child({
+                                        let multi_host = crate::paseo_host::project_ui(
+                                            &self.workspace.preferences,
+                                        ) && self.paseo_hosts().len() > 1;
+                                        let new_button = icon_button(
                                             "classic-new-session",
                                             if cfg!(target_os = "macos") {
                                                 "New session (⌘T)"
@@ -354,8 +357,95 @@ impl Shell {
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx))),
-                                    ),
+                                        .when(multi_host, |d| {
+                                            d.on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(
+                                                    |this,
+                                                     event: &MouseDownEvent,
+                                                     window,
+                                                     cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_menu(
+                                                            MenuTarget::NewChatHost,
+                                                            Anchor::Point(event.position),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx)));
+                                        if multi_host {
+                                            let host_menu_open =
+                                                self.menu_open(&MenuTarget::NewChatHost);
+                                            div()
+                                                .relative()
+                                                .flex()
+                                                .items_center()
+                                                .child(self.new_chat_host_anchor.probe())
+                                                .child(new_button)
+                                                .child(
+                                                    div()
+                                                        .id("classic-new-session-host")
+                                                        .debug_selector(|| {
+                                                            "classic-new-session-host".into()
+                                                        })
+                                                        .role(Role::Button)
+                                                        .aria_label(crate::i18n::t(
+                                                            "Choose host for new chat",
+                                                        ))
+                                                        .aria_expanded(host_menu_open)
+                                                        .cursor_pointer()
+                                                        .w(px(16.))
+                                                        .h(px(24.))
+                                                        .rounded_md()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_color(content(0.55))
+                                                        .when(host_menu_open, |d| {
+                                                            d.bg(content(0.1))
+                                                                .text_color(content(1.))
+                                                        })
+                                                        .when(!host_menu_open, |d| {
+                                                            d.hover(|s| {
+                                                                s.bg(content(0.08))
+                                                                    .text_color(content(1.))
+                                                            })
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .child(icon("chevron-down", 10.))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                if this.menu_open(
+                                                                    &MenuTarget::NewChatHost,
+                                                                ) {
+                                                                    this.close_menu(cx);
+                                                                } else {
+                                                                    let anchor = Anchor::Slot(
+                                                                        this.new_chat_host_anchor
+                                                                            .clone(),
+                                                                    );
+                                                                    this.open_menu(
+                                                                        MenuTarget::NewChatHost,
+                                                                        anchor,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            new_button.into_any_element()
+                                        }
+                                    }),
                             ),
                     ),
             )

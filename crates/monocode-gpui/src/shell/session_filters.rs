@@ -43,6 +43,14 @@ impl Shell {
                         .into(),
                 );
             }
+            items.push(
+                MenuAction::new(
+                    "paseo-aggregate-hosts",
+                    crate::i18n::t("Merge same repo across hosts"),
+                )
+                .checked(self.sidebar_aggregate_hosts_enabled())
+                .into(),
+            );
         }
         items.push(MenuItem::Header("Status".into()));
         for (id, label, checked) in [
@@ -66,12 +74,13 @@ impl Shell {
                     .into(),
             );
         }
+        let scope_projects = self.sidebar_scope_projects_for(&self.workspace.project);
         let providers: Vec<_> = Kind::ALL
             .into_iter()
             .filter(|kind| {
                 self.order.iter().any(|id| {
                     let session = self.session_metadata(*id, cx);
-                    session.summary.cwd == self.workspace.project
+                    scope_projects.iter().any(|p| p == &session.summary.cwd)
                         && session.summary.has_messages
                         && session.summary.provider == kind.id()
                         && self.in_sidebar_worktree_scope(*id, cx)
@@ -103,6 +112,22 @@ impl Shell {
 
     pub(super) fn change_session_filter(&mut self, action: &str, cx: &mut Context<Self>) {
         if crate::paseo_host::project_ui(&self.workspace.preferences) {
+            if action == "paseo-aggregate-hosts" {
+                let next = !self.sidebar_aggregate_hosts_enabled();
+                self.workspace.preferences.extra.insert(
+                    host_routing::PASEO_AGGREGATE_REPO_HOSTS.into(),
+                    serde_json::json!(next),
+                );
+                self.close_preview(cx);
+                let visible = self.sidebar_session_ids(cx);
+                self.selected_sessions.retain(|id| visible.contains(id));
+                self.selection_anchor = self.selection_anchor.filter(|id| visible.contains(id));
+                self.invalidate_chrome(cx);
+                self.refresh_sidebar_structure(cx);
+                self.persist(cx);
+                cx.notify();
+                return;
+            }
             for (prefix, key, choices) in [
                 ("paseo-group:", "paseo_group", ["project", "status"]),
                 ("paseo-sort:", "paseo_sort", ["activity", "created"]),

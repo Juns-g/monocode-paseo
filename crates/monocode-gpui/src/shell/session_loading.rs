@@ -185,16 +185,54 @@ impl NewSessionDefaults {
         worktree_cwd: Option<String>,
     ) -> Result<(Session, monocode_core::agent::Settings), String> {
         let Self {
-            kind,
+            mut kind,
             mut model,
             verify_catalog,
-            account,
+            mut account,
             access,
-            effort,
+            mut effort,
             preferences,
         } = self;
         if verify_catalog {
-            model = super::new_chat_choice::fork::verified_model(cwd);
+            if let Ok(catalog) = monocode_core::catalog::remote_catalog(cwd) {
+                if !catalog.providers.is_empty() && !catalog.providers.contains(&kind) {
+                    kind = if catalog.providers.contains(&Kind::Hermes) {
+                        Kind::Hermes
+                    } else {
+                        catalog.providers[0]
+                    };
+                    model = preferences
+                        .project_providers
+                        .get(cwd)
+                        .and_then(|p| p.models.get(kind.id()))
+                        .or_else(|| preferences.default_models.get(kind.id()))
+                        .cloned();
+                    effort = preferences.provider_efforts.get(kind.id()).cloned();
+                    account = monocode_core::accounts::Profile::default();
+                }
+                if let Some(ref selected) = model
+                    && catalog
+                        .models
+                        .get(&kind)
+                        .is_some_and(|list| !list.is_empty() && !list.iter().any(|m| m.id == *selected))
+                {
+                    model = None;
+                }
+                if model.is_none()
+                    && kind == Kind::Hermes
+                    && catalog
+                        .models
+                        .get(&Kind::Hermes)
+                        .is_some_and(|list| {
+                            list.iter()
+                                .any(|m| m.id == super::new_chat_choice::fork::DEFAULT_MODEL)
+                        })
+                {
+                    model = Some(super::new_chat_choice::fork::DEFAULT_MODEL.into());
+                }
+            } else {
+                model = super::new_chat_choice::fork::verified_model(cwd);
+            }
         }
         let preset = preferences.new_chat_preset(kind.id(), model.as_deref());
         let summary = store.create(kind.id(), cwd)?;
