@@ -18,6 +18,21 @@ pub(super) enum GlobalAgentsTab {
     Subagents,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum GlobalAgentsHost {
+    Local,
+    Remote(String),
+}
+
+impl GlobalAgentsHost {
+    fn matches(&self, environment: Option<&str>) -> bool {
+        match self {
+            Self::Local => environment.is_none(),
+            Self::Remote(id) => environment == Some(id),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GlobalAgentEntry {
     pub(super) id: i64,
@@ -144,7 +159,7 @@ pub(crate) fn host_online(host: &RemoteHostInfo) -> bool {
     !host.is_remote || (host.enabled && (host.connected || host.status == "online"))
 }
 
-fn bucket_colors(bucket: StatusBucket) -> (gpui::Hsla, gpui::Hsla) {
+pub(super) fn bucket_colors(bucket: StatusBucket) -> (gpui::Hsla, gpui::Hsla) {
     match bucket {
         StatusBucket::NeedsInput => (rgb(AMBER).into(), gpui::rgba(0xf59e0b24).into()),
         StatusBucket::Failed => (rgb(RED).into(), gpui::rgba(0xf8717124).into()),
@@ -154,6 +169,14 @@ fn bucket_colors(bucket: StatusBucket) -> (gpui::Hsla, gpui::Hsla) {
             (fg, fg.opacity(0.16))
         }
         StatusBucket::Done => (content(0.5), content(0.08)),
+    }
+}
+
+pub(super) fn host_short_name(host: &RemoteHostInfo) -> String {
+    if !host.is_remote && host.label == "Local Mac" {
+        "Mac".into()
+    } else {
+        host_display_name(host)
     }
 }
 
@@ -614,6 +637,14 @@ impl Shell {
     }
 
     pub(super) fn global_agents_snapshot(&self, cx: &App) -> GlobalAgentsSnapshot {
+        self.global_agents_snapshot_for(None, cx)
+    }
+
+    fn global_agents_snapshot_for(
+        &self,
+        host_filter: Option<&GlobalAgentsHost>,
+        cx: &App,
+    ) -> GlobalAgentsSnapshot {
         let hosts = self.paseo_hosts();
         let multi_host = hosts.len() > 1;
         let host_by_env: HashMap<&str, String> = hosts
@@ -631,20 +662,17 @@ impl Shell {
             if m.summary.archived {
                 continue;
             }
-            let details = self
-                .remote_details
-                .get(id)
-                .unwrap_or(&serde_json::Value::Null);
-            let mut bucket = StatusBucket::from_details(details, m.busy, m.needs_approval());
-            if bucket == StatusBucket::Done && self.unseen_finished.contains(id) {
-                bucket = StatusBucket::Attention;
+            let remote = monocode_core::remote::parse_remote_path(&m.summary.cwd);
+            let environment = remote.as_ref().map(|p| p.environment_id.as_str());
+            if host_filter.is_some_and(|host| !host.matches(environment)) {
+                continue;
             }
+            let bucket = self.global_agent_bucket(*id, &m);
             if bucket == StatusBucket::Done {
                 continue;
             }
             let host_label = if multi_host {
-                monocode_core::remote::parse_remote_path(&m.summary.cwd)
-                    .and_then(|p| host_by_env.get(p.environment_id.as_str()).cloned())
+                environment.and_then(|id| host_by_env.get(id).cloned())
             } else {
                 None
             };
@@ -692,6 +720,48 @@ impl Shell {
         snap
     }
 
+    pub(super) fn global_agent_bucket(
+        &self,
+        id: i64,
+        metadata: &session_loading::Metadata<'_>,
+    ) -> StatusBucket {
+        let details = self
+            .remote_details
+            .get(&id)
+            .unwrap_or(&serde_json::Value::Null);
+        let bucket = StatusBucket::from_details(details, metadata.busy, metadata.needs_approval());
+        let finished_at = match bucket {
+            StatusBucket::Attention => details["enteredAt"]
+                .as_u64()
+                .unwrap_or(metadata.summary.updated_at),
+            StatusBucket::Done if self.unseen_finished.contains(&id) => metadata.summary.updated_at,
+            _ => return bucket,
+        };
+        if self
+            .workspace
+            .preferences
+            .paseo_seen_finished_before_ms()
+            .is_some_and(|seen| finished_at <= seen)
+        {
+            StatusBucket::Done
+        } else {
+            StatusBucket::Attention
+        }
+    }
+
+    fn mark_global_agents_read(&mut self, cx: &mut Context<Self>) {
+        self.workspace
+            .preferences
+            .mark_paseo_finished_seen(monocode_core::time::now_ms());
+        let unseen: Vec<_> = self.unseen_finished.drain().collect();
+        for id in unseen {
+            self.refresh_session_mark(id, cx);
+        }
+        self.save_state(cx);
+        self.invalidate_chrome(cx);
+        cx.notify();
+    }
+
     pub(super) fn global_agent_entries(
         &self,
         cx: &App,
@@ -728,22 +798,15 @@ impl Shell {
     }
 
     fn global_agents_chip_summary(snap: &GlobalAgentsSnapshot) -> String {
-        if snap.main_counts.total() > 0 {
-            Self::global_agents_chip_label(snap.main_counts)
-        } else if snap.sub_counts.needs_input > 0 {
-            count_template(
-                snap.sub_counts.needs_input,
-                "1 subagent needs input",
-                "{count} subagents need input",
-            )
-        } else if snap.sub_counts.working > 0 {
-            count_template(
-                snap.sub_counts.working,
-                "1 subagent working",
-                "{count} subagents working",
-            )
-        } else {
-            crate::i18n::t("Idle")
+        Self::global_agents_chip_label(Self::global_agents_chip_counts(snap))
+    }
+
+    fn global_agents_chip_counts(snap: &GlobalAgentsSnapshot) -> GlobalAgentCounts {
+        GlobalAgentCounts {
+            needs_input: snap.main_counts.needs_input + snap.sub_counts.needs_input,
+            failed: snap.main_counts.failed + snap.sub_counts.failed,
+            working: snap.main_counts.working + snap.sub_counts.working,
+            ..Default::default()
         }
     }
 
@@ -753,17 +816,14 @@ impl Shell {
             return None;
         }
         let snap = self.global_agents_snapshot(cx);
-        let counts = snap.main_counts;
-        let sub_counts = snap.sub_counts;
+        let counts = Self::global_agents_chip_counts(&snap);
         let open = self.global_agents_open;
         let classic = self.workspace.boxy_layout();
-        let dot_color = if counts.needs_input > 0 || sub_counts.needs_input > 0 {
-            rgb(AMBER).into()
-        } else if counts.failed > 0 {
+        let dot_color = if counts.failed > 0 {
             rgb(RED).into()
-        } else if counts.attention > 0 {
-            rgb(TEAL).into()
-        } else if counts.working > 0 || sub_counts.working > 0 {
+        } else if counts.needs_input > 0 {
+            rgb(AMBER).into()
+        } else if counts.working > 0 {
             accent_color()
         } else {
             content(0.32)
@@ -771,11 +831,11 @@ impl Shell {
         let label = Self::global_agents_chip_summary(&snap);
         let text_color = if open {
             content(1.)
-        } else if counts.needs_input > 0 || sub_counts.needs_input > 0 {
-            rgb(AMBER_SOFT).into()
         } else if counts.failed > 0 {
             rgb(RED).into()
-        } else if counts.total() > 0 || sub_counts.working > 0 {
+        } else if counts.needs_input > 0 {
+            rgb(AMBER_SOFT).into()
+        } else if counts.working > 0 {
             content(0.72)
         } else {
             content(0.42)
@@ -1072,6 +1132,85 @@ impl Shell {
         out
     }
 
+    fn global_agents_host_options(&self) -> Vec<(Option<GlobalAgentsHost>, String)> {
+        let hosts = self.paseo_hosts();
+        let local = hosts.iter().find(|host| !host.is_remote);
+        let mut options = vec![
+            (None, crate::i18n::t("All")),
+            (
+                Some(GlobalAgentsHost::Local),
+                local.map_or_else(|| crate::i18n::t("Local"), host_short_name),
+            ),
+        ];
+        options.extend(hosts.iter().filter(|host| host.is_remote).filter_map(|host| {
+            Some((
+                Some(GlobalAgentsHost::Remote(host.server_id.clone()?)),
+                host_short_name(host),
+            ))
+        }));
+        options
+    }
+
+    fn render_global_agents_hosts(
+        &self,
+        options: Vec<(Option<GlobalAgentsHost>, String)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(11.))
+            .child(
+                div()
+                    .id("global-agents-hosts")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .overflow_x_scroll()
+                    .children(options.into_iter().enumerate().map(|(ix, (host, label))| {
+                        let selected = self.global_agents_host == host;
+                        div()
+                            .id(("global-agents-host", ix))
+                            .debug_selector(move || format!("global-agents-host-{ix}"))
+                            .role(Role::Tab)
+                            .aria_selected(selected)
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .rounded_full()
+                            .px(px(7.))
+                            .py(px(3.))
+                            .cursor_pointer()
+                            .text_color(content(if selected { 0.95 } else { 0.62 }))
+                            .when(selected, |d| d.bg(content(0.12)))
+                            .hover(|s| s.bg(content(0.1)))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.global_agents_host = host.clone();
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .id("global-agents-mark-read")
+                    .debug_selector(|| "global-agents-mark-read".into())
+                    .role(Role::Button)
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .px(px(5.))
+                    .py(px(3.))
+                    .cursor_pointer()
+                    .text_color(content(0.72))
+                    .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
+                    .child(crate::i18n::t("Mark all as read"))
+                    .on_click(cx.listener(|this, _, _, cx| this.mark_global_agents_read(cx))),
+            )
+            .into_any_element()
+    }
+
     /// Popover listing active and pending agents across all projects and hosts,
     /// cleanly separated into Main conversations and Child conversations.
     pub(super) fn global_agents_popover(
@@ -1083,7 +1222,11 @@ impl Shell {
             self.global_agents_open = false;
             return None;
         }
-        let snap = self.global_agents_snapshot(cx);
+        let hosts = self.global_agents_host_options();
+        if !hosts.iter().any(|(host, _)| host == &self.global_agents_host) {
+            self.global_agents_host = None;
+        }
+        let snap = self.global_agents_snapshot_for(self.global_agents_host.as_ref(), cx);
         let tab = self.global_agents_tab;
         let viewport_h = f32::from(window.viewport_size().height);
         let max_h = if viewport_h > 0. {
@@ -1091,7 +1234,7 @@ impl Shell {
         } else {
             440.
         };
-        let list_max_h = (max_h - 88.).max(140.);
+        let list_max_h = (max_h - 116.).max(110.);
         let active_counts = match tab {
             GlobalAgentsTab::Main => snap.main_counts,
             GlobalAgentsTab::Subagents => snap.sub_counts,
@@ -1296,6 +1439,7 @@ impl Shell {
                                     .child(summary),
                             ),
                     )
+                    .child(self.render_global_agents_hosts(hosts, cx))
                     .child(
                         div()
                             .p(px(2.))
@@ -1540,6 +1684,72 @@ mod tests {
                 assert_eq!(snap.sub_entries.len(), 1);
                 assert_eq!(snap.sub_entries[0].id, cross_host_child);
                 assert_eq!(snap.sub_entries[0].parent_id, None);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn mark_all_read_persists_a_watermark_and_the_chip_only_counts_actionable_agents(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, first, second) = crate::shell::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                cx.set_reduce_motion(true);
+                shell.remote_details.insert(
+                    first,
+                    serde_json::json!({ "bucket": "attention", "enteredAt": 1_000u64 }),
+                );
+                shell.remote_details.insert(
+                    second,
+                    serde_json::json!({ "bucket": "needs_input" }),
+                );
+                let snap = shell.global_agents_snapshot(cx);
+                assert_eq!(snap.main_counts.attention, 1);
+                // History piles up in the list, never in the footer chip.
+                let chip = Shell::global_agents_chip_counts(&snap);
+                assert_eq!((chip.needs_input, chip.attention), (1, 0));
+                assert_eq!(Shell::global_agents_chip_summary(&snap), "1 Needs input");
+
+                shell.mark_global_agents_read(cx);
+                let watermark = shell
+                    .workspace
+                    .preferences
+                    .paseo_seen_finished_before_ms()
+                    .expect("watermark saved");
+                assert!(watermark > 1_000);
+                assert!(shell.unseen_finished.is_empty());
+                let snap = shell.global_agents_snapshot(cx);
+                assert_eq!(snap.main_counts.attention, 0);
+                assert_eq!(snap.main_counts.needs_input, 1);
+
+                // Newer completions after the watermark are unread again.
+                shell.remote_details.insert(
+                    first,
+                    serde_json::json!({ "bucket": "attention", "enteredAt": watermark + 5_000 }),
+                );
+                assert_eq!(shell.global_agents_snapshot(cx).main_counts.attention, 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn global_agents_host_filter_keeps_only_the_selected_host(cx: &mut gpui::TestAppContext) {
+        let (window, first, second) = crate::shell::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                for id in [first, second] {
+                    shell.remote_details.insert(id, serde_json::json!({ "bucket": "needs_input" }));
+                }
+                let all = shell.global_agents_snapshot_for(None, cx);
+                let local = shell.global_agents_snapshot_for(Some(&GlobalAgentsHost::Local), cx);
+                let remote = shell.global_agents_snapshot_for(
+                    Some(&GlobalAgentsHost::Remote("env-x".into())),
+                    cx,
+                );
+                assert_eq!(all.main_counts.needs_input, 2);
+                assert_eq!(local.main_counts.needs_input, 2);
+                assert_eq!(remote.main_counts.total(), 0);
             })
             .unwrap();
     }

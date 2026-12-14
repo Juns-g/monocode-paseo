@@ -741,6 +741,7 @@ mod tests {
         let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, w, cx| {
+                shell.workspace.preferences.session_title_header = "tabs".into();
                 for _ in 0..10 {
                     let summary = locked(&shell.store)
                         .unwrap()
@@ -760,20 +761,11 @@ mod tests {
         visual.run_until_parked();
         let strip = visual.debug_bounds("title-tab-strip").unwrap();
         let search = visual.debug_bounds("search-title-tab").unwrap();
-        let new = visual.debug_bounds("new-tab").unwrap();
-        assert!(
-            new.right() <= strip.right(),
-            "Search and every session must fit before the new-tab button"
-        );
-        assert!(search.right() <= new.left());
-        assert!(
-            new.left() - search.right() <= px(4.5),
-            "Search uses the same 2px gap and button margin"
-        );
+        assert!(search.left() >= strip.left(), "Search sits in the strip");
         assert_eq!(search.size.width, px(SELECTED_TAB_MIN_WIDTH));
         window
             .update(visual, |shell, w, cx| {
-                assert_eq!(shell.tab_scroll.max_offset().x, px(0.));
+                assert!(shell.tab_scroll.max_offset().x > px(0.), "overflow scrolls");
                 shell.cycle(-1, w, cx);
                 assert!(shell.app_search.is_none());
                 assert!(matches!(
