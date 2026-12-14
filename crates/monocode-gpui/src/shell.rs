@@ -4806,6 +4806,14 @@ impl Shell {
             history.update(cx, |h, cx| h.resume(cx));
         }
     }
+    pub(super) fn sync_paseo_visible_projects(&mut self) {
+        if crate::paseo_host::project_ui(&self.workspace.preferences) {
+            self.workspace.preferences.extra.insert(
+                "paseo_visible_projects".into(),
+                serde_json::json!(self.workspace.projects),
+            );
+        }
+    }
     fn persist(&mut self, cx: &mut Context<Self>) {
         // A terminal pane closed with its tab or pane stops its shell.
         for pane in self.workspace.prune_terminal_panes() {
@@ -4816,6 +4824,7 @@ impl Shell {
         }
         self.workspace.worktree_focus = self.worktree_focus.clone();
         self.workspace.normalize_title_order();
+        self.sync_paseo_visible_projects();
         self.sync_git(cx);
         self.update_chat_visibility(cx);
         self.update_usage_provider(cx);
@@ -4836,6 +4845,7 @@ impl Shell {
         }
     }
     fn save_state(&mut self, cx: &mut Context<Self>) {
+        self.sync_paseo_visible_projects();
         let state = serde_json::to_string(&self.workspace).unwrap();
         *self.latest_state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
         let revision = self.generation.fetch_add(1, Ordering::SeqCst) + 1;

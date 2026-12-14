@@ -394,4 +394,56 @@ mod tests {
             })
             .unwrap();
     }
+
+    #[gpui::test]
+    fn paseo_drag_reorder_syncs_visible_projects_across_filter_changes(cx: &mut TestAppContext) {
+        let (window, mut visual) = spaces(cx);
+        let visual = &mut visual;
+        window
+            .update(visual, |shell, _, cx| {
+                shell.workspace.preferences.extra.insert(
+                    crate::paseo_host::PROJECT_SELECTION.into(),
+                    serde_json::json!({"added": PROJECTS}),
+                );
+                shell.invalidate_chrome(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        let from = space(visual, 1).center();
+        let to = space(visual, 3).center();
+        visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(
+            point(from.x + px(20.), from.y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+
+        let expected = vec![
+            "/work/a", "/work/c", "/work/d", "/work/b", "/work/e", "/work/f", "/work/g",
+        ];
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(shell.workspace.projects, expected);
+                assert_eq!(
+                    shell.workspace.preferences.extra.get("paseo_visible_projects"),
+                    Some(&serde_json::json!(expected)),
+                    "drag reorder must sync paseo_visible_projects"
+                );
+                shell.change_session_filter("paseo-group:status", cx);
+                assert_eq!(shell.workspace.projects, expected);
+                let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
+                let restored = Workspace::restore(Some(&saved), &[], "/work/a");
+                assert_eq!(restored.projects, expected);
+                assert_eq!(
+                    restored.preferences.extra.get("paseo_visible_projects"),
+                    Some(&serde_json::json!(expected))
+                );
+            })
+            .unwrap();
+    }
 }

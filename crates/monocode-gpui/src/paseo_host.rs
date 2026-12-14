@@ -1132,6 +1132,38 @@ pub(crate) fn start(directory: &Path) -> Result<Host, String> {
     Ok(host)
 }
 
+/// Preserves the user's saved project space order across restarts while pruning
+/// removed entries and stale local projects no longer chosen on `local_server_id`,
+/// keeping saved remote host spaces in their exact slots, and appending any newly
+/// chosen local projects at the end.
+pub(crate) fn merge_boot_projects(
+    saved_projects: &[String],
+    local_server_id: &str,
+    local_chosen: &[String],
+    selection: &ProjectSelection,
+) -> Vec<String> {
+    let local_prefix = format!("remote://{local_server_id}/");
+    let mut merged = Vec::new();
+    for p in saved_projects {
+        if p.is_empty() || selection.is_removed(p) || merged.iter().any(|e| e == p) {
+            continue;
+        }
+        if p.starts_with(&local_prefix) {
+            if local_chosen.iter().any(|c| c == p) {
+                merged.push(p.clone());
+            }
+        } else if p.starts_with("remote://") {
+            merged.push(p.clone());
+        }
+    }
+    for p in local_chosen {
+        if !p.is_empty() && !selection.is_removed(p) && !merged.iter().any(|e| e == p) {
+            merged.push(p.clone());
+        }
+    }
+    merged
+}
+
 /// Resolves the active startup project without resurrecting explicitly removed local projects.
 fn resolve_boot_cwd(
     chosen_local_projects: &[String],
@@ -1553,6 +1585,46 @@ pub(crate) mod tests {
             Some("remote://srv-boe/data00/ai_scope"),
         );
         assert_eq!(cwd_with_saved_remote, "remote://srv-boe/data00/ai_scope");
+
+        let mac_ai = "remote://srv-mac/Users/demo/ai_scope".to_owned();
+        let mac_canal = "remote://srv-mac/Users/demo/canal-mono".to_owned();
+        let mac_stale = "remote://srv-mac/Users/demo/stale".to_owned();
+        let mac_new = "remote://srv-mac/Users/demo/new-proj".to_owned();
+        let remote_ai = "remote://srv-ai/remote/code/ai_scope".to_owned();
+        let remote_boe = "remote://srv-boe/remote/code/ai_scope".to_owned();
+        let removed_remote = "remote://srv-ai/remote/code/canal-mono".to_owned();
+        let merge_selection = ProjectSelection {
+            default_names: vec![],
+            added: vec![mac_ai.clone(), mac_canal.clone(), remote_ai.clone(), remote_boe.clone()],
+            removed: vec![removed_remote.clone()],
+            mirror_repos: vec![],
+        };
+        let saved_order = vec![
+            remote_ai.clone(),
+            mac_ai.clone(),
+            mac_stale,
+            removed_remote,
+            mac_canal.clone(),
+            remote_boe.clone(),
+        ];
+        assert_eq!(
+            merge_boot_projects(
+                &saved_order,
+                "srv-mac",
+                &[mac_canal.clone(), mac_ai.clone()],
+                &merge_selection,
+            ),
+            vec![remote_ai.clone(), mac_ai.clone(), mac_canal.clone(), remote_boe.clone()]
+        );
+        assert_eq!(
+            merge_boot_projects(
+                &saved_order,
+                "srv-mac",
+                &[mac_canal.clone(), mac_ai.clone(), mac_new.clone()],
+                &merge_selection,
+            ),
+            vec![remote_ai, mac_ai, mac_canal, remote_boe, mac_new]
+        );
     }
     #[gpui::test]
     fn paseo_default_shell_exposes_new_chat_and_dispatches_selected_project_draft(
