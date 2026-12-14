@@ -1,8 +1,45 @@
 //! SessionFiltersMenu.tsx: persisted status, time and provider checkboxes.
 use super::*;
+use crate::paseo_host::StatusBucket;
 use monocode_core::session_filters::{Status, TimeFilter};
 
 impl Shell {
+    pub(super) fn paseo_active_first(&self) -> bool {
+        self.paseo_sidebar_flag("paseo_active_first", true)
+    }
+
+    pub(super) fn paseo_main_only(&self) -> bool {
+        crate::paseo_host::project_ui(&self.workspace.preferences)
+            && self.paseo_sidebar_flag("paseo_main_only", false)
+    }
+
+    pub(super) fn paseo_group_by_status(&self) -> bool {
+        self.workspace.preferences.extra.get("paseo_group")
+            .and_then(|v| v.as_str()) == Some("status")
+    }
+
+    fn paseo_sidebar_flag(&self, key: &str, default: bool) -> bool {
+        self.workspace.preferences.extra.get(key)
+            .and_then(|v| v.as_bool()).unwrap_or(default)
+    }
+
+    pub(super) fn paseo_group_collapsed(&self, bucket: Option<StatusBucket>) -> bool {
+        self.paseo_sidebar_flag(paseo_group_key(bucket), false)
+    }
+
+    pub(super) fn set_paseo_group_collapsed(&mut self, bucket: Option<StatusBucket>, collapsed: bool) {
+        self.workspace.preferences.extra.insert(paseo_group_key(bucket).into(), collapsed.into());
+    }
+
+    pub(super) fn refresh_paseo_session_visibility(&mut self, cx: &mut Context<Self>) {
+        self.close_preview(cx);
+        self.invalidate_chrome(cx);
+        self.refresh_sidebar_structure(cx);
+        self.prune_hidden_selection(cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
     pub(super) fn filter_menu_items(&self, cx: &App) -> Vec<MenuItem> {
         let filters = &self.workspace.session_filters;
         let mut items = vec![
@@ -51,6 +88,29 @@ impl Shell {
                 .checked(self.sidebar_aggregate_hosts_enabled())
                 .into(),
             );
+            let main_only = self.paseo_main_only();
+            let main_label = if main_only {
+                crate::i18n::t("Main conversations only ({count} hidden)")
+                    .replace("{count}", &self.paseo_hidden_child_count(cx).to_string())
+            } else {
+                crate::i18n::t("Main conversations only")
+            };
+            items.extend([
+                MenuAction::new("paseo-active-first", crate::i18n::t("Active first"))
+                    .checked(self.paseo_active_first())
+                    .keep_open()
+                    .into(),
+                MenuAction::new("paseo-main-only", main_label)
+                    .checked(main_only)
+                    .keep_open()
+                    .into(),
+                MenuAction::new("paseo-collapse-all", crate::i18n::t("Collapse all"))
+                    .keep_open()
+                    .into(),
+                MenuAction::new("paseo-expand-all", crate::i18n::t("Expand all"))
+                    .keep_open()
+                    .into(),
+            ]);
         }
         items.push(MenuItem::Header("Status".into()));
         for (id, label, checked) in [
@@ -112,6 +172,20 @@ impl Shell {
 
     pub(super) fn change_session_filter(&mut self, action: &str, cx: &mut Context<Self>) {
         if crate::paseo_host::project_ui(&self.workspace.preferences) {
+            let toggle = match action {
+                "paseo-active-first" => Some(("paseo_active_first", !self.paseo_active_first())),
+                "paseo-main-only" => Some(("paseo_main_only", !self.paseo_main_only())),
+                "paseo-collapse-all" | "paseo-expand-all" => {
+                    self.set_paseo_sidebar_collapsed(action == "paseo-collapse-all", cx);
+                    return;
+                }
+                _ => None,
+            };
+            if let Some((key, value)) = toggle {
+                self.workspace.preferences.extra.insert(key.into(), value.into());
+                self.refresh_paseo_session_visibility(cx);
+                return;
+            }
             if action == "paseo-aggregate-hosts" {
                 let next = !self.sidebar_aggregate_hosts_enabled();
                 self.workspace.preferences.extra.insert(
@@ -137,9 +211,7 @@ impl Shell {
                         .preferences
                         .extra
                         .insert(key.into(), serde_json::json!(value));
-                    self.invalidate_chrome(cx);
-                    self.persist(cx);
-                    cx.notify();
+                    self.refresh_paseo_session_visibility(cx);
                     return;
                 }
             }
@@ -210,10 +282,81 @@ impl Shell {
     }
 }
 
+fn paseo_group_key(bucket: Option<StatusBucket>) -> &'static str {
+    match bucket {
+        None => "paseo_active_collapsed",
+        Some(StatusBucket::NeedsInput) => "paseo_needs_input_collapsed",
+        Some(StatusBucket::Failed) => "paseo_failed_collapsed",
+        Some(StatusBucket::Attention) => "paseo_attention_collapsed",
+        Some(StatusBucket::Working) => "paseo_working_collapsed",
+        Some(StatusBucket::Done) => "paseo_done_collapsed",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn paseo_folder_collapse_expand_and_main_only_filter_are_independent(cx: &mut TestAppContext) {
+        use serde_json::json;
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.remember_remote_project("test-host", &json!({"id":"p","cwd":"/test"})).unwrap();
+        let registered = store.sync_remote_summaries(&project, &[
+            json!({"id":"root","title":"Root","harness":"codex"}),
+            json!({"id":"kid","title":"Child","harness":"codex","paseoParentAgentId":"root"}),
+            json!({"id":"loose","title":"Loose","harness":"codex"}),
+            json!({"id":"orphan-label","title":"Orphan label","harness":"codex"}),
+            json!({"id":"orphan-field","title":"Orphan field","harness":"codex"}),
+            json!({"id":"orphan-flag","title":"Orphan flag","harness":"codex"}),
+            json!({"id":"orphan-launch","title":"Orphan launch","harness":"codex"}),
+        ]).unwrap();
+        let ids = [0, 1, 2, 3, 4, 5, 6].map(|ix| registered[ix].summary.id);
+        let [root, kid, loose, label, field, flag, launch] = ids;
+        let summaries = store.sessions().unwrap();
+        let mut state = Workspace::default();
+        state.add_project(&project.key);
+        state.open(root);
+        state.preferences.extra.insert(crate::paseo_host::PROJECT_SELECTION.into(), json!({}));
+        state.preferences.extra.insert("paseo_group".into(), json!("status"));
+        let saved = serde_json::to_string(&state).unwrap();
+        let window = cx.add_window(move |_, cx| {
+            Shell::new(Arc::new(Mutex::new(store)), summaries, project.key, Some(saved), cx)
+        });
+        window.update(cx, |shell, _, cx| {
+            shell.remote_details.insert(label, json!({"paseo.parent-agent-id":"elsewhere"}));
+            shell.remote_details.insert(field, json!({"parentAgentId":"elsewhere"}));
+            shell.remote_details.insert(flag, json!({"isSubagent":true}));
+            shell.started_by.insert(launch, -1);
+            shell.update_groups(cx, |groups| { groups.create_folder(&[root], "work".into()); });
+            shell.refresh_sidebar_structure(cx);
+            assert_eq!(shell.rails.started.get(&root), Some(&vec![kid]));
+            assert!(!shell.paseo_main_only());
+            shell.change_session_filter("paseo-expand-all", cx);
+            assert_eq!(shell.rails.paseo_disclosures[&root], true);
+            assert!(ids.iter().all(|id| shell.sidebar_navigation_ids(cx).contains(id)));
+            shell.selected_sessions.extend(ids);
+            shell.change_session_filter("paseo-collapse-all", cx);
+            assert!(shell.project_groups().folders[0].collapsed);
+            assert!(StatusBucket::ALL.into_iter().all(|b| shell.paseo_group_collapsed(Some(b))));
+            assert_eq!(shell.rails.paseo_disclosures[&root], false);
+            assert!(shell.sidebar_navigation_ids(cx).is_empty());
+            assert!(shell.selected_sessions.is_empty());
+            shell.change_session_filter("paseo-expand-all", cx);
+            shell.change_session_filter("paseo-main-only", cx);
+            assert_eq!(shell.sidebar_navigation_ids(cx), [root, loose]);
+            assert_eq!(shell.paseo_hidden_child_count(cx), 5);
+            assert!(shell.filter_menu_items(cx).iter().any(|item| {
+                matches!(item, MenuItem::Action(action) if action.id == "paseo-main-only" && action.checked && action.label.contains('5'))
+            }));
+            let saved: Workspace = serde_json::from_str(&shell.latest_state.lock().unwrap()).unwrap();
+            assert_eq!(saved.preferences.extra["paseo_main_only"], true);
+            assert_eq!(shell.workspace.active, Some(root));
+            shell.change_session_filter("paseo-main-only", cx);
+            assert!(shell.sidebar_navigation_ids(cx).contains(&kid));
+        }).unwrap();
+    }
 
     #[gpui::test]
     fn filters_persist_and_update_without_closing_the_menu_or_active_chat(cx: &mut TestAppContext) {

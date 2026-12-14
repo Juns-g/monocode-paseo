@@ -9,6 +9,7 @@ pub(super) enum Row {
     Navigation,
     Monos,
     Pinned,
+    Active(usize),
     Folders,
     Group(Entry),
     Gap,
@@ -32,6 +33,22 @@ pub(super) enum Row {
     ClassicGap(usize),
     Status(crate::paseo_host::StatusBucket, usize),
     Empty,
+}
+
+fn filtered_paseo_entry(entry: &Entry, excluded: &HashSet<i64>) -> Option<Entry> {
+    let mut entry = entry.clone();
+    let sessions = match &mut entry {
+        Entry::Session(id) => return (!excluded.contains(id)).then_some(entry),
+        Entry::Folder { sessions, .. }
+        | Entry::Pinned { sessions }
+        | Entry::Reminders { sessions, .. } => sessions,
+    };
+    sessions.retain(|id| !excluded.contains(id));
+    (!sessions.is_empty()).then_some(entry)
+}
+
+pub(super) fn preview_active_header(count: usize) -> AnyElement {
+    section_label("Active conversations").child(count.to_string()).into_any()
 }
 
 pub(super) struct SidebarList {
@@ -231,6 +248,9 @@ impl Shell {
     pub(super) fn refresh_sidebar_structure(&mut self, cx: &mut Context<Self>) {
         // A project that was not listed at startup still shows its saved folders.
         self.ensure_project_groups();
+        if self.rails.paseo_folded_query.as_ref().is_some_and(|query| query != &self.query) {
+            self.rails.paseo_folded_query = None;
+        }
         let scope = self.sidebar_scope();
         let minute = monocode_core::time::now_ms() / 60_000;
         if self.sidebar_list.structure_dirty.replace(false)
@@ -300,26 +320,6 @@ impl Shell {
         )
     }
 
-    /// A Paseo folder lists only rows the sidebar shows on their own: a
-    /// sub agent travels with its parent's rail. A folder with none is hidden.
-    fn visible_folder_entry_with(&self, entry: &Entry, children: &HashSet<i64>) -> Option<Entry> {
-        let Entry::Folder { id, sessions } = entry else {
-            return Some(entry.clone());
-        };
-        if !crate::paseo_host::project_ui(&self.workspace.preferences) {
-            return Some(entry.clone());
-        }
-        let sessions: Vec<_> = sessions
-            .iter()
-            .copied()
-            .filter(|id| !children.contains(id))
-            .collect();
-        (!sessions.is_empty()).then(|| Entry::Folder {
-            id: id.clone(),
-            sessions,
-        })
-    }
-
     pub(super) fn prepare_sidebar_list(&mut self, entries: &[Entry], cx: &App) {
         let ids = self.sidebar_session_ids(cx);
         let rows = self.build_sidebar_rows_for(
@@ -342,63 +342,67 @@ impl Shell {
         children: &HashSet<i64>,
         cx: &App,
     ) -> Vec<Row> {
+        use crate::paseo_host::StatusBucket;
         let groups = self.project_groups_for(project);
-        if crate::paseo_host::project_ui(&self.workspace.preferences)
-            && self
-                .workspace
-                .preferences
-                .extra
-                .get("paseo_group")
-                .and_then(|v| v.as_str())
-                == Some("status")
-        {
-            let mut rows = vec![Row::Navigation];
-            let mut ids: Vec<i64> = all_ids
+        let paseo = crate::paseo_host::project_ui(&self.workspace.preferences);
+        let by_status = paseo && self.paseo_group_by_status();
+        let mut active = Vec::new();
+        let mut status_ids = Vec::new();
+        let filtered;
+        let entries = if paseo {
+            let main_only = self.paseo_main_only();
+            let mut excluded = children.clone();
+            for &id in all_ids {
+                if excluded.contains(&id) {
+                    continue;
+                }
+                if self.paseo_is_subagent(id) {
+                    if main_only {
+                        excluded.insert(id);
+                    }
+                } else if !by_status && self.paseo_active_first() {
+                    let bucket = self.sidebar_status_bucket(id, cx);
+                    if matches!(bucket, StatusBucket::NeedsInput | StatusBucket::Failed | StatusBucket::Working) {
+                        active.push((bucket, id));
+                        excluded.insert(id);
+                    }
+                }
+            }
+            active.sort_by_key(|&(bucket, _)| bucket);
+            if by_status {
+                status_ids.extend(all_ids.iter().copied().filter(|id| !excluded.contains(id)));
+            }
+            filtered = entries
                 .iter()
-                .copied()
-                .filter(|id| !children.contains(id))
-                .collect();
+                .filter_map(|entry| filtered_paseo_entry(entry, &excluded))
+                .collect::<Vec<_>>();
+            filtered.as_slice()
+        } else {
+            entries
+        };
+        if by_status {
+            let mut rows = vec![Row::Navigation];
+            let mut ids = status_ids;
             let empty = ids.is_empty();
             if let Some(entry @ Entry::Pinned { sessions }) = entries
                 .iter()
                 .find(|entry| matches!(entry, Entry::Pinned { .. }))
             {
-                let pinned: HashSet<_> = sessions
-                    .iter()
-                    .copied()
-                    .filter(|id| !children.contains(id))
-                    .collect();
-                if !pinned.is_empty() {
-                    rows.push(if self.workspace.classic_layout {
-                        Row::Group(entry.clone())
-                    } else {
-                        Row::Pinned
-                    });
-                    if !self.workspace.classic_layout
-                        || !groups.pinned_collapsed
-                        || !self.query.is_empty()
-                    {
-                        rows.extend(
-                            sessions
-                                .iter()
-                                .filter(|id| pinned.contains(id))
-                                .map(|id| Row::Session(*id)),
-                        );
-                    }
-                    rows.push(Row::Gap);
-                    ids.retain(|id| !pinned.contains(id));
+                rows.push(if self.workspace.classic_layout {
+                    Row::Group(entry.clone())
+                } else {
+                    Row::Pinned
+                });
+                if !groups.pinned_collapsed || self.sidebar_search_reveals_groups() {
+                    rows.extend(sessions.iter().copied().map(Row::Session));
                 }
+                rows.push(Row::Gap);
+                ids.retain(|id| !sessions.contains(id));
             }
             // Folders follow Pinned; their members leave the status buckets.
             let mut folders = false;
             for entry in entries {
-                let Entry::Folder { id, .. } = entry else {
-                    continue;
-                };
-                let Some(entry) = self.visible_folder_entry_with(entry, children) else {
-                    continue;
-                };
-                let Entry::Folder { sessions, .. } = &entry else {
+                let Entry::Folder { id, sessions } = entry else {
                     continue;
                 };
                 let collapsed = groups.folder(id).is_some_and(|g| g.collapsed);
@@ -407,7 +411,7 @@ impl Shell {
                 }
                 folders = true;
                 rows.push(Row::Group(entry.clone()));
-                if !collapsed || !self.query.is_empty() {
+                if !collapsed || self.sidebar_search_reveals_groups() {
                     rows.extend(sessions.iter().enumerate().map(|(ix, id)| {
                         if self.workspace.classic_layout {
                             Row::ClassicGroupMember {
@@ -456,36 +460,17 @@ impl Shell {
                         .cmp(&self.session_metadata(*b, cx).summary.title)
                 })
             });
-            for bucket in crate::paseo_host::StatusBucket::ALL {
+            for bucket in StatusBucket::ALL {
                 let members: Vec<_> = ids
                     .iter()
                     .copied()
-                    .filter(|id| {
-                        let m = self.session_metadata(*id, cx);
-                        let details = self
-                            .remote_details
-                            .get(id)
-                            .unwrap_or(&serde_json::Value::Null);
-                        crate::paseo_host::StatusBucket::from_details(
-                            details,
-                            m.busy,
-                            m.needs_approval(),
-                        ) == bucket
-                    })
+                    .filter(|id| self.sidebar_status_bucket(*id, cx) == bucket)
                     .collect();
                 if members.is_empty() {
                     continue;
                 }
                 rows.push(Row::Status(bucket, members.len()));
-                if bucket != crate::paseo_host::StatusBucket::Done
-                    || self
-                        .workspace
-                        .preferences
-                        .extra
-                        .get("paseo_done_collapsed")
-                        .and_then(|v| v.as_bool())
-                        != Some(true)
-                {
+                if !self.paseo_group_collapsed(Some(bucket)) {
                     rows.extend(members.into_iter().map(Row::Session));
                 }
             }
@@ -498,17 +483,25 @@ impl Shell {
             }
             return rows;
         }
+        let mut top = Vec::new();
+        if !active.is_empty() {
+            top.push(Row::Active(active.len()));
+            if !self.paseo_group_collapsed(None) {
+                top.extend(active.into_iter().map(|(_, id)| Row::Session(id)));
+            }
+            top.push(Row::Gap);
+        }
         if self.workspace.classic_layout {
-            return self.build_classic_sidebar_rows_for(&groups, entries, children);
+            let mut rows = self.build_classic_sidebar_rows_for(&groups, entries, children);
+            rows.splice(1..1, top);
+            return rows;
         }
         let now = monocode_core::time::now_ms();
         let mut rows = vec![Row::Navigation, Row::Monos];
+        let has_active = !top.is_empty();
+        rows.extend(top);
         let mut folders = false;
         for entry in entries {
-            let Some(entry) = self.visible_folder_entry_with(entry, children) else {
-                continue;
-            };
-            let entry = &entry;
             let (members, collapsed) = match entry {
                 Entry::Pinned { sessions } => {
                     // Pins sit between the folders and the dated sessions,
@@ -518,12 +511,14 @@ impl Shell {
                         folders = false;
                     }
                     rows.push(Row::Pinned);
-                    rows.extend(
-                        sessions
-                            .iter()
-                            .filter(|id| !children.contains(id))
-                            .map(|id| Row::Session(*id)),
-                    );
+                    if !paseo || !groups.pinned_collapsed || self.sidebar_search_reveals_groups() {
+                        rows.extend(
+                            sessions
+                                .iter()
+                                .filter(|id| !children.contains(id))
+                                .map(|id| Row::Session(*id)),
+                        );
+                    }
                     rows.push(Row::Gap);
                     continue;
                 }
@@ -541,7 +536,7 @@ impl Shell {
                 folders = true;
             }
             rows.push(Row::Group(entry.clone()));
-            if !collapsed || !self.query.is_empty() {
+            if !collapsed || self.sidebar_search_reveals_groups() {
                 let members: Vec<_> = members
                     .iter()
                     .copied()
@@ -595,12 +590,12 @@ impl Shell {
             }
             rows.push(Row::Session(*id));
         }
-        if first {
+        if first && (!entries.is_empty() || !has_active) {
             rows.push(Row::Heading {
                 label: "Sessions",
                 first: true,
             });
-            if entries.is_empty() {
+            if entries.is_empty() && !has_active {
                 rows.push(Row::Empty);
             }
         }
@@ -617,10 +612,6 @@ impl Shell {
         // Its project navigation and Mono roster belong to the first rail.
         let mut rows = vec![Row::ClassicGap(6)];
         for (ix, entry) in entries.iter().enumerate() {
-            let Some(entry) = self.visible_folder_entry_with(entry, children) else {
-                continue;
-            };
-            let entry = &entry;
             if ix > 0 {
                 rows.push(Row::ClassicGap(2));
             }
@@ -642,7 +633,7 @@ impl Shell {
                 ),
             };
             rows.push(Row::Group(entry.clone()));
-            let expanded = !collapsed || !self.query.is_empty();
+            let expanded = !collapsed || self.sidebar_search_reveals_groups();
             if expanded {
                 let members: Vec<_> = members
                     .iter()
@@ -728,6 +719,13 @@ impl Shell {
             return div().into_any();
         };
         self.sidebar_list.visible_rows.borrow_mut().push(ix);
+        let paseo = crate::paseo_host::project_ui(&self.workspace.preferences);
+        let group_header = |row: &Row| {
+            matches!(row, Row::Active(_) | Row::Pinned | Row::Group(_) | Row::Status(..) | Row::Heading { .. })
+        };
+        let group_actions = paseo
+            && group_header(&row)
+            && self.sidebar_list.rows.iter().position(group_header) == Some(ix);
         let content = match row {
             Row::Navigation => return self.sidebar_navigation(cx),
             Row::Monos => {
@@ -741,7 +739,22 @@ impl Shell {
                     })
                     .unwrap_or_else(|| div().into_any());
             }
+            Row::Pinned if paseo => {
+                let open = !self.project_groups().pinned_collapsed;
+                section_label("Pinned")
+                    .id("paseo-pinned-group")
+                    .role(Role::Button)
+                    .aria_expanded(open)
+                    .cursor_pointer()
+                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_groups(cx, |groups| groups.pinned_collapsed = open);
+                        this.prune_hidden_selection(cx);
+                    }))
+                    .into_any()
+            }
             Row::Pinned => section_label("Pinned").into_any(),
+            Row::Active(count) => self.paseo_bucket_header(None, count, cx),
             Row::Folders => section_label("Folders").into_any(),
             Row::Group(entry) => {
                 if let Entry::Folder { id, .. } = &entry
@@ -754,7 +767,7 @@ impl Shell {
             Row::Gap => return div().h(px(12.)).into_any(),
             Row::Heading { label, first } => section_label(label)
                 .when(!first, |d| d.mt_3())
-                .when(first, |d| d.child(self.sidebar_filter_button(cx)))
+                .when(first && !paseo, |d| d.child(self.sidebar_filter_button(cx)))
                 .into_any(),
             Row::Session(id) => self.session_card(id, cx),
             Row::GroupedSession { id, first, last } => {
@@ -786,42 +799,7 @@ impl Shell {
                     .into_any();
             }
             Row::ClassicGap(height) => return div().h(px(height as f32)).into_any(),
-            Row::Status(bucket, count) => div()
-                .id(("paseo-status-group", bucket as usize))
-                .h(px(28.))
-                .flex()
-                .items_center()
-                .text_size(px(12.))
-                .text_color(content(0.5))
-                .child(div().flex_1().child(format!(
-                    "{} · {}",
-                    crate::i18n::t(bucket.label()),
-                    count
-                )))
-                .when(ix == 1 && !self.workspace.classic_layout, |d| {
-                    d.child(self.sidebar_filter_button(cx))
-                })
-                .when(bucket == crate::paseo_host::StatusBucket::Done, |d| {
-                    d.child(icon("chevron-down", 12.))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let collapsed = this
-                                .workspace
-                                .preferences
-                                .extra
-                                .get("paseo_done_collapsed")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            this.workspace.preferences.extra.insert(
-                                "paseo_done_collapsed".into(),
-                                serde_json::json!(!collapsed),
-                            );
-                            this.invalidate_chrome(cx);
-                            this.persist(cx);
-                            cx.notify();
-                        }))
-                })
-                .into_any(),
+            Row::Status(bucket, count) => self.paseo_bucket_header(Some(bucket), count, cx),
             Row::Empty => div()
                 .px_2()
                 .py_2()
@@ -834,11 +812,70 @@ impl Shell {
                 })
                 .into_any(),
         };
+        let content = if group_actions {
+            div()
+                .flex()
+                .items_center()
+                .child(div().flex_1().min_w_0().child(content))
+                .child(self.paseo_group_actions(cx))
+                .when(!self.workspace.classic_layout, |d| d.child(self.sidebar_filter_button(cx)))
+                .into_any()
+        } else {
+            content
+        };
         div()
             .when(self.workspace.classic_layout, |d| d.px(px(6.)))
             .when(!self.workspace.classic_layout, |d| d.px_2().pb_px())
             .child(content)
             .into_any()
+    }
+
+    fn paseo_bucket_header(
+        &self,
+        bucket: Option<crate::paseo_host::StatusBucket>,
+        count: usize,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let label = bucket.map_or("Active conversations", |b| b.label());
+        let open = !self.paseo_group_collapsed(bucket);
+        div()
+            .id(bucket.map_or_else(
+                || gpui::ElementId::from("paseo-active-group"),
+                |bucket| gpui::ElementId::from(("paseo-status-group", bucket as usize)),
+            ))
+            .role(Role::Button)
+            .aria_expanded(open)
+            .cursor_pointer()
+            .h(px(28.))
+            .px_2()
+            .flex()
+            .items_center()
+            .text_size(px(12.))
+            .text_color(content(0.5))
+            .child(div().flex_1().child(format!("{} · {count}", crate::i18n::t(label))))
+            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12.))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_paseo_group_collapsed(bucket, open);
+                this.refresh_paseo_session_visibility(cx);
+            }))
+            .into_any()
+    }
+
+    fn paseo_group_actions(&self, cx: &Context<Self>) -> impl IntoElement {
+        div().flex().items_center().children(
+            [
+                (true, "sidebar-collapse-all", "Collapse all", "fold-vertical"),
+                (false, "sidebar-expand-all", "Expand all", "unfold-vertical"),
+            ]
+            .into_iter()
+            .map(|(collapsed, id, label, glyph)| {
+                crate::right_panel::icon_action(id, crate::i18n::t(label), glyph, true)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_paseo_sidebar_collapsed(collapsed, cx);
+                    }))
+            }),
+        )
     }
 }
 
@@ -1025,7 +1062,7 @@ impl Shell {
                 .into_iter()
                 .filter(|(label, _)| match *label {
                     // Only the Focused layout lists New here.
-                    "New" => focused,
+                    "New" => focused && !crate::paseo_host::project_ui(&self.workspace.preferences),
                     "Notes" => {
                         self.workspace.preferences.notes && self.workspace.sidebar_notes_visible
                     }
@@ -1164,7 +1201,7 @@ impl Shell {
                 ]
                 .into_iter()
                 .filter(|(label, _)| match *label {
-                    "New" => focused,
+                    "New" => focused && !crate::paseo_host::project_ui(&self.workspace.preferences),
                     "Notes" => {
                         self.workspace.preferences.notes && self.workspace.sidebar_notes_visible
                     }
@@ -1261,6 +1298,7 @@ impl Shell {
             .workspace
             .session_filters
             .active(self.workspace.preferences.show_archived)
+            || (crate::paseo_host::project_ui(&self.workspace.preferences) && self.paseo_main_only())
             || self.menu_open(&MenuTarget::SessionFilter);
         let button = if self.workspace.classic_layout {
             div()
@@ -1316,6 +1354,68 @@ mod tests {
     use super::{Entry, Row, age_label};
     use chrono::TimeZone;
     use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn paseo_active_first_moves_main_rows_before_pins_in_both_layouts(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.remember_remote_project("test-host", &serde_json::json!({"id":"p","cwd":"/test"})).unwrap();
+        let registered = store.sync_remote_summaries(&project, &[
+            serde_json::json!({"id":"pin","title":"Pinned","harness":"codex","pinned":true}),
+            serde_json::json!({"id":"work","title":"Working","harness":"codex"}),
+            serde_json::json!({"id":"failure","title":"Failed","harness":"codex","pinned":true}),
+            serde_json::json!({"id":"input","title":"Needs input","harness":"codex"}),
+            serde_json::json!({"id":"orphan","title":"Orphan","harness":"codex"}),
+        ]).unwrap();
+        let [pin, work, failed, input, orphan] = [0, 1, 2, 3, 4].map(|ix| registered[ix].summary.id);
+        let window = paseo_shell(cx, store, &project.key, pin);
+        window.update(cx, |shell, _, cx| {
+            for (id, bucket) in [(work, "running"), (failed, "failed"), (input, "needs_input"), (orphan, "running")] {
+                shell.remote_details.entry(id).or_default()["bucket"] = bucket.into();
+            }
+            shell.remote_details.get_mut(&orphan).unwrap()["isSubagent"] = true.into();
+            shell.update_groups(cx, |groups| { groups.create_folder(&[work], "work".into()); });
+            for classic in [false, true] {
+                shell.workspace.classic_layout = classic;
+                shell.change_session_filter("paseo-group:project", cx);
+                let rows = &shell.sidebar_list.rows;
+                let active = rows.iter().position(|row| *row == Row::Active(3)).unwrap();
+                assert_eq!(&rows[active + 1..active + 4], &[Row::Session(input), Row::Session(failed), Row::Session(work)]);
+                let pin_header = rows.iter().position(|row| matches!(row, Row::Pinned | Row::Group(Entry::Pinned { .. }))).unwrap();
+                assert!(active < pin_header);
+                assert_eq!(&shell.sidebar_navigation_ids(cx)[..3], &[input, failed, work]);
+            }
+            shell.change_session_filter("paseo-group:status", cx);
+            assert!(!shell.sidebar_list.rows.iter().any(|row| matches!(row, Row::Active(_))));
+            shell.change_session_filter("paseo-active-first", cx);
+            shell.change_session_filter("paseo-group:project", cx);
+            assert!(!shell.sidebar_list.rows.iter().any(|row| matches!(row, Row::Active(_))));
+            assert!(
+                shell.sidebar_list.rows.iter().any(|row| matches!(row, Row::ClassicGroupMember { id, .. } if *id == work))
+            );
+            let saved: Workspace = serde_json::from_str(&shell.latest_state.lock().unwrap()).unwrap();
+            assert_eq!(saved.preferences.extra["paseo_active_first"], false);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn paseo_sidebar_hides_duplicate_new_conversation_action(cx: &mut TestAppContext) {
+        let (window, _, _) = super::super::tests::window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window.update(visual, |shell, _, cx| {
+            shell.workspace.classic_layout = false;
+            shell.invalidate_chrome(cx);
+            cx.notify();
+        }).unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("sidebar-navigation-New").is_some());
+        window.update(visual, |shell, _, cx| {
+            shell.workspace.preferences.extra.insert(crate::paseo_host::PROJECT_SELECTION.into(), serde_json::json!({}));
+            shell.invalidate_chrome(cx);
+            cx.notify();
+        }).unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("sidebar-navigation-New").is_none());
+    }
 
     #[gpui::test]
     fn paseo_status_groups_and_footer_use_live_ram_metadata(cx: &mut gpui::TestAppContext) {
@@ -1569,6 +1669,14 @@ mod tests {
         visual.refresh().unwrap();
         let row = visual.debug_bounds(first).expect("cross-host row is drawn");
         assert!(visual.debug_bounds(second).is_some());
+        visual.simulate_mouse_move(row.center(), None, Default::default());
+        visual.executor().advance_clock(std::time::Duration::from_millis(249));
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("sidebar-cross-host-preview").is_none());
+        visual.executor().advance_clock(std::time::Duration::from_millis(1));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("sidebar-cross-host-preview").is_some());
         visual.simulate_click(row.center(), Default::default());
         visual.run_until_parked();
         window
