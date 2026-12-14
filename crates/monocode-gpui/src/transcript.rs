@@ -55,6 +55,7 @@ mod visuals;
 pub(crate) use visuals::placements;
 
 use crate::markdown_model::MarkdownParser;
+use crate::conversation::OpenPaseoAgent;
 use crate::popover::{Anchor, AnchorSlot, Side, popover};
 use crate::response_actions::{self, Request as ResponseRequest};
 use crate::syntax::{HighlightRequest, HighlightedDocument};
@@ -197,6 +198,11 @@ enum Body {
         /// Its phase is still the live end of the turn.
         live: bool,
     },
+    PaseoDispatches {
+        dispatches: Arc<[tasks::PaseoDispatch]>,
+        group: Option<usize>,
+        tail: bool,
+    },
     Phase {
         title: String,
         group: usize,
@@ -230,14 +236,38 @@ impl UiRow {
         self.thought_phase
             .map(|(group, _)| group)
             .or(match self.body {
-                Body::Tool { group, .. } => group,
+                Body::Tool { group, .. } | Body::PaseoDispatches { group, .. } => group,
                 _ => None,
             })
     }
     fn in_phase(&self) -> bool {
         self.phase_group().is_some()
     }
+    fn owns_source(&self, start: usize) -> bool {
+        self.key.0 == start
+            || matches!(&self.body, Body::PaseoDispatches { dispatches, .. }
+                if dispatches.iter().any(|dispatch| dispatch.start == start))
+    }
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PaseoDescendantSnapshot {
+    pub(crate) server_id: String,
+    pub(crate) host_label: String,
+    pub(crate) agent_id: String,
+    pub(crate) cwd: String,
+    pub(crate) title: String,
+    pub(crate) provider: String,
+    pub(crate) status: String,
+    pub(crate) needs_input: bool,
+    pub(crate) archived: bool,
+    pub(crate) summary: Option<String>,
+    pub(crate) summary_kind: Option<String>,
+    pub(crate) updated_at: u64,
+    pub(crate) child_count: usize,
+}
+
+pub(crate) struct OpenPaseoDescendantFromTranscript(pub(crate) OpenPaseoAgent);
 const TOP_INSET: f32 = 20.;
 // Saved drafts are presentation rows, outside the provider transcript.
 const SAVED_DRAFT_START: usize = usize::MAX - 1;
@@ -796,6 +826,7 @@ pub(crate) struct TranscriptView {
     pub(crate) file_link_base: Option<String>,
     expanded: HashSet<usize>,
     agent_panels: tasks::AgentPanels,
+    paseo_descendants: HashMap<String, PaseoDescendantSnapshot>,
     /// User messages opened past their four-line clamp, by start.
     expanded_prompts: HashSet<usize>,
     /// Collapsed user messages whose later chunks are hidden, by start.
@@ -975,7 +1006,7 @@ impl TranscriptView {
             self.rows
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.key.0 == start && !matches!(r.body, Body::WorkLine { .. }))
+                .filter(|(_, r)| r.owns_source(start) && !matches!(r.body, Body::WorkLine { .. }))
         };
         let matching = candidates()
             .find(|(_, r)| {
@@ -991,7 +1022,7 @@ impl TranscriptView {
                     Body::Markdown(md) => markdown::row_text(md),
                     Body::Plain(text) => text.to_string(),
                     Body::Interjection(note) => note.text.clone(),
-                    Body::Tool { .. } => query.to_owned(),
+                    Body::Tool { .. } | Body::PaseoDispatches { .. } => query.to_owned(),
                     _ => String::new(),
                 };
                 matches(&text)
@@ -2837,6 +2868,7 @@ impl TranscriptView {
             file_link_base: None,
             expanded: HashSet::new(),
             agent_panels: Default::default(),
+            paseo_descendants: HashMap::new(),
             expanded_prompts: HashSet::new(),
             clamped_prompts: HashSet::new(),
             phases: HashMap::new(),
@@ -2891,6 +2923,28 @@ impl TranscriptView {
     /// Paseo assistant entries are all public replies, including background continuations.
     pub(crate) fn paseo_mode(&mut self) {
         self.preserve_prose = true;
+    }
+    pub(crate) fn set_paseo_descendants(
+        &mut self,
+        snapshots: HashMap<String, PaseoDescendantSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.paseo_descendants == snapshots {
+            return;
+        }
+        self.paseo_descendants = snapshots;
+        let phases: HashSet<_> = self.rows.iter().filter_map(|row| match row.body {
+            Body::PaseoDispatches { group, .. } => group,
+            _ => None,
+        }).collect();
+        for (ix, row) in self.rows.iter().enumerate() {
+            if matches!(row.body, Body::PaseoDispatches { .. })
+                || matches!(row.body, Body::Phase { group, .. } if phases.contains(&group))
+            {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        cx.notify();
     }
     pub(crate) fn set_paseo_rewind_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.paseo_rewind_enabled != enabled {
@@ -3675,6 +3729,8 @@ impl TranscriptView {
         let mut ready = false;
         let mut git_card: Option<Arc<git_turns::GitCard>> = None;
         let mut git_live_shown = false;
+        let mut dispatch_end = source_start;
+        let mut dispatch_phase = None;
         while at < self.source.len() {
             let mut end = at + 1;
             while end < self.source.len() && !self.source[end].first {
@@ -3794,13 +3850,24 @@ impl TranscriptView {
                 });
             }
             let phase = activity.at(at);
+            let covered_dispatch = at < dispatch_end;
+            let dispatches = (self.preserve_prose && !self.mono && role == "tool" && !covered_dispatch)
+                .then(|| tasks::paseo_dispatch_run(&self.source, at, end, turn_end, &text))
+                .flatten()
+                .map(|(dispatches, end)| {
+                    dispatch_end = end;
+                    if let Some(phase) = phase.filter(|g| g.start == at && g.last < end) {
+                        dispatch_phase = Some(phase.start);
+                    }
+                    dispatches
+                });
             // A lone tool call gets the same header as a run of them ("Ran a
             // command"), opened to see the step. A milestone stays its own
             // line, and a lone thought is shown as it is.
             let grouped = phase.is_some_and(|group| {
-                self.preserve_prose
+                Some(group.start) != dispatch_phase && (self.preserve_prose
                     || group.steps > 1
-                    || (group.calls.len() == 1 && !group.calls[0].is_milestone())
+                    || (group.calls.len() == 1 && !group.calls[0].is_milestone()))
             });
             let active = phase.is_some_and(|group| {
                 self.streaming
@@ -3992,6 +4059,23 @@ impl TranscriptView {
                     self.seen_steps.insert(at);
                 }
                 // WorkFoldLine puts earlier commentary and work behind its receipt.
+            } else if let Some(dispatches) = dispatches {
+                self.rows.push(UiRow {
+                    key: (0, 0),
+                    body: Body::PaseoDispatches {
+                        dispatches: dispatches.into(),
+                        group: phase.filter(|_| grouped).map(|group| group.start),
+                        tail: phase.is_none_or(|group| group.last < dispatch_end),
+                    },
+                    message,
+                    first: false,
+                    last: false,
+                    work: false,
+                    work_tail: false,
+                    thought_phase: None,
+                });
+            } else if covered_dispatch {
+                self.seen_steps.insert(at);
             } else if role == "tool"
                 && let Ok(tool) = serde_json::from_str::<ToolCall>(&text)
             {
@@ -4142,7 +4226,7 @@ impl TranscriptView {
                 let ordinal = match row.body {
                     Body::WorkLine { .. } => 0,
                     Body::Phase { .. } => 1,
-                    Body::Tool { .. } => 2,
+                    Body::Tool { .. } | Body::PaseoDispatches { .. } => 2,
                     Body::Reasoning => 4,
                     _ => {
                         let key = prose_ordinal;
@@ -5227,7 +5311,7 @@ impl TranscriptView {
             .map_or(1., |m| m.value(self.frame_now).1);
         let is_tool = matches!(
             row.body,
-            Body::Tool { .. } | Body::Phase { .. } | Body::Reasoning
+            Body::Tool { .. } | Body::PaseoDispatches { .. } | Body::Phase { .. } | Body::Reasoning
         );
         let body = match row.body {
             Body::GitAction(card) => self.git_card_row(&card, message_start, cx),
@@ -5520,6 +5604,13 @@ impl TranscriptView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_phase(group, !open, cx);
                     }))
+                    .into_any_element()
+            }
+            Body::PaseoDispatches { dispatches, group, tail } => {
+                div().relative().w_full().min_w_0()
+                    .when(group.is_some(), |d| d.pl(px(crate::activity::TILE_RAIL_INDENT))
+                        .child(crate::activity::tile_rail(tail)))
+                    .child(tasks::render_paseo_dispatches(self, &dispatches, cx))
                     .into_any_element()
             }
             Body::Tool {
@@ -5931,6 +6022,10 @@ impl TranscriptView {
                     group: Some(_),
                     tail: false,
                     ..
+                } | Body::PaseoDispatches {
+                    group: Some(_),
+                    tail: false,
+                    ..
                 }
             );
         // Unfolded work that opens with a tool group: the header's tile
@@ -5956,7 +6051,7 @@ impl TranscriptView {
         let prose = matches!(self.rows[ix].body, Body::Markdown(..));
         let rail_branch = matches!(self.rows[ix].body, Body::Phase { .. })
             || (!nested_phase && (thought_header || (prose && first_prose)))
-            || matches!(self.rows[ix].body, Body::Tool { group: None, .. });
+            || matches!(self.rows[ix].body, Body::Tool { group: None, .. } | Body::PaseoDispatches { group: None, .. });
         // Keep a phase header the same height whether its body is present or
         // leaving. The last tool carries the group's animated bottom padding.
         let card = matches!(self.rows[ix].body, Body::MonoCard(_));
@@ -6277,6 +6372,7 @@ impl TranscriptView {
     }
 }
 impl gpui::EventEmitter<ResponseRequest> for TranscriptView {}
+impl gpui::EventEmitter<OpenPaseoDescendantFromTranscript> for TranscriptView {}
 impl Render for TranscriptView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.perf_scroll(window, cx);
@@ -6685,6 +6781,43 @@ mod mono_status_tests {
 mod scroll_tests {
     use super::*;
     use gpui::{TestAppContext, WindowBounds, WindowOptions, point};
+
+    #[gpui::test]
+    fn transcript_paseo_dispatch_rows_merge_only_adjacent_calls_in_the_same_turn(cx: &mut TestAppContext) {
+        let dispatch = |agent: &str| {
+            let mut call = ToolCall::new(agent, "mcp__paseo__create_agent");
+            call.output = serde_json::json!({"agentId": agent}).to_string();
+            call.state = ToolState::Completed;
+            row("tool", &serde_json::to_string(&call).unwrap())
+        };
+        cx.update(|cx| {
+            let native = cx.new(|_| TranscriptView::new());
+            native.update(cx, |view, cx| {
+                view.patch(0, vec![row("user", "Native turn"), dispatch("one"), dispatch("two")], cx);
+                assert!(view.rows.iter().all(|row| !matches!(row.body, Body::PaseoDispatches { .. })));
+            });
+            let view = cx.new(|_| TranscriptView::new());
+            view.update(cx, |view, cx| {
+                view.paseo_mode();
+                view.patch(0, vec![row("user", "First turn"), dispatch("one")], cx);
+                view.patch(2, vec![
+                    dispatch("two"), row("user", "Second turn"), dispatch("three"),
+                    row("assistant", "Between calls"), dispatch("four"),
+                ], cx);
+
+                let runs: Vec<_> = view.rows.iter().filter_map(|row| match &row.body {
+                    Body::PaseoDispatches { dispatches, group, .. } => {
+                        assert!(group.is_none(), "standalone dispatches have their own disclosure");
+                        Some(dispatches.iter().map(|dispatch| dispatch.start).collect::<Vec<_>>())
+                    }
+                    _ => None,
+                }).collect();
+                assert_eq!(runs, [vec![1, 2], vec![4], vec![6]]);
+                assert!(view.rows.iter().any(|row| row.key.0 == 1 && row.owns_source(2)));
+                assert_eq!(view.find_matching_rows("two", true), [2]);
+            });
+        });
+    }
 
     fn row(role: &str, text: &str) -> Row {
         Row {

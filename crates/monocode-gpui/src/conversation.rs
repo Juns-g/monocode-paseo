@@ -48,7 +48,7 @@ use crate::{
 };
 pub(crate) use accounts::UsageResumed;
 pub(crate) use find::{OpenGlobalSearch, bind_find_keys};
-pub(crate) use paseo_descendants::{CrossHostChild, DescendantsChanged, OpenPaseoAgent};
+pub(crate) use paseo_descendants::{CrossHostChild, DescendantsChanged, OpenPaseoAgent, PinDescendantsPanel};
 pub(crate) use shell_events::{ArchiveSubagentTarget, ArchiveSubagentsRequest, FanOutPrompt, ForkContextSeed, ForkSessionRequest};
 use gpui::{
     AnyElement, Context, CursorStyle, Entity, EventEmitter, Focusable, MouseButton, Role,
@@ -205,6 +205,7 @@ pub(crate) struct Conversation {
     pub(crate) transcript: Entity<TranscriptView>,
     find: Option<find::Find>,
     _column_events: Subscription,
+    _paseo_transcript_events: Subscription,
     pub(crate) review: Entity<crate::session_review::SessionReview>,
     _review_events: Subscription,
     _review_observation: Subscription,
@@ -656,6 +657,12 @@ impl Conversation {
         let column_events = cx.subscribe(&transcript, |_, _, _: &crate::transcript::ColumnChanged, cx| {
             cx.notify()
         });
+        let paseo_transcript_events = cx.subscribe(
+            &transcript,
+            |_, _, event: &crate::transcript::OpenPaseoDescendantFromTranscript, cx| {
+                cx.emit(event.0.clone());
+            },
+        );
         let account = crate::accounts::get(cx)
             .map(|center| {
                 center
@@ -702,6 +709,7 @@ impl Conversation {
             transcript,
             find: None,
             _column_events: column_events,
+            _paseo_transcript_events: paseo_transcript_events,
             review,
             _review_events: review_events,
             _review_observation: review_observation,
@@ -1880,6 +1888,7 @@ impl EventEmitter<SwitchDraftHost> for Conversation {}
 impl EventEmitter<SetDefaultNewChatHost> for Conversation {}
 impl EventEmitter<OpenSessionChanges> for Conversation {}
 impl EventEmitter<OpenPaseoAgent> for Conversation {}
+impl EventEmitter<PinDescendantsPanel> for Conversation {}
 impl EventEmitter<Transfer> for Conversation {}
 impl EventEmitter<composer_features::StartOrchestration> for Conversation {}
 impl EventEmitter<composer_features::StopOrchestration> for Conversation {}
@@ -3630,6 +3639,24 @@ impl Conversation {
         closed
     }
 
+    pub(crate) fn quote_subagent_summary(
+        &mut self,
+        title: &str,
+        summary: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.update(cx, |input, cx| {
+            let mut text = input.content.to_string();
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("> [子对话 {title}]: {summary}\n"));
+            input.set_text(text, cx);
+        });
+        window.focus(&self.input.focus_handle(cx), cx);
+    }
+
     fn paseo_popover(
         &self,
         id: &'static str,
@@ -3927,6 +3954,7 @@ impl Conversation {
                                             .child(icon("chevron-down", 12.)),
                                     ))
                                     // Inside the clipped row, so a narrow pane never pushes Send out.
+                                    .children(self.busy_enter_pill(cx))
                                     .children(self.next_input_pill(cx)),
                             )
                             .when(self.paseo_controls() && !self.paseo_workspace_draft(), |d| {
