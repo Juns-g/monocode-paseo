@@ -33,7 +33,17 @@ struct State {
     drag: Option<Drag>,
     menu: Option<Point<Pixels>>,
     copied: Option<std::time::Instant>,
+    hover: Option<Hover>,
     layouts: HashMap<((usize, usize), usize, usize), Fragment>,
+}
+struct Hover {
+    span: ((usize, usize), usize, usize),
+    text: SharedString,
+    position: Point<Pixels>,
+    quote: bool,
+    over_span: bool,
+    over_menu: bool,
+    leave_task: Option<gpui::Task<()>>,
 }
 struct Fragment {
     row: (usize, usize),
@@ -61,6 +71,8 @@ impl Selection {
         let mut state = self.0.borrow_mut();
         state.menu = None;
         state.drag = None;
+        state.hover = None;
+        state.copied = None;
     }
     pub(super) fn clear_if_not_dragging(&self) {
         let dragging = self.0.borrow().drag.is_some();
@@ -70,7 +82,10 @@ impl Selection {
     }
     pub(super) fn active(&self) -> bool {
         let state = self.0.borrow();
-        state.drag.is_some() || state.menu.is_some() || state.anchor != state.head
+        state.drag.is_some()
+            || state.menu.is_some()
+            || state.hover.is_some()
+            || state.anchor != state.head
     }
     pub(super) fn clear(&self) {
         let mut state = self.0.borrow_mut();
@@ -79,6 +94,7 @@ impl Selection {
         state.drag = None;
         state.menu = None;
         state.copied = None;
+        state.hover = None;
         state.layouts.clear();
     }
     pub(super) fn begin_frame(&self) {
@@ -117,6 +133,7 @@ impl Selection {
 }
 const MENU_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 const COPIED_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
+const HOVER_LEAVE_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
 /// The top centre of the selection's first line, as React anchors to the
 /// range's first client rect rather than the pointer.
 fn menu_anchor(state: &State) -> Option<Point<Pixels>> {
@@ -193,6 +210,48 @@ impl TextSelection {
         next.offset += offset;
         next
     }
+    pub(crate) fn hover_span(
+        &self,
+        text: SharedString,
+        hovered: bool,
+        window: &Window,
+        cx: &mut App,
+    ) {
+        let span = (self.row, self.response, self.offset);
+        let mut state = self.state.0.borrow_mut();
+        if let Some(hover) = state.hover.as_mut().filter(|hover| hover.span == span) {
+            hover.over_span = hovered;
+            if hovered {
+                hover.leave_task = None;
+            } else if !hover.over_menu {
+                drop(state);
+                let _ = self.view.update(cx, |view, cx| view.end_hover_after_grace(cx));
+            }
+            return;
+        }
+        if !hovered || state.drag.is_some() || state.anchor != state.head {
+            return;
+        }
+        let position = state.layouts.get(&span).map_or_else(
+            || window.mouse_position(),
+            |fragment| {
+                let bounds = fragment.layout.bounds();
+                gpui::point(bounds.center().x, bounds.top())
+            },
+        );
+        state.copied = None;
+        state.hover = Some(Hover {
+            span,
+            text,
+            position,
+            quote: self.quote,
+            over_span: true,
+            over_menu: false,
+            leave_task: None,
+        });
+        drop(state);
+        let _ = self.view.update(cx, |_, cx| cx.notify());
+    }
     pub(crate) fn has_selection(&self) -> bool {
         let state = self.state.0.borrow();
         state.anchor != state.head || state.drag.as_ref().is_some_and(|drag| drag.moved)
@@ -254,6 +313,7 @@ impl TextSelection {
                     });
                     state.menu = None;
                     state.copied = None;
+                    state.hover = None;
                     drop(state);
                     if let Some(focus) = &view.selection_focus {
                         window.focus(focus, cx)
@@ -367,12 +427,28 @@ impl Element for SelectedText {
     }
 }
 impl TranscriptView {
+    fn end_hover_after_grace(&mut self, cx: &mut Context<Self>) {
+        if let Some(hover) = self.selection.0.borrow_mut().hover.as_mut() {
+            hover.leave_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(HOVER_LEAVE_GRACE).await;
+                let _ = this.update(cx, |this, cx| {
+                    let mut state = this.selection.0.borrow_mut();
+                    state.hover = None;
+                    state.copied = None;
+                    cx.notify();
+                });
+            }));
+        }
+    }
     pub(super) fn selection_turn(&self) -> Option<usize> {
         let state = self.selection.0.borrow();
-        state.menu?;
+        let response = match &state.hover {
+            Some(hover) => hover.span.1,
+            None => state.menu.map(|_| state.response)?,
+        };
         self.messages
             .iter()
-            .find(|m| m.start == state.response)
+            .find(|m| m.start == response)
             .map(|m| m.turn)
     }
     /// The selection context for one rendered row of `response`. Documents
@@ -554,22 +630,31 @@ impl TranscriptView {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COPIED_DELAY).await;
             let _ = this.update(cx, |this, cx| {
-                if this.selection.0.borrow().copied == Some(born) {
-                    this.selection.clear();
-                    cx.notify();
+                let mut state = this.selection.0.borrow_mut();
+                if state.copied != Some(born) {
+                    return;
                 }
+                if state.hover.is_some() {
+                    state.copied = None;
+                } else {
+                    drop(state);
+                    this.selection.clear();
+                }
+                cx.notify();
             });
         })
         .detach();
     }
     pub(super) fn selection_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.selection.0.borrow();
-        let position = state.menu?;
-        let quote = state.quote;
+        let hover = state.hover.as_ref();
+        let position = hover.map(|hover| hover.position).or(state.menu)?;
+        let quote = hover.map_or(state.quote, |hover| hover.quote);
         let copied = state.copied.is_some();
-        let response = state.response;
+        let response = hover.map_or(state.response, |hover| hover.span.1);
+        let hovered_text = hover.map(|hover| hover.text.to_string());
         drop(state);
-        let text = self.selected_text()?;
+        let text = hovered_text.or_else(|| self.selected_text())?;
         let copy = text.clone();
         let quote_text = text.clone();
         let note = text.clone();
@@ -604,12 +689,25 @@ impl TranscriptView {
             .flex()
             .flex_col()
             .gap(px(2.))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                let mut state = this.selection.0.borrow_mut();
+                if let Some(hover) = &mut state.hover {
+                    hover.over_menu = *hovered;
+                    if *hovered {
+                        hover.leave_task = None;
+                    } else if !hover.over_span {
+                        drop(state);
+                        this.end_hover_after_grace(cx);
+                    }
+                }
+            }))
             .child(
                 button(
                     "selection-copy",
-                    if copied { "Copied" } else { "Copy" }.into(),
+                    crate::i18n::t(if copied { "Copied" } else { "Copy" }).into(),
                     if copied { "check" } else { "copy" },
                 )
+                .debug_selector(|| "selection-copy".into())
                 .on_click(
                     cx.listener(move |this, _, _, cx| this.copy_menu_selection(copy.clone(), cx)),
                 ),
@@ -685,7 +783,10 @@ impl TranscriptView {
                 .child(panel)
                 .on_dismiss(move |_, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.selection.0.borrow_mut().menu = None;
+                        let mut state = this.selection.0.borrow_mut();
+                        state.menu = None;
+                        state.hover = None;
+                        state.copied = None;
                         cx.notify()
                     });
                 })
@@ -860,6 +961,50 @@ mod tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         window
+    }
+    #[gpui::test]
+    fn inline_code_hover_menu_copies_without_selecting_text(cx: &mut TestAppContext) {
+        let window = link_window(cx, "Run `cargo test` now.");
+        let at = window
+            .update(cx, |view, _, _| {
+                view.selection
+                    .0
+                    .borrow()
+                    .layouts
+                    .values()
+                    .find(|fragment| fragment.text.as_ref() == "cargo test")
+                    .unwrap()
+                    .layout
+                    .bounds()
+                    .center()
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_mouse_move(at, None, Default::default());
+        visual.refresh().unwrap();
+        let copy = visual.debug_bounds("selection-copy").unwrap().center();
+        visual.simulate_mouse_move(copy, None, Default::default());
+        visual.run_until_parked();
+        visual.executor().advance_clock(HOVER_LEAVE_GRACE);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("selection-copy").is_some());
+
+        visual.simulate_click(copy, Default::default());
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("cargo test")
+        );
+        window
+            .update(visual, |view, _, _| {
+                assert!(view.selected_text().is_none());
+                assert!(view.selection.0.borrow().copied.is_some());
+            })
+            .unwrap();
+        visual.simulate_mouse_move(gpui::point(px(2.), px(2.)), None, Default::default());
+        visual.run_until_parked();
+        visual.executor().advance_clock(HOVER_LEAVE_GRACE);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("selection-copy").is_none());
     }
     #[gpui::test]
     fn clicking_a_markdown_link_in_an_answer_opens_it(cx: &mut TestAppContext) {
