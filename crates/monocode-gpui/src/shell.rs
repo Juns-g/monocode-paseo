@@ -5587,6 +5587,7 @@ impl Shell {
     fn open_paseo_agent(
         &mut self,
         target: crate::conversation::OpenPaseoAgent,
+        split_at: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5597,7 +5598,7 @@ impl Shell {
                 .and_then(|s| s.find_remote_session_id(&target.server_id, &target.agent_id))
             && self.session_summaries.contains_key(&local_id)
         {
-            self.open(local_id, window, cx);
+            self.finish_paseo_agent_open(local_id, split_at, window, cx);
             return;
         }
         if self.opening_paseo_agent {
@@ -5679,7 +5680,7 @@ impl Shell {
                             opened.needs_input,
                             cx,
                         );
-                        this.open(id, window, cx);
+                        this.finish_paseo_agent_open(id, split_at, window, cx);
                         this.persist(cx);
                         this.invalidate_chrome(cx);
                         this.refresh_sidebar_structure(cx);
@@ -7270,7 +7271,7 @@ impl Shell {
             .sidebar_last_scroll
             .map(|last| settle.saturating_sub(last.elapsed()))
             .unwrap_or_default()
-            + std::time::Duration::from_millis(120);
+            + self.sidebar_preview_delay(id);
         self.preview_open = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let Ok(Some(store)) = this.update_in(cx, |this, window, cx| {
@@ -8738,7 +8739,7 @@ impl Shell {
         active_id: Option<i64>,
         cx: &App,
     ) -> AnyElement {
-        let children = started.get(&id).filter(|c| !c.is_empty());
+        let children = started.get(&id).filter(|c| !c.is_empty() && !self.paseo_main_only());
         let open = children.is_some_and(|kids| {
             if crate::paseo_host::project_ui(&self.workspace.preferences) {
                 self.rails
@@ -8848,6 +8849,7 @@ impl Shell {
                                 .into_any();
                         }
                         Row::Monos => return div().flex_shrink_0().into_any(),
+                        Row::Active(count) => sidebar_list::preview_active_header(*count),
                         Row::Pinned => section_label("Pinned").into_any(),
                         Row::Folders => section_label("Folders").into_any(),
                         Row::Group(entry) => self.preview_group_header(project, entry, cx),
@@ -11279,7 +11281,7 @@ impl Render for Shell {
             self.open_review(tab, window, cx);
         }
         if let Some(target) = self.pending_paseo_agent_open.take() {
-            self.open_paseo_agent(target, window, cx);
+            self.open_paseo_agent(target, None, window, cx);
         }
         if let Some(query) = self.pending_conversation_search.take() {
             self.open_app_search_with_query(query, true, window, cx);
