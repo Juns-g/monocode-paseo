@@ -249,6 +249,7 @@ pub(crate) struct Conversation {
     notification_cancelled: bool,
     /// The store's saved-draft flag, until the conversation loads its own.
     pub(crate) draft_hint: bool,
+    pub(crate) can_pin_descendants: bool,
     /// The provider model for the next turn; `None` uses its configured default.
     model: Option<String>,
     resolved_model: Option<String>,
@@ -747,6 +748,7 @@ impl Conversation {
             stopping: false,
             notification_cancelled: false,
             draft_hint: false,
+            can_pin_descendants: true,
             model: std::env::var(format!(
                 "MONOCODE_{}_MODEL",
                 summary.provider.to_uppercase()

@@ -620,7 +620,7 @@ impl Conversation {
             .text_size(px(12.)).line_height(px(16.))
             .child(div().flex_1().font_weight(gpui::FontWeight::MEDIUM).text_color(content(0.88))
                 .child(t("{count} subagents").replace("{count}", &counts.total.to_string())))
-            .when(!docked, |d| {
+            .when(!docked && self.can_pin_descendants, |d| {
                 d.child(paseo_popover_button("paseo-pin-descendants", "Pin to right panel", false)
                     .child(icon("pin", 12.))
                     .child(t("Pin to right panel"))

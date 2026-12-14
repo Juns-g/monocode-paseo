@@ -1690,6 +1690,7 @@ impl Shell {
             // the indexed working directory so those events cannot erase it.
             view.restore_worktree(worktree, None, cx);
             view.draft_hint = self.draft_sessions.contains(&id);
+            view.can_pin_descendants = !self.workspace.classic_layout;
             if let Some(bridge) = &self.app_bridge {
                 view.set_app_environment(bridge.environment(id));
             }
@@ -2248,6 +2249,15 @@ impl Shell {
             && (self.mono_active(cx) || self.right_panel_available(cx))
     }
     fn sync_right_panel(&mut self, cx: &mut Context<Self>) {
+        let can_pin = !self.workspace.classic_layout;
+        for view in self.sessions.values() {
+            if view.read(cx).can_pin_descendants != can_pin {
+                view.update(cx, |v, cx| {
+                    v.can_pin_descendants = can_pin;
+                    cx.notify();
+                });
+            }
+        }
         let opening = self.right_slide.as_ref().is_some_and(PaneSlide::opening);
         let shown = !self.mono_active(cx)
             && !self.workspace.classic_layout
@@ -2532,8 +2542,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.workspace.classic_layout && !self.mono_active(cx) {
-            self.toggle_layout(cx);
+        if self.workspace.classic_layout {
+            return;
         }
         self.ensure_right_panel(window, cx);
         let weak_shell = cx.weak_entity();
@@ -16585,8 +16595,6 @@ mod tests {
         let (window, first, primary) = window(cx);
         window
             .update(cx, |shell, window, cx| {
-                shell.workspace.classic_layout = true;
-                shell.workspace.new_layout_boxy = true;
                 shell
                     .workspace
                     .preferences
@@ -16597,7 +16605,23 @@ mod tests {
                     .update(cx, |git, cx| git.set_project(String::new(), cx));
                 assert!(!shell.git.read(cx).available());
                 assert!(shell.right_panel_available(cx));
+
+                // Classic layout has no right panel: hides pin button and never mutates layout/query.
+                shell.workspace.classic_layout = true;
+                shell.query = "keep-query".into();
+                shell.layout_changed(cx);
                 let conv = shell.sessions[&primary].clone();
+                assert!(!conv.read(cx).can_pin_descendants);
+                shell.pin_descendants_to_right_panel(window, cx);
+                assert!(shell.workspace.classic_layout);
+                assert_eq!(shell.query, "keep-query");
+                assert!(!shell.workspace.right_panel_open);
+
+                // Focused / boxy layout enables pin and opens RightTab::Agents even without local git.
+                shell.workspace.classic_layout = false;
+                shell.workspace.new_layout_boxy = true;
+                shell.layout_changed(cx);
+                assert!(conv.read(cx).can_pin_descendants);
                 conv.update(cx, |conv, cx| {
                     conv.set_descendants_for_test(
                         serde_json::json!({
@@ -16626,7 +16650,7 @@ mod tests {
                     );
                     cx.emit(crate::conversation::PinDescendantsPanel);
                 });
-                let _ = (first, window);
+                let _ = first;
             })
             .unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
