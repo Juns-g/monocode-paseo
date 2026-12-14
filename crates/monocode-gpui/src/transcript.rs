@@ -1457,10 +1457,10 @@ impl TranscriptView {
                             .child(if cx.reduce_motion() {
                                 div().child(label).into_any_element()
                             } else {
-                                crate::activity::shimmer(
-                                    label,
-                                    self.started.map_or(0., |s| s.elapsed().as_secs_f32()),
-                                )
+                                {
+                                    let elapsed = crate::pulse::elapsed(cx);
+                                    crate::pulse::shimmer(label, elapsed)
+                                }
                             })
                             .when(turn < self.source.len(), |d| {
                                 d.role(Role::Button).aria_label("Show activity").on_click(
@@ -5112,6 +5112,7 @@ impl TranscriptView {
                 div()
                     .id(("code-scroll", ix))
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .w_full()
                     .py(px(10.))
                     .pr_2()
@@ -5508,9 +5509,9 @@ impl TranscriptView {
                     })
                     .child(div().min_w_0().flex_1().truncate().child(
                         if live && !cx.reduce_motion() {
-                            crate::activity::shimmer(
+                            crate::pulse::shimmer(
                                 title,
-                                self.started.map_or(0., |s| s.elapsed().as_secs_f32()),
+                                self.started.map(|s| s.elapsed()).unwrap_or_default(),
                             )
                         } else {
                             div().child(title).into_any_element()
@@ -5586,9 +5587,9 @@ impl TranscriptView {
                     )
                     .child(div().min_w_0().flex_1().truncate().child(
                         if active && !cx.reduce_motion() {
-                            crate::activity::shimmer(
+                            crate::pulse::shimmer(
                                 title,
-                                self.started.map_or(0., |s| s.elapsed().as_secs_f32()),
+                                self.started.map(|s| s.elapsed()).unwrap_or_default(),
                             )
                         } else {
                             div().child(title).into_any_element()

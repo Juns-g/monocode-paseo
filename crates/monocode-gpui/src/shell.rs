@@ -969,6 +969,7 @@ pub(crate) struct Shell {
     pending_review: Option<(i64, crate::review::ReviewTab)>,
     /// A descendant/ancestor Paseo agent jump requested from a conversation card.
     pending_paseo_agent_open: Option<crate::conversation::OpenPaseoAgent>,
+    pending_pin_descendants: bool,
     pending_conversation_search: Option<String>,
     #[cfg(test)]
     paseo_agent_opens: Vec<crate::conversation::OpenPaseoAgent>,
@@ -1432,6 +1433,7 @@ impl Shell {
             review_slide: None,
             pending_review: None,
             pending_paseo_agent_open: None,
+            pending_pin_descendants: false,
             pending_conversation_search: None,
             #[cfg(test)]
             paseo_agent_opens: Vec::new(),
@@ -1721,7 +1723,10 @@ impl Shell {
             }));
         self.observations.push(cx.subscribe(
             &view,
-            |this, _, _: &crate::conversation::DescendantsChanged, cx| this.notify_sidebar(cx),
+            |this, _, _: &crate::conversation::DescendantsChanged, cx| {
+                this.notify_sidebar(cx);
+                this.notify_agents_right_panel(cx);
+            },
         ));
         self.observations
             .push(cx.subscribe(&view, move |this, _, _: &UserSubmitted, cx| {
@@ -1781,6 +1786,13 @@ impl Shell {
             &view,
             |this, _, event: &crate::conversation::OpenPaseoAgent, cx| {
                 this.pending_paseo_agent_open = Some(event.clone());
+                cx.notify();
+            },
+        ));
+        self.observations.push(cx.subscribe(
+            &view,
+            |this, _, _: &crate::conversation::PinDescendantsPanel, cx| {
+                this.pending_pin_descendants = true;
                 cx.notify();
             },
         ));
@@ -2214,13 +2226,26 @@ impl Shell {
     }
     /// App.tsx's `insetRightPanelShown`: open (or sliding shut), over a
     /// project, and not covered by an app view.
+    pub(super) fn paseo_agents_tab_enabled(&self) -> bool {
+        crate::paseo_host::project_ui(&self.workspace.preferences)
+    }
+    pub(super) fn right_panel_available(&self, cx: &App) -> bool {
+        self.git.read(cx).available() || self.paseo_agents_tab_enabled()
+    }
+    fn notify_agents_right_panel(&self, cx: &mut App) {
+        if let Some(panel) = &self.right_panel
+            && panel.read(cx).tab() == crate::right_panel::RightTab::Agents
+        {
+            panel.update(cx, |_, cx| cx.notify());
+        }
+    }
     fn right_panel_shown(&self, cx: &App) -> bool {
         (self.workspace.right_panel_open || self.right_slide.is_some())
             && (!self.workspace.classic_layout || self.mono_active(cx))
             && !self.app_view_open()
             && self.settings.is_none()
             && !self.search_page()
-            && (self.mono_active(cx) || self.git.read(cx).available())
+            && (self.mono_active(cx) || self.right_panel_available(cx))
     }
     fn sync_right_panel(&mut self, cx: &mut Context<Self>) {
         let opening = self.right_slide.as_ref().is_some_and(PaneSlide::opening);
@@ -2243,6 +2268,9 @@ impl Shell {
                 p.set_shown(shown, cx);
                 p.set_sidebar_tab(sidebar_tab, cx);
                 p.set_terminal_tab(terminal_tab, cx);
+                if p.tab() == crate::right_panel::RightTab::Agents {
+                    cx.notify();
+                }
             });
         }
     }
@@ -2294,7 +2322,7 @@ impl Shell {
     }
     fn set_right_panel_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.app_view_open()
-            || (!self.mono_active(cx) && !self.git.read(cx).available())
+            || (!self.mono_active(cx) && !self.right_panel_available(cx))
             || self.workspace.right_panel_open == open
         {
             return;
@@ -2342,9 +2370,17 @@ impl Shell {
             self.workspace.changes_view,
         );
         let terminal_tab = self.terminal_in_panel(cx);
+        let agents_enabled = self.paseo_agents_tab_enabled();
+        let weak_shell = cx.weak_entity();
         let panel = cx.new(|cx| {
             let mut panel = RightPanel::new(git, tab, order, window, cx);
             panel.set_terminal_tab(terminal_tab, cx);
+            if agents_enabled {
+                panel.set_agents_renderer(
+                    Self::build_agents_panel_renderer(weak_shell),
+                    cx,
+                );
+            }
             panel
         });
         let explorer = panel.read(cx).explorer.clone();
@@ -2456,6 +2492,63 @@ impl Shell {
         ));
         self.right_panel = Some(panel);
         self.sync_git(cx);
+    }
+    fn build_agents_panel_renderer(
+        weak_shell: gpui::WeakEntity<Self>,
+    ) -> Box<dyn Fn(&mut Window, &mut App) -> AnyElement> {
+        Box::new(move |_, cx| {
+            let active_conv = weak_shell
+                .read_with(cx, |shell, _| {
+                    shell
+                        .workspace
+                        .active
+                        .and_then(|id| shell.sessions.get(&id).cloned())
+                })
+                .ok()
+                .flatten();
+            if let Some(conv) = active_conv {
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(conv.update(cx, |conv, cx| conv.render_paseo_lineage_panel(true, cx)))
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(content(0.45))
+                    .child(crate::i18n::t("No subagents"))
+                    .into_any_element()
+            }
+        })
+    }
+    pub(crate) fn pin_descendants_to_right_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_right_panel(window, cx);
+        let weak_shell = cx.weak_entity();
+        if let Some(panel) = self.right_panel.clone() {
+            panel.update(cx, |panel, cx| {
+                panel.set_agents_renderer(Self::build_agents_panel_renderer(weak_shell), cx);
+                panel.select(crate::right_panel::RightTab::Agents, cx);
+            });
+        }
+        self.workspace.right_panel_tab = crate::right_panel::RightTab::Agents;
+        if !self.workspace.right_panel_open {
+            self.set_right_panel_open(true, window, cx);
+        } else {
+            self.sync_right_panel(cx);
+            self.persist(cx);
+            self.invalidate_chrome(cx);
+            cx.notify();
+        }
     }
     /// The active tab's review pane, created from its saved state.
     fn unsaved_files(&self, cx: &App) -> bool {
@@ -2791,7 +2884,7 @@ impl Shell {
             } else {
                 "\n\n"
             };
-            input.set_text(format!("{draft}{separator}{}\n\n", text.trim()), cx);
+            input.replace_all(format!("{draft}{separator}{}\n\n", text.trim()), cx);
         });
         self.chat_hidden_off(id, cx);
         self.pending_composer_focus = Some(id);
@@ -6266,7 +6359,7 @@ impl Shell {
         if self.workspace.boxy_layout() && !mono {
             return self.classic_corner(window, cx);
         }
-        let toggle = mono || self.git.read(cx).available();
+        let toggle = mono || self.right_panel_available(cx);
         let panel_off = self.app_view_open();
         let dot = !mono && !panel_off && self.git.read(cx).has_changes();
         let panel_active = self.workspace.right_panel_open && !panel_off;
@@ -6506,7 +6599,10 @@ impl Shell {
     /// Explorer and History, and Terminal when it lives in the panel. Changes
     /// opens from the diff stat instead.
     fn right_tab_count(&self, cx: &App) -> usize {
-        2 + usize::from(self.terminal_in_panel(cx))
+        if let Some(panel) = &self.right_panel {
+            return panel.read(cx).tabs().len();
+        }
+        2 + usize::from(self.paseo_agents_tab_enabled()) + usize::from(self.terminal_in_panel(cx))
     }
     /// The toggle's room at the end of the strip: `pl-1.5`, the button, `pr-3`.
     fn toggle_room(&self, cx: &App) -> f32 {
@@ -6515,7 +6611,7 @@ impl Shell {
         }
         // Client-drawn window controls hold the corner's right end.
         let controls = self.window_controls;
-        if self.mono_active(cx) || self.git.read(cx).available() {
+        if self.mono_active(cx) || self.right_panel_available(cx) {
             if self.workspace.right_panel_open && !self.app_view_open() {
                 if self.mono_active(cx) {
                     let minimum = if self.right_panel_width() >= 312. + controls {
@@ -11091,7 +11187,11 @@ impl Render for Shell {
             self.open_review(tab, window, cx);
         }
         if let Some(target) = self.pending_paseo_agent_open.take() {
-            self.open_paseo_agent(target, None, window, cx);
+            let split_at = target.open_in_split.then_some(self.navigation_revision);
+            self.open_paseo_agent(target, split_at, window, cx);
+        }
+        if std::mem::take(&mut self.pending_pin_descendants) {
+            self.pin_descendants_to_right_panel(window, cx);
         }
         if let Some(query) = self.pending_conversation_search.take() {
             self.open_app_search_with_query(query, true, window, cx);
@@ -16470,5 +16570,67 @@ mod tests {
             transcript.read_with(cx, |view, _| view.render_passes),
             before.2
         );
+    }
+
+    #[gpui::test]
+    fn pin_descendants_opens_agents_right_panel_even_without_local_git(cx: &mut TestAppContext) {
+        let (window, first, primary) = window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell
+                    .workspace
+                    .preferences
+                    .extra
+                    .insert(crate::paseo_host::PROJECT_SELECTION.into(), serde_json::json!({}));
+                shell
+                    .git
+                    .update(cx, |git, cx| git.set_project(String::new(), cx));
+                assert!(!shell.git.read(cx).available());
+                assert!(shell.right_panel_available(cx));
+                let conv = shell.sessions[&primary].clone();
+                conv.update(cx, |conv, cx| {
+                    conv.set_descendants_for_test(
+                        serde_json::json!({
+                            "root": { "serverId": "srv-ai", "agentId": "root-1", "title": "Root" },
+                            "ancestors": [],
+                            "children": [
+                                {
+                                    "serverId": "srv-ai",
+                                    "agentId": "child-1",
+                                    "title": "Worker 1",
+                                    "provider": "codex",
+                                    "status": "running",
+                                    "needsInput": false,
+                                    "archived": false,
+                                    "updatedAt": 1700000000000u64,
+                                    "host": "Devbox AI",
+                                    "project": "repo",
+                                    "summary": "Running tests",
+                                    "children": []
+                                }
+                            ],
+                            "counts": { "total": 1, "active": 1, "running": 1, "done": 0, "failed": 0, "needsInput": 0, "archived": 0 },
+                            "unreachableHosts": []
+                        }),
+                        cx,
+                    );
+                    cx.emit(crate::conversation::PinDescendantsPanel);
+                });
+                let _ = (first, window);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        window
+            .read_with(visual, |shell, cx| {
+                assert!(shell.workspace.right_panel_open);
+                assert!(shell.right_panel_shown(cx));
+                let panel = shell.right_panel.as_ref().expect("right panel created");
+                assert_eq!(panel.read(cx).tab(), crate::right_panel::RightTab::Agents);
+            })
+            .unwrap();
     }
 }

@@ -526,7 +526,7 @@ impl Shell {
                 6. + CORNER_BUTTONS_WIDTH + 12. + controls
             };
         }
-        if !self.git.read(cx).available() {
+        if !self.right_panel_available(cx) {
             return 6. + 24. + 12. + controls;
         }
         // The toggle and the compact tool tabs, including the open label's padding.
@@ -552,7 +552,7 @@ impl Shell {
             .flex_shrink_0()
             .flex()
             .items_center();
-        if !self.git.read(cx).available() {
+        if !self.right_panel_available(cx) {
             return row
                 .pl_1p5()
                 .pr(px(12. + self.window_controls))
