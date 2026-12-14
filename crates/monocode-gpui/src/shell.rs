@@ -33,6 +33,7 @@ mod pinned_tabs;
 mod project_rail;
 mod project_removal;
 mod project_settings;
+mod project_spaces_bar;
 mod quick_composer;
 mod quick_open;
 mod rails;
@@ -55,6 +56,7 @@ mod shortcuts;
 mod sidebar_list;
 mod sidebar_peek;
 mod space_reorder;
+mod tab_switcher;
 mod terminal_dock;
 mod terminal_panes;
 use terminal_panes::terminal_drag_ghost;
@@ -200,7 +202,7 @@ impl Render for Chrome {
                     }
                     sidebar
                 }
-                ChromeKind::Tabs => shell.tabs(window, cx),
+                ChromeKind::Tabs => shell.render_session_title_bar(window, cx),
                 ChromeKind::Projects => {
                     let rail = shell.project_rail(cx);
                     if shell.project_rail_animating() {
@@ -223,6 +225,7 @@ pub(crate) struct ActivateTab(pub isize);
 pub(crate) fn bind_keys(cx: &mut App) {
     session_groups::bind(cx);
     session_folders::bind(cx);
+    tab_switcher::bind(cx);
     let modifier = if cfg!(target_os = "macos") {
         "cmd"
     } else {
@@ -847,6 +850,8 @@ pub(crate) struct Shell {
     footer_agents_anchor: AnchorSlot,
     global_agents_open: bool,
     global_agents_tab: footer_status::GlobalAgentsTab,
+    global_agents_host: Option<footer_status::GlobalAgentsHost>,
+    tab_switcher: tab_switcher::TabSwitcher,
     new_chat_host_anchor: AnchorSlot,
     switching_draft_host: Option<i64>,
     fan_out_sources: HashMap<i64, usize>,
@@ -1329,6 +1334,8 @@ impl Shell {
             footer_agents_anchor: AnchorSlot::default(),
             global_agents_open: false,
             global_agents_tab: footer_status::GlobalAgentsTab::default(),
+            global_agents_host: None,
+            tab_switcher: tab_switcher::TabSwitcher::default(),
             new_chat_host_anchor: AnchorSlot::default(),
             switching_draft_host: None,
             fan_out_sources: HashMap::new(),
@@ -9633,7 +9640,7 @@ impl Shell {
                     }),
             )
             .when(!self.workspace.classic_layout, |d| {
-                d.child(self.project_spaces(cx))
+                d.child(self.render_project_spaces_bar(cx))
             })
             .when_some(self.session_preview.as_ref(), |d, preview| {
                 let id = preview.id;
@@ -9680,205 +9687,6 @@ impl Shell {
                         ),
                 )
             })
-            .into_any()
-    }
-
-    fn project_spaces(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // Sidebar.tsx's ProjectSpacesBar: five equal spaces, paged by chevrons.
-        let shown = self.workspace.projects.len().min(5);
-        let last = self.workspace.projects.len().saturating_sub(shown);
-        self.spaces_start = self.spaces_start.min(last);
-        let first = self.spaces_start;
-        let projects: Vec<_> = self
-            .space_reorder
-            .order(&self.workspace.projects)
-            .into_iter()
-            .enumerate()
-            .skip(first)
-            .take(shown)
-            .collect();
-        if self
-            .hovered_space
-            .as_ref()
-            .is_some_and(|hovered| !projects.iter().any(|(_, path)| path == hovered))
-        {
-            self.hovered_space = None;
-        }
-        let prefs = &self.workspace.preferences;
-        let shortcuts = ["Project: Previous", "Project: Next"]
-            .into_iter()
-            .filter_map(|command| crate::settings::command_shortcut(prefs, command))
-            .collect::<Vec<_>>()
-            .join(" / ");
-        // A short slide in from the side the new spaces come from.
-        let (nudge_x, nudge_opacity) = match self.spaces_nudge {
-            Some((direction, start)) => {
-                let t = start.elapsed().as_secs_f32() / 0.2;
-                if t >= 1. {
-                    self.spaces_nudge = None;
-                    (0., 1.)
-                } else {
-                    let eased = crate::reveal::bezier(t, 0.32, 0.72, 0., 1.);
-                    (direction * 12. * (1. - eased), 0.4 + 0.6 * eased)
-                }
-            }
-            None => (0., 1.),
-        };
-        let tooltip = self.hovered_space.clone().map(|path| {
-            popover(
-                "project-space-tooltip",
-                Anchor::Slot(self.space_anchor.clone()),
-            )
-            .side(Side::Top)
-            .align(Align::Center)
-            .gap(8.)
-            .padding(8.)
-            .without_animation()
-            .allow_outside_press()
-            .child(
-                div()
-                    .id("project-space-tip")
-                    .role(Role::Tooltip)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .whitespace_nowrap()
-                    .text_size(px(12.))
-                    .line_height(px(15.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(content(1.))
-                            .child(self.project_label(&path)),
-                    )
-                    .when(!shortcuts.is_empty(), |d| {
-                        d.child(div().text_color(content(0.55)).child(shortcuts.clone()))
-                    }),
-            )
-        });
-        div()
-            .h(px(30.))
-            .flex_shrink_0()
-            .px_2()
-            .pb_0p5()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                icon_button("previous-projects", "Previous projects", "chevron-left")
-                    .size(px(20.))
-                    .opacity(if first == 0 { 0.3 } else { 1. })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.spaces_start > 0 {
-                            this.spaces_start -= 1;
-                            this.nudge_spaces(-1., cx);
-                        }
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .relative()
-                    .left(px(nudge_x))
-                    .opacity(nudge_opacity)
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(self.space_reorder.strip.probe())
-                    .children(projects.into_iter().map(|(ix, path)| {
-                        let active = path == self.carousel_active_project();
-                        let hovered = self.hovered_space.as_ref() == Some(&path);
-                        let dragging = self.space_reorder.dragging(&path);
-                        let offset = self.space_reorder.offset(&path, ix, first);
-                        div()
-                            .id(("project-space", ix))
-                            .debug_selector(move || format!("project-space-{ix}"))
-                            .group("project-space")
-                            .role(Role::Tab)
-                            .aria_label(format!("Project {}", self.project_label(&path)))
-                            .aria_description(path.clone())
-                            .aria_selected(active)
-                            .cursor_pointer()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(20.))
-                            .rounded_md()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .relative()
-                            .left(px(offset))
-                            .opacity(if active || dragging { 1. } else { 0.45 })
-                            .when(active || dragging, |d| d.bg(content(0.1)))
-                            .when(dragging, |d| d.cursor(CursorStyle::ClosedHand))
-                            .hover(|s| s.opacity(1.).bg(content(if active { 0.1 } else { 0.05 })))
-                            .child(self.project_mark(&path, 12.))
-                            .when(
-                                crate::paseo_host::project_ui(&self.workspace.preferences),
-                                |d| {
-                                    d.gap_1().child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .truncate()
-                                            .child(self.project_label(&path)),
-                                    )
-                                },
-                            )
-                            .when(hovered, |d| d.child(self.space_anchor.probe()))
-                            .on_hover({
-                                let path = path.clone();
-                                cx.listener(move |this, hovered: &bool, _, cx| {
-                                    if *hovered {
-                                        this.hovered_space = Some(path.clone());
-                                    } else if this.hovered_space.as_ref() == Some(&path) {
-                                        this.hovered_space = None;
-                                    } else {
-                                        return;
-                                    }
-                                    this.invalidate_chrome(cx);
-                                })
-                            })
-                            .on_mouse_down(MouseButton::Left, {
-                                let path = path.clone();
-                                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                                    this.start_space_drag(&path, event);
-                                })
-                            })
-                            .on_mouse_down(MouseButton::Right, {
-                                let path = path.clone();
-                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                    let anchor = Anchor::Point(event.position);
-                                    // Spaces have no pins or groups to offer.
-                                    let target = MenuTarget::Project {
-                                        path: path.clone(),
-                                        rail: false,
-                                    };
-                                    this.open_menu(target, anchor, window, cx);
-                                })
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.space_reorder.take_click() {
-                                    return;
-                                }
-                                // The tip steps aside once a space is clicked.
-                                this.hovered_space = None;
-                                this.select_project(path.clone(), window, cx)
-                            }))
-                    })),
-            )
-            .child(
-                icon_button("more-projects", "More projects", "chevron-right")
-                    .size(px(20.))
-                    .opacity(if first >= last { 0.3 } else { 1. })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.spaces_start < last {
-                            this.spaces_start += 1;
-                            this.nudge_spaces(1., cx);
-                        }
-                    })),
-            )
-            .children(tooltip)
             .into_any()
     }
 
@@ -10643,6 +10451,8 @@ impl Shell {
         } else {
             (width, width)
         };
+        // Tabs keep a readable width; the strip scrolls instead of crushing them.
+        let (width, floor) = Self::readable_title_tab_widths(width, floor);
         // Fractional widths round differently from tab to tab and the error
         // adds up along the strip, so a full strip's new-tab button would
         // wander as tabs come and go. Every slot snaps to device pixels and
@@ -11100,7 +10910,7 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .overflow_hidden()
+                    .overflow_x_scroll()
                     .track_scroll(&self.tab_scroll)
                     .flex()
                     .items_center()
@@ -11728,6 +11538,12 @@ impl Render for Shell {
                     this.close_pane(id, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &tab_switcher::StepSwitcher, window, cx| {
+                this.open_tab_switcher(Some(1), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &tab_switcher::StepSwitcherBack, window, cx| {
+                this.open_tab_switcher(Some(-1), window, cx)
+            }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| this.cycle(-1, window, cx)))
             .on_action(cx.listener(|this, _: &VisitBack, window, cx| this.visit(-1, window, cx)))
@@ -12032,6 +11848,7 @@ impl Render for Shell {
             .children(self.action_modal(window, cx))
             .children(self.resource_modal(window, cx))
             .children(self.quick_open_modal(window, cx))
+            .children(self.tab_switcher_modal(window, cx))
             .children(self.search_modal(window, cx))
             .children(self.remote_project_modal(window, cx))
             .children(self.notice_modals(window, cx))
@@ -14134,12 +13951,14 @@ mod tests {
     }
 
     #[gpui::test]
-    fn crowded_tabs_fit_and_hold_the_new_tab_button_still_while_one_opens(cx: &mut TestAppContext) {
+    fn crowded_tabs_keep_a_readable_floor_and_scroll_instead_of_shrinking(cx: &mut TestAppContext) {
         let (window, _, _) = window(cx);
         let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         window
             .update(cx, |shell, _, cx| {
                 shell.workspace.preferences.tab_animations = true;
+                // The strip keeps readable tabs and scrolls once they overflow.
+                shell.workspace.preferences.session_title_header = "tabs".into();
                 for _ in 0..12 {
                     shell.create(Kind::Codex, cx);
                 }
@@ -14165,98 +13984,35 @@ mod tests {
             .unwrap();
         // Keep the strip's 6px gap before the trailing controls.
         assert_eq!(strip.right(), first_control.left() - px(6.));
-        let settled = cx.debug_bounds("new-tab").unwrap();
-        assert!(settled.right() <= strip.right(), "every tab fits");
-        let last = window
+        let (selected, tabs) = window
             .update(cx, |shell, _, cx| {
-                shell.visible_tabs(cx).last().and_then(|t| t.session())
-            })
-            .unwrap()
-            .unwrap();
-        let last = cx
-            .debug_bounds(Box::leak(format!("title-tab-{last}").into_boxed_str()))
-            .unwrap();
-        // The strip's 2px gap and the button's 2px margin, as when it has room.
-        assert!(
-            settled.left() - last.right() <= px(4.5),
-            "a full strip keeps the usual gap before the new-tab button: {:?}",
-            settled.left() - last.right()
-        );
-        let (selected, other) = window
-            .update(cx, |shell, _, cx| {
-                let tabs = shell.visible_tabs(cx);
                 let selected = shell
                     .active_title_tab(cx)
                     .and_then(|t| t.session())
                     .unwrap();
-                let other = tabs
+                let tabs: Vec<i64> = shell
+                    .visible_tabs(cx)
                     .iter()
                     .filter_map(|t| t.session())
-                    .find(|id| *id != selected);
-                (selected, other.unwrap())
+                    .collect();
+                (selected, tabs)
             })
             .unwrap();
-        let bounds = |cx: &mut gpui::VisualTestContext, id: i64| {
+        let width = |cx: &mut gpui::VisualTestContext, id: i64| {
             cx.debug_bounds(Box::leak(format!("title-tab-{id}").into_boxed_str()))
                 .unwrap()
+                .size
+                .width
         };
-        assert_eq!(
-            bounds(cx, selected).size.width,
-            px(SELECTED_TAB_MIN_WIDTH),
-            "the selected tab shrinks only down to its floor"
-        );
-        assert!(bounds(cx, other).size.width < px(SELECTED_TAB_MIN_WIDTH));
-        let close = |cx: &mut gpui::VisualTestContext, id: i64| {
-            cx.debug_bounds(Box::leak(format!("close-title-tab-{id}").into_boxed_str()))
-        };
-        assert!(close(cx, selected).is_some(), "the selected tab can close");
-        if bounds(cx, other).size.width < px(TAB_CLOSE_MIN_WIDTH) {
-            assert!(close(cx, other).is_none(), "a collapsed tab only selects");
+        assert_eq!(width(cx, selected), px(SELECTED_TAB_MIN_WIDTH));
+        for id in tabs.into_iter().filter(|id| *id != selected) {
+            assert_eq!(width(cx, id), px(title_tabs::READABLE_TAB_MIN_WIDTH), "no 28px icon squares");
         }
         window
-            .update(cx, |shell, _, cx| {
-                assert_eq!(shell.tab_scroll.max_offset().x, px(0.), "nothing scrolls");
-                shell.create(Kind::Codex, cx);
+            .update(cx, |shell, _, _| {
+                assert!(shell.tab_scroll.max_offset().x > px(0.), "the overflow scrolls");
             })
             .unwrap();
-        let mut seen = Vec::new();
-        for _ in 0..16 {
-            std::thread::sleep(std::time::Duration::from_millis(16));
-            window
-                .update(cx, |shell, _, cx| {
-                    shell.tabs_frame.update(cx, |_, cx| cx.notify())
-                })
-                .unwrap();
-            cx.run_until_parked();
-            seen.push(cx.debug_bounds("new-tab").unwrap().left());
-        }
-        assert!(
-            seen.iter().all(|x| (*x - settled.left()).abs() < px(0.5)),
-            "the new-tab button holds still while a crowded strip makes room: {settled:?} {seen:?}"
-        );
-        window
-            .update(cx, |shell, w, cx| {
-                let first = shell.visible_tabs(cx)[0].session().unwrap();
-                shell.close(first, w, cx);
-            })
-            .unwrap();
-        let mut closing = Vec::new();
-        for _ in 0..16 {
-            std::thread::sleep(std::time::Duration::from_millis(16));
-            window
-                .update(cx, |shell, _, cx| {
-                    shell.tabs_frame.update(cx, |_, cx| cx.notify())
-                })
-                .unwrap();
-            cx.run_until_parked();
-            closing.push(cx.debug_bounds("new-tab").unwrap().left());
-        }
-        assert!(
-            closing
-                .iter()
-                .all(|x| (*x - settled.left()).abs() < px(0.5)),
-            "and while a closed tab collapses: {closing:?}"
-        );
     }
     #[gpui::test]
     fn sidebar_toggle_holds_still_and_history_follows_the_sidebar(cx: &mut TestAppContext) {

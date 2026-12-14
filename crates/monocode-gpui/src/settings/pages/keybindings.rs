@@ -152,6 +152,18 @@ pub(crate) const BINDINGS: &[Binding] = &[
         fixed: false,
     },
     Binding {
+        command: "Session: Switcher",
+        keys: "⌥Tab",
+        when: "Always",
+        fixed: false,
+    },
+    Binding {
+        command: "Session: Switcher Back",
+        keys: "⌥⇧Tab",
+        when: "Always",
+        fixed: false,
+    },
+    Binding {
         command: "Tab: New",
         keys: "⌘T",
         when: "Always",

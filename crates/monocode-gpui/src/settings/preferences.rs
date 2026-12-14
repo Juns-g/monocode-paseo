@@ -17,6 +17,7 @@ pub(crate) struct Preferences {
     pub file_word_wrap: bool,
     pub file_view_mode: String,
     pub tab_animations: bool,
+    pub session_title_header: String,
     pub notes: bool,
     pub quick_composer: bool,
     /// Global search floats as a command panel instead of opening a page.
@@ -133,6 +134,7 @@ impl Default for Preferences {
             file_word_wrap: true,
             file_view_mode: "preview".into(),
             tab_animations: false,
+            session_title_header: "auto".into(),
             notes: true,
             quick_composer: true,
             search_panel: false,
@@ -208,6 +210,24 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub(crate) fn compact_session_title(&self, tab_count: usize) -> bool {
+        match self.session_title_header.as_str() {
+            "compact" => true,
+            "tabs" => false,
+            _ => tab_count > 6,
+        }
+    }
+
+    pub(crate) fn paseo_seen_finished_before_ms(&self) -> Option<u64> {
+        self.extra.get("paseo_seen_finished_before_ms")?.as_u64()
+    }
+
+    pub(crate) fn mark_paseo_finished_seen(&mut self, now_ms: u64) {
+        let watermark = now_ms.max(self.paseo_seen_finished_before_ms().unwrap_or(0));
+        self.extra
+            .insert("paseo_seen_finished_before_ms".into(), watermark.into());
+    }
+
     pub(crate) fn new_chat_preset(
         &self,
         provider: &str,
@@ -354,6 +374,21 @@ impl Preferences {
 #[cfg(test)]
 mod decoration_tests {
     use super::Preferences;
+
+    #[test]
+    fn preferences_restore_title_header_and_finished_watermark() {
+        let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.session_title_header, "auto");
+        assert_eq!(prefs.paseo_seen_finished_before_ms(), None);
+        prefs.session_title_header = "compact".into();
+        prefs.mark_paseo_finished_seen(500);
+        prefs.mark_paseo_finished_seen(400);
+        let saved = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(saved["paseo_seen_finished_before_ms"], 500);
+        let restored: Preferences = serde_json::from_value(saved).unwrap();
+        assert!(restored.compact_session_title(1));
+        assert_eq!(restored.paseo_seen_finished_before_ms(), Some(500));
+    }
 
     #[test]
     fn decoration_requests_are_scoped_to_the_wayland_backend() {

@@ -91,6 +91,20 @@ impl SettingsView {
                 )],
             ),
             self.row(
+                Some("session-title-header"),
+                false,
+                crate::i18n::t("Session title header"),
+                Some(crate::i18n::t("Auto shows the session title when more than six tabs are visible.").into()),
+                vec![self.segmented(
+                    "session-title-header",
+                    "Session title header",
+                    &p.session_title_header,
+                    &[("auto", "Auto"), ("tabs", "Tab strip"), ("compact", "Compact title")],
+                    cx,
+                    |this, value, cx| this.update(cx, |p| p.session_title_header = value.into()),
+                )],
+            ),
+            self.row(
                 Some("notes"),
                 false,
                 crate::i18n::t("Notes"),
