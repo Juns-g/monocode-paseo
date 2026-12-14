@@ -22,6 +22,7 @@ pub(super) struct FollowUps {
     pub ready: bool,
     pub draft_selected: bool,
     pub edit: Option<QueueEdit>,
+    pub enter_steers: Option<bool>,
 }
 pub(super) struct QueueEdit {
     id: String,
@@ -136,14 +137,23 @@ impl Conversation {
     /// Whether a plain follow-up sent now steers the turn rather than queuing;
     /// `invert` flips the preference, as Cmd+Enter does.
     pub(super) fn steers_follow_up(&self, invert: bool, cx: &gpui::App) -> bool {
-        let prefers_steer = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_none_or(|prefs| prefs.follow_up == "steer");
+        let steer = self.follow_ups.enter_steers.map_or_else(
+            || {
+                let prefers_steer = cx
+                    .try_global::<crate::settings::Preferences>()
+                    .is_none_or(|prefs| prefs.follow_up == "steer");
+                prefers_steer != invert || !self.background.tasks.is_empty()
+            },
+            |steer| steer != invert,
+        );
         // Once the agent has answered and only background work is left, which
         // may never end (a dev server), queuing would park the message behind
         // it, so hand it to the agent now.
-        (prefers_steer != invert || !self.background.tasks.is_empty())
-            && (self.paseo_follow_ups() || Kind::from_id(&self.summary.provider).can_steer())
+        steer && self.can_steer_follow_up()
+    }
+
+    pub(super) fn can_steer_follow_up(&self) -> bool {
+        self.paseo_follow_ups() || Kind::from_id(&self.summary.provider).can_steer()
     }
     /// `invert` flips the follow-up preference for this message (Cmd+Enter).
     pub(super) fn enqueue_follow_up_inverted(
@@ -545,6 +555,32 @@ impl Conversation {
         }
         self.save_follow_ups(cx);
     }
+
+    fn interrupt_and_send_queued(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.follow_ups.sending.as_deref() == Some(id)
+            || self.follow_ups.edit.as_ref().is_some_and(|edit| edit.id == id)
+        {
+            return;
+        }
+        let Some(index) = self.follow_ups.state.messages.iter().position(|m| m.id == id) else {
+            return;
+        };
+        let message = &self.follow_ups.state.messages[index];
+        if let Some(reason) = self.paseo_queue_refusal(&message.text, !message.attachments.is_empty()) {
+            self.follow_ups.state.messages[index].error = Some(reason.into());
+            self.save_follow_ups(cx);
+            return;
+        }
+        self.stop_if_busy(cx);
+        let mut message = self.follow_ups.state.messages.remove(index);
+        message.steer = false;
+        message.error = None;
+        self.follow_ups.state.messages.insert(0, message);
+        // The stop pauses automatic delivery. This request releases only the
+        // selected message once the interrupted turn's final update arrives.
+        self.follow_ups.requested = Some(id.into());
+        self.save_follow_ups(cx);
+    }
     pub(super) fn edit_queued(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.follow_ups.sending.as_ref() == Some(&id) {
             return;
@@ -673,28 +709,37 @@ impl Conversation {
             .iter()
             .any(|m| m.error.is_some());
         let card = composer_shelf::card("message-queue-card", self.classic_layout)
-            .when(self.follow_ups.state.paused && !self.follow_ups.resuming, |d| d.child(
+            .child(
                 div().h(px(28.)).flex().items_center().gap_2().border_b_1().border_color(content(0.1))
-                    .child(icon("queue-pause", 14.))
-                    .child(div().flex_1().min_w_0().truncate().child(crate::i18n::t(if failed { "A message couldn't be sent" } else { "Queue paused because you interrupted" })))
-                    .child(queue_button("queue-resume", if failed { "Retry queue" } else { "Resume queue" }, "queue-play").w_auto().px(px(6.)).gap(px(6.)).child(crate::i18n::t(if failed { "Retry" } else { "Resume" })).on_click(cx.listener(|this, _, _, cx| this.resume_queue(cx))))
-            ))
+                    .child(icon("queue-list", 14.))
+                    .child(crate::i18n::t("Queued ({count})")
+                        .replace("{count}", &self.follow_ups.state.messages.len().to_string()))
+                    .child(div().flex_1().min_w_0().truncate().text_color(content(0.5))
+                        .when(self.follow_ups.state.paused && !self.follow_ups.resuming, |d| d.child(
+                            crate::i18n::t(if failed { "A message couldn't be sent" } else { "Queue paused because you interrupted" })
+                        )))
+                    .when(self.follow_ups.state.paused && !self.follow_ups.resuming, |d| d.child(
+                        queue_button("queue-resume", if failed { "Retry queue" } else { "Resume queue" }, "queue-play").w_auto().px(px(6.)).gap(px(6.)).child(crate::i18n::t(if failed { "Retry" } else { "Resume" })).on_click(cx.listener(|this, _, _, cx| this.resume_queue(cx)))
+                    ))
+            )
             .children(self.follow_ups.state.messages.iter().enumerate().map(|(index, message)| {
                 let id = message.id.clone();
                 let editing = self.follow_ups.edit.as_ref().filter(|edit| edit.id == id);
                 let sending = self.follow_ups.sending.as_ref() == Some(&id);
                 div().id(SharedString::from(format!("queued-{id}"))).role(Role::Group).aria_label(format!("Queued message: {}", message.label())).min_h(px(32.)).flex().items_center().gap(px(10.)).when(index > 0, |d| d.border_t_1().border_color(content(0.05)))
-                    .child(icon("queue-list", 14.).text_color(content(0.35)))
+                    .child(div().w(px(18.)).flex_shrink_0().text_color(content(0.45))
+                        .font_features(crate::right_panel::tabular()).child((index + 1).to_string()))
                     .map(|row| if let Some(edit) = editing {
                         row.child(div().flex_1().min_w_0().px(px(6.)).py(px(2.)).rounded_md().border_1().border_color(content(0.3)).bg(content(0.05)).on_action(cx.listener(|this, _: &crate::shell::DismissMenu, window, cx| { this.finish_queue_edit(false, window, cx); cx.stop_propagation(); })).child(edit.input.clone()))
                             .child(queue_button("queue-save", "Save queued message", "check").on_click(cx.listener(|this, _, window, cx| this.finish_queue_edit(true, window, cx))))
                             .child(queue_button("queue-cancel", "Cancel queued message edit", "close").on_click(cx.listener(|this, _, window, cx| this.finish_queue_edit(false, window, cx))))
                     } else {
-                        let (steer, edit, remove) = (id.clone(), id.clone(), id);
+                        let (steer, send_now, edit, remove) = (id.clone(), id.clone(), id.clone(), id);
                         row.child(div().flex_1().min_w_0().py_1().child(div().id("queued-message-text").role(Role::Label).aria_label(message.label()).truncate().text_color(content(0.75)).child(message.label())).when_some(message.error.clone(), |d, error| d.child(div().id("queue-error").role(Role::Alert).text_color(gpui::rgb(0xf87171)).child(crate::i18n::t(&error)))))
                             .when(self.paseo_follow_ups() || Kind::from_id(&self.summary.provider).can_steer(), |d| d.child(queue_button("queue-steer", "Steer queued message", "queue-steer").w_auto().px_2().gap(px(6.)).opacity(if sending { 0.4 } else { 1. }).child(crate::i18n::t("Steer")).on_click(cx.listener(move |this, _, _, cx| {
                                 if !sending { this.steer_queued(&steer, cx); }
                             }))))
+                            .child(queue_button("queue-send-now", "Interrupt & send now", "send").w_auto().px_2().gap(px(4.)).opacity(if sending { 0.4 } else { 1. }).child(crate::i18n::t("Send now")).on_click(cx.listener(move |this, _, _, cx| this.interrupt_and_send_queued(&send_now, cx))))
                             .child(queue_button("queue-edit", "Edit queued message", "pencil-edit").opacity(if sending { 0.4 } else { 1. }).on_click(cx.listener(move |this, _, window, cx| { if !sending { this.edit_queued(edit.clone(), window, cx); } })))
                             .child(queue_button("queue-remove", "Remove queued message", "trash").opacity(if sending { 0.4 } else { 1. }).on_click(cx.listener(move |this, _, _, cx| {
                                 if !sending {
@@ -1011,6 +1056,44 @@ mod tests {
             received.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         ));
+    }
+
+    #[gpui::test]
+    fn interrupt_and_send_launches_the_edited_selection_only_after_stop(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        cx.run_until_parked();
+        window.update(cx, |view, window, cx| {
+            view.summary.cwd = "remote://test-host/project".into();
+            view.busy = true;
+            view.enqueue_follow_up("First queued message".into(), None, cx);
+            view.enqueue_follow_up("Second queued message".into(), None, cx);
+            let selected = view.follow_ups.state.messages[1].id.clone();
+            view.edit_queued(selected.clone(), window, cx);
+            view.follow_ups.edit.as_ref().unwrap().input.update(cx, |input, cx| {
+                input.set_text("Edited selection".into(), cx);
+            });
+            view.finish_queue_edit(true, window, cx);
+            let generation = view.submission_generation;
+            view.interrupt_and_send_queued(&selected, cx);
+            assert!(view.stopping && view.cancel.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(view.follow_ups.state.paused);
+            assert_eq!(view.follow_ups.state.messages[0].text, "Edited selection");
+            assert!(!view.follow_ups.state.messages[0].steer);
+            view.follow_ups.persisted = view.follow_ups.state.revision;
+            view.pump_follow_ups(cx);
+            assert_eq!(view.submission_generation, generation);
+
+            // The final update clears the stop barrier before pumping the outbox.
+            view.stopping = false;
+            view.pump_follow_ups(cx);
+            assert_eq!(view.submission_generation, generation + 1);
+            assert_eq!(view.follow_ups.sending.as_deref(), Some(selected.as_str()));
+            assert_eq!(view.transcript.read(cx).find_matching_rows("Edited selection", true).len(), 1);
+            view.follow_up_delivered(&selected, cx);
+            assert_eq!(view.follow_ups.state.messages[0].text, "First queued message");
+            assert!(view.follow_ups.state.paused);
+            view.stop_if_busy(cx);
+        }).unwrap();
     }
 
     #[gpui::test]

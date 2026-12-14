@@ -15,6 +15,28 @@ pub(crate) struct StartOrchestration(pub monocode_core::orchestration::Plan);
 pub(crate) struct StopOrchestration;
 
 impl Conversation {
+    pub(super) fn busy_enter_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.busy {
+            return None;
+        }
+        let steer = self.steers_follow_up(false, cx);
+        let label = if steer { "Enter: Steer" } else { "Enter: Queue" };
+        let enabled = self.can_steer_follow_up();
+        Some(paseo_capsule("composer-enter-follow-up")
+            .role(Role::Button)
+            .aria_label(crate::i18n::t(label))
+            .when(enabled, |d| d.cursor_pointer().hover(|style| style.bg(content(0.11))))
+            .child(icon(if steer { "queue-steer" } else { "queue-list" }, 12.))
+            .child(crate::i18n::t(label))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.busy && enabled {
+                    this.follow_ups.enter_steers = Some(!steer);
+                    cx.notify();
+                }
+            }))
+            .into_any_element())
+    }
+
     pub(crate) fn request_folder(&mut self, cx: &mut Context<Self>) {
         if self.settings.mono.is_none() {
             self.completion
