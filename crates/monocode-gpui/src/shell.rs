@@ -2532,6 +2532,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.workspace.classic_layout && !self.mono_active(cx) {
+            self.toggle_layout(cx);
+        }
         self.ensure_right_panel(window, cx);
         let weak_shell = cx.weak_entity();
         if let Some(panel) = self.right_panel.clone() {
@@ -4235,7 +4238,7 @@ impl Shell {
         cx.notify();
     }
     /// Close one pane of a split tab; the tab's only pane closes the tab.
-    fn close_pane(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_pane(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if !self
             .workspace
             .tab_of(id)
@@ -5022,11 +5025,16 @@ impl Shell {
         let Some(view) = self.ensure_session(id, cx) else {
             return;
         };
+        let prev_active = self.workspace.active;
+        let prev_tab = prev_active.and_then(|cur| self.workspace.tab_of(cur));
         self.history.record(id);
         if !preview {
             self.workspace.open(id);
         } else if let Some(old) = self.workspace.open_preview(id) {
             self.replace_title_tab_key(old, id);
+        }
+        if self.workspace.active != prev_active || self.workspace.tab_of(id) != prev_tab {
+            self.navigation_revision = self.navigation_revision.wrapping_add(1);
         }
         self.workspace.project = view.read(cx).summary.cwd.clone();
         self.workspace
@@ -16577,6 +16585,8 @@ mod tests {
         let (window, first, primary) = window(cx);
         window
             .update(cx, |shell, window, cx| {
+                shell.workspace.classic_layout = true;
+                shell.workspace.new_layout_boxy = true;
                 shell
                     .workspace
                     .preferences
@@ -16626,6 +16636,8 @@ mod tests {
         visual.refresh().unwrap();
         window
             .read_with(visual, |shell, cx| {
+                assert!(!shell.workspace.classic_layout);
+                assert!(shell.workspace.boxy_layout());
                 assert!(shell.workspace.right_panel_open);
                 assert!(shell.right_panel_shown(cx));
                 let panel = shell.right_panel.as_ref().expect("right panel created");

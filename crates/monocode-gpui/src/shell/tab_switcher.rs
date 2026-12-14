@@ -267,7 +267,7 @@ impl Shell {
     }
 
     fn close_switcher_entry(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        self.close(id, window, cx);
+        self.close_pane(id, window, cx);
         let len = self.switcher_view(cx).len();
         if len == 0 {
             self.close_tab_switcher(window, cx);
@@ -727,5 +727,48 @@ mod tests {
                 shell.close_tab_switcher(w, cx);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn switcher_closes_only_split_pane_and_bumps_navigation_revision_on_commit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, first, second) = crate::shell::tests::window(cx);
+        let third = window
+            .update(cx, |shell, window, cx| {
+                let third = crate::shell::locked(&shell.store)
+                    .unwrap()
+                    .create("codex", "/test")
+                    .unwrap();
+                let third_id = third.id;
+                shell.add(third, cx);
+                shell.open(third_id, window, cx);
+                shell.open(second, window, cx);
+                shell.open_session_in_right_split(first, window, cx);
+                assert_eq!(shell.workspace.layout(second).leaf_ids(), [second, first]);
+                let rev_before = shell.navigation_revision;
+
+                // Switcher commit to another tab bumps navigation_revision so stale split requests drop.
+                shell.open_tab_switcher(None, window, cx);
+                let third_ix = shell
+                    .switcher_view(cx)
+                    .iter()
+                    .position(|e| e.id == third_id)
+                    .unwrap();
+                shell.tab_switcher.open.as_mut().unwrap().index = third_ix;
+                shell.commit_tab_switcher(window, cx);
+                assert!(shell.navigation_revision > rev_before);
+
+                // Closing one split pane from switcher keeps its sibling pane alive.
+                shell.open(second, window, cx);
+                shell.open_tab_switcher(None, window, cx);
+                shell.close_switcher_entry(first, window, cx);
+                assert_eq!(shell.workspace.layout(second).leaf_ids(), [second]);
+                assert!(shell.workspace.open_sessions().contains(&second));
+                assert!(!shell.workspace.open_sessions().contains(&first));
+                third_id
+            })
+            .unwrap();
+        let _ = third;
     }
 }
