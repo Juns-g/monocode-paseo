@@ -93,15 +93,11 @@ impl LineLayout {
             }
         }
 
-        if self.len == 1 {
-            if x > self.width / 2. {
-                return 1;
-            } else {
-                return 0;
-            }
+        if self.width - x < x - prev_x {
+            self.len
+        } else {
+            prev_index
         }
-
-        self.len
     }
 
     /// The x position of the character at the given index
@@ -248,7 +244,9 @@ impl LineLayout {
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
             let width = next_x - last_boundary_x;
 
-            if width > wrap_width && boundary > last_boundary {
+            // Spaces at the end of a row hang past the wrap width, as in NSTextView and CSS,
+            // so they never move the word before them to the next row.
+            if ch != ' ' && width > wrap_width && boundary > last_boundary {
                 // When used line_clamp, we should limit the number of lines.
                 if let Some(max_lines) = max_lines
                     && boundaries.len() >= max_lines.saturating_sub(1)
@@ -447,6 +445,7 @@ impl WrappedLineLayout {
             } else {
                 let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
                 let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
+                let x = self.wrap_width.map_or(x, |wrap_width| x.min(wrap_width));
                 return Some(point(x, line_y));
             }
         }

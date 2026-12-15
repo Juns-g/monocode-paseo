@@ -17,14 +17,14 @@ impl Input {
             "Ctrl+"
         };
         let selected = !self.secret && !self.selection.is_empty();
-        let action = |id, label, key, enabled: bool| {
-            MenuAction::new(id, label)
+        let action = |id, label: &str, key, enabled: bool| {
+            MenuAction::new(id, crate::i18n::t(label))
                 .shortcut(format!("{modifier}{key}"))
                 .disabled(!enabled)
                 .into()
         };
         let mut items = Vec::new();
-        if self.code.is_some() {
+        if !self.read_only && !self.secret {
             items.extend([
                 action("undo", "Undo", "Z", self.history_available(false)),
                 action(

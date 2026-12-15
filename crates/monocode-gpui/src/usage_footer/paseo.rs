@@ -712,32 +712,7 @@ impl UsageFooter {
                         cx.listener(|this, _: &ToggleUsage, window, cx| this.toggle(window, cx)),
                     ),
             )
-            .child(
-                div()
-                    .id("refresh-usage")
-                    .role(Role::Button)
-                    .aria_label("Refresh usage")
-                    .track_focus(&self.refresh_focus)
-                    .tab_index(0)
-                    .key_context("UsageRefresh")
-                    .map(|d| {
-                        if classic {
-                            d.size(px(18.)).rounded_md()
-                        } else {
-                            d.size(px(20.)).ml(px(-4.)).rounded_full()
-                        }
-                    })
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .opacity(if fetching { 0.5 } else { 1. })
-                    .when(!fetching, |d| d.hover(|s| s.bg(content(0.1))))
-                    .child(icon("refresh", 12.))
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(true, cx)))
-                    .on_action(cx.listener(|this, _: &RefreshUsage, _, cx| this.refresh(true, cx))),
-            )
+            .child(self.refresh_button(fetching, cx))
             .when(self.open, |d| {
                 d.child(
                     popover("usage-details", Anchor::Slot(self.anchor.clone()))

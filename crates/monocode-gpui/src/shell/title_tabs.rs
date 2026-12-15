@@ -3,7 +3,112 @@ use super::*;
 use crate::workspace::TitleTab;
 use monocode_core::files::path_key;
 
+/// Narrowest a non-pinned tab plate gets before the strip scrolls instead.
+pub(super) const READABLE_TAB_MIN_WIDTH: f32 = 108.;
+
 impl Shell {
+    /// The Chrome tab slot calls this for both header modes.
+    pub(super) fn render_session_title_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let session = self.workspace.active.map(|pane| self.workspace.session_for_pane(pane));
+        let compact = self.workspace.preferences.compact_session_title(self.visible_tabs(cx).len());
+        if !compact || !matches!(self.active_title_tab(cx), Some(TitleTab::Session(_))) {
+            return self.tabs(window, cx);
+        }
+        let Some(id) = session.filter(|id| self.session_summaries.contains_key(id)) else {
+            return self.tabs(window, cx);
+        };
+
+        let session = self.session_metadata(id, cx);
+        let title = session.display_title();
+        let host_project = self.switcher_host_project(&session.summary.cwd, &self.paseo_hosts());
+        let open_label = crate::i18n::t("{count} open")
+            .replace("{count}", &self.switcher_open_sessions().len().to_string());
+        div()
+            .id("compact-session-header")
+            .debug_selector(|| "compact-session-header".into())
+            .w(px(self.tabs_width(window, cx)))
+            .min_w_0()
+            .h(px(TITLE_BAR_HEIGHT))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                titlebar_drag_area()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(provider_icon(&session.summary.provider, 16.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(148.))
+                            .rounded_full()
+                            .bg(content(0.07))
+                            .px(px(6.))
+                            .text_size(px(10.))
+                            .text_color(content(0.65))
+                            .truncate()
+                            .child(host_project),
+                    ),
+            )
+            .child(
+                div()
+                    .id("open-tab-switcher")
+                    .debug_selector(|| "open-tab-switcher".into())
+                    .role(Role::Button)
+                    .aria_label(open_label.clone())
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded_full()
+                    .h(px(23.))
+                    .px_2()
+                    .cursor_pointer()
+                    .bg(content(0.08))
+                    .hover(|style| style.bg(content(0.14)))
+                    .text_size(px(11.))
+                    .child(open_label)
+                    .child(icon("chevron-down", 11.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_tab_switcher(None, window, cx);
+                    })),
+            )
+            .child(
+                icon_button("show-session-tabs", "Show tab strip", "panel-top")
+                    .debug_selector(|| "show-session-tabs".into())
+                    .aria_label(crate::i18n::t("Show tab strip"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.preferences.session_title_header = "tabs".into();
+                        this.invalidate_chrome(cx);
+                        this.reveal_active_tab(cx);
+                        this.save_state(cx);
+                        cx.notify();
+                    })),
+            )
+            .into_any()
+    }
+
+    /// Apply the floor before slot animations and rounding size the plates.
+    pub(super) fn readable_title_tab_widths(width: f32, selected: f32) -> (f32, f32) {
+        (width.max(READABLE_TAB_MIN_WIDTH), selected.max(READABLE_TAB_MIN_WIDTH))
+    }
+
     /// The workspace keys a tab by one of its sessions. Replacing that session
     /// changes the key, but the same slot and selected width stay on screen.
     pub(super) fn replace_title_tab_key(&mut self, from: i64, to: i64) {
@@ -90,6 +195,7 @@ impl Shell {
     }
 
     fn scoped_tabs(&self, cx: &App) -> Vec<TitleTab> {
+        let scope_projects = self.sidebar_scope_projects_for(&self.workspace.project);
         self.workspace
             .title_order
             .iter()
@@ -102,14 +208,12 @@ impl Shell {
                 TitleTab::Session(tab) => {
                     self.workspace.tabs.contains(tab) && {
                         let id = self.workspace.scope_pane(*tab);
-                        self.session_summaries
-                            .contains_key(&self.workspace.session_for_pane(id))
-                            && self
-                                .session_metadata(self.workspace.session_for_pane(id), cx)
-                                .summary
-                                .cwd
-                                == self.workspace.project
-                            && self.in_worktree_scope(id, cx)
+                        let session_id = self.workspace.session_for_pane(id);
+                        self.session_summaries.contains_key(&session_id) && {
+                            let cwd = &self.session_metadata(session_id, cx).summary.cwd;
+                            scope_projects.iter().any(|p| p == cwd)
+                                && (cwd != &self.workspace.project || self.in_worktree_scope(id, cx))
+                        }
                     }
                 }
                 TitleTab::Mono {
@@ -436,6 +540,24 @@ impl Shell {
             .iter()
             .filter_map(TitleTab::session)
             .collect();
+    }
+}
+
+#[cfg(test)]
+mod compact_title_tests {
+    use super::*;
+
+    #[test]
+    fn title_tabs_keep_readable_slots_when_the_tabs_outgrow_the_viewport() {
+        assert_eq!(Shell::readable_title_tab_widths(28., 138.), (108., 138.));
+        assert_eq!(Shell::readable_title_tab_widths(120., 138.), (120., 138.));
+        let mut prefs = crate::settings::Preferences::default();
+        assert!(!prefs.compact_session_title(6));
+        assert!(prefs.compact_session_title(7));
+        prefs.session_title_header = "tabs".into();
+        assert!(!prefs.compact_session_title(12));
+        prefs.session_title_header = "compact".into();
+        assert!(prefs.compact_session_title(1));
     }
 }
 

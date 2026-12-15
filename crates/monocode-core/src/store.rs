@@ -57,6 +57,10 @@ pub struct Store {
     remote_status: std::cell::RefCell<remote::StatusCache>,
     /// Bumped around each host session mutation; see `remote_mutations`.
     remote_mutations: std::cell::Cell<u64>,
+    /// Highest fetched remote index epoch committed per project key; prevents a slower
+    /// older `sessions.list` (e.g. from reconnect or background poll) from pruning
+    /// sessions discovered by a newer refresh.
+    remote_sync_epochs: std::cell::RefCell<std::collections::HashMap<String, u64>>,
 }
 impl Store {
     pub fn reset_provider_id_if(&self, id: i64, expected: Option<&str>) -> Result<(), String> {
@@ -184,6 +188,7 @@ impl Store {
             shared: None,
             remote_status: Default::default(),
             remote_mutations: Default::default(),
+            remote_sync_epochs: Default::default(),
         })
     }
     /// The selected desktop or isolated-development database.
@@ -623,6 +628,7 @@ impl Store {
             shared: None,
             remote_status: Default::default(),
             remote_mutations: Default::default(),
+            remote_sync_epochs: Default::default(),
         }))
     }
     /// Stream saved message bodies without loading conversations into the UI.

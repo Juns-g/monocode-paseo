@@ -1,7 +1,7 @@
 //! Project indexes are fetched on workers; opening a row materializes the chat.
 use super::*;
 
-fn session_summary_changed(a: &Session, b: &Session) -> bool {
+pub(super) fn session_summary_changed(a: &Session, b: &Session) -> bool {
     a.id != b.id
         || a.title != b.title
         || a.provider != b.provider
@@ -113,6 +113,101 @@ impl Shell {
         self.invalidate_chrome(cx);
         cx.notify();
     }
+    pub(super) fn apply_refreshed_remote_index(
+        &mut self,
+        index: crate::runtime::remote::ProjectIndex,
+        cx: &mut Context<Self>,
+    ) {
+        let previous: HashMap<i64, Option<String>> = index
+            .presentation
+            .keys()
+            .map(|id| {
+                let bucket = self.remote_details.get(id);
+                (
+                    *id,
+                    bucket.and_then(|d| d["bucket"].as_str()).map(str::to_owned),
+                )
+            })
+            .collect();
+        self.remote_details.extend(index.presentation);
+        let project = index.project;
+        if let Some(revision) = index.revision {
+            self.remote_revisions.insert(project.clone(), revision);
+        } else {
+            self.remote_revisions.remove(&project);
+        }
+        let summaries = index.summaries;
+        let retained = index.retained;
+        let removed: Vec<_> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.session_summaries
+                    .get(id)
+                    .is_some_and(|s| s.cwd == project && !retained.contains(id))
+            })
+            .collect();
+        for id in removed {
+            self.remote_marks.remove(&id);
+            self.busy_sessions.remove(&id);
+            self.started_by.remove(&id);
+            self.order.retain(|existing| *existing != id);
+            if let Some(view) = self.sessions.get(&id) {
+                view.update(cx, |view, cx| {
+                    view.remote_connection_error("This conversation was deleted on the host.", cx)
+                });
+            }
+            self.refresh_session_mark(id, cx);
+            // Open tabs retain an explanatory placeholder. A stale
+            // tab must not be rebound to a new host conversation.
+            if self.workspace.tab_of(id).is_none() {
+                self.session_summaries.remove(&id);
+                self.sessions.remove(&id);
+            }
+        }
+        for (summary, running, waiting, draft) in summaries {
+            let id = summary.id;
+            self.started_by.remove(&id);
+            if let Some(parent) = index.started_by.get(&id) {
+                self.started_by.insert(id, *parent);
+            }
+            if draft {
+                self.draft_sessions.insert(id);
+            } else {
+                self.draft_sessions.remove(&id);
+            }
+            if !self.order.contains(&id) {
+                self.order.push(id);
+            }
+            if let Some(view) = self.sessions.get(&id) {
+                view.update(cx, |view, cx| {
+                    if !view.busy {
+                        if session_summary_changed(&view.summary, &summary) {
+                            view.summary = summary.clone();
+                            cx.notify();
+                        }
+                    } else if view.summary.title != summary.title {
+                        // A running turn owns the rest; a host title is metadata.
+                        view.summary.title = summary.title.clone();
+                        cx.emit(crate::conversation::SessionChanged);
+                        cx.notify();
+                    }
+                });
+            }
+            self.session_summaries.insert(id, summary);
+            let before = previous.get(&id).and_then(|b| b.as_deref());
+            self.apply_remote_row(id, before, running, waiting, cx);
+        }
+        if let Some(active) = self.workspace.active {
+            self.remote_row_focused(active, cx);
+        }
+        self.invalidate_chrome(cx);
+        if self.project_in_sidebar_scope(&self.workspace.project, &project) {
+            self.refresh_sidebar_structure(cx);
+        }
+    }
+
     pub(super) fn refresh_remote_projects(&mut self, cx: &mut Context<Self>) {
         if self.remote_refreshing || !self.workspace.project.starts_with("remote://") {
             return;
@@ -138,97 +233,17 @@ impl Shell {
                 this.remote_refreshing = false;
                 match result {
                     Ok(Some(index)) => {
-                        let previous: HashMap<i64, Option<String>> = index
-                            .presentation
-                            .keys()
-                            .map(|id| {
-                                let bucket = this.remote_details.get(id);
-                                (
-                                    *id,
-                                    bucket.and_then(|d| d["bucket"].as_str()).map(str::to_owned),
-                                )
-                            })
-                            .collect();
-                        this.remote_details.extend(index.presentation);
-                        let project = index.project;
-                        if let Some(revision) = index.revision {
-                            this.remote_revisions.insert(project.clone(), revision);
-                        } else {
-                            this.remote_revisions.remove(&project);
-                        }
-                        let summaries = index.summaries;
-                        let retained = index.retained;
-                        let removed: Vec<_> = this
-                            .order
-                            .iter()
+                        let applied = this
+                            .remote_project_applied_epoch
+                            .get(&index.project)
                             .copied()
-                            .filter(|id| {
-                                this.session_summaries
-                                    .get(id)
-                                    .is_some_and(|s| s.cwd == project && !retained.contains(id))
-                            })
-                            .collect();
-                        for id in removed {
-                            this.remote_marks.remove(&id);
-                            this.busy_sessions.remove(&id);
-                            this.started_by.remove(&id);
-                            this.order.retain(|existing| *existing != id);
-                            if let Some(view) = this.sessions.get(&id) {
-                                view.update(cx, |view, cx| {
-                                    view.remote_connection_error(
-                                        "This conversation was deleted on the host.",
-                                        cx,
-                                    )
-                                });
-                            }
-                            this.refresh_session_mark(id, cx);
-                            // Open tabs retain an explanatory placeholder. A stale
-                            // tab must not be rebound to a new host conversation.
-                            if this.workspace.tab_of(id).is_none() {
-                                this.session_summaries.remove(&id);
-                                this.sessions.remove(&id);
-                            }
+                            .unwrap_or(0);
+                        if applied >= index.fetch_epoch {
+                            return;
                         }
-                        for (summary, running, waiting, draft) in summaries {
-                            let id = summary.id;
-                            this.started_by.remove(&id);
-                            if let Some(parent) = index.started_by.get(&id) {
-                                this.started_by.insert(id, *parent);
-                            }
-                            if draft {
-                                this.draft_sessions.insert(id);
-                            } else {
-                                this.draft_sessions.remove(&id);
-                            }
-                            if !this.session_summaries.contains_key(&id) {
-                                this.order.push(id);
-                            }
-                            if let Some(view) = this.sessions.get(&id) {
-                                view.update(cx, |view, cx| {
-                                    if !view.busy {
-                                        if session_summary_changed(&view.summary, &summary) {
-                                            view.summary = summary.clone();
-                                            cx.notify();
-                                        }
-                                    } else if view.summary.title != summary.title {
-                                        // A running turn owns the rest; a host title is metadata.
-                                        view.summary.title = summary.title.clone();
-                                        cx.emit(crate::conversation::SessionChanged);
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                            this.session_summaries.insert(id, summary);
-                            let before = previous.get(&id).and_then(|b| b.as_deref());
-                            this.apply_remote_row(id, before, running, waiting, cx);
-                        }
-                        if let Some(active) = this.workspace.active {
-                            this.remote_row_focused(active, cx);
-                        }
-                        if this.workspace.project == project {
-                            this.invalidate_chrome(cx);
-                            this.refresh_sidebar_structure(cx);
-                        }
+                        this.remote_project_applied_epoch
+                            .insert(index.project.clone(), index.fetch_epoch);
+                        this.apply_refreshed_remote_index(index, cx);
                     }
                     Ok(None) => return,
                     Err(error) => {
@@ -243,6 +258,102 @@ impl Shell {
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Incrementally polls other connected visible `remote://` projects (e.g. Devbox
+    /// `ai_scope` while viewing Mac) so new remote `/ai` chats and status updates appear
+    /// live in Global Agents, Cmd+K, and aggregated sidebars without blocking the active
+    /// project's refresh or injecting errors into the active conversation.
+    pub(super) fn refresh_background_remote_projects(&mut self, cx: &mut Context<Self>) {
+        if self.background_remote_refreshing {
+            return;
+        }
+        let candidates: Vec<String> = self
+            .workspace
+            .projects
+            .iter()
+            .filter(|p| {
+                *p != &self.workspace.project
+                    && p.starts_with("remote://")
+                    && monocode_core::remote::parse_remote_path(p)
+                        .is_some_and(|parsed| self.host_is_ready_locally(&parsed.environment_id))
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        const MAX_PER_CYCLE: usize = 4;
+        let len = candidates.len();
+        let start = self.background_remote_cursor % len;
+        let take = len.min(MAX_PER_CYCLE);
+        let targets: Vec<(String, Option<String>)> = (0..take)
+            .map(|offset| {
+                let key = candidates[(start + offset) % len].clone();
+                let rev = self.remote_revisions.get(&key).cloned();
+                (key, rev)
+            })
+            .collect();
+        self.background_remote_cursor = (start + take) % len;
+        self.background_remote_refreshing = true;
+
+        let store = self.store.clone();
+        let client = self.remote.clone();
+        let conditional = crate::paseo_host::active();
+        let work = cx.background_executor().spawn(async move {
+            let mut updates = Vec::new();
+            for (project_key, revision) in targets {
+                if let Ok(Some(index)) = crate::runtime::remote::refresh_project_index(
+                    &store,
+                    &client,
+                    &project_key,
+                    revision.as_deref(),
+                    conditional,
+                ) {
+                    updates.push(index);
+                }
+            }
+            updates
+        });
+        cx.spawn(async move |this, cx| {
+            let updates = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.background_remote_refreshing = false;
+                if updates.is_empty() {
+                    return;
+                }
+                let mut changed = false;
+                for index in updates {
+                    // Foreground owns the active project; never let an older background
+                    // snapshot overwrite a newer foreground refresh, connect, or session create.
+                    if this.workspace.project == index.project {
+                        continue;
+                    }
+                    let applied = this
+                        .remote_project_applied_epoch
+                        .get(&index.project)
+                        .copied()
+                        .unwrap_or(0);
+                    if applied >= index.fetch_epoch {
+                        continue;
+                    }
+                    let visible = this.workspace.projects.iter().any(|p| p == &index.project);
+                    let host_ok = monocode_core::remote::parse_remote_path(&index.project)
+                        .is_none_or(|parsed| this.host_is_ready_locally(&parsed.environment_id));
+                    if !visible || !host_ok {
+                        continue;
+                    }
+                    this.remote_project_applied_epoch
+                        .insert(index.project.clone(), index.fetch_epoch);
+                    this.apply_refreshed_remote_index(index, cx);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
             });
         })
         .detach();

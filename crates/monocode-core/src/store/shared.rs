@@ -306,6 +306,7 @@ impl Store {
         let store = Self {
             remote_status: Default::default(),
             remote_mutations: Default::default(),
+            remote_sync_epochs: Default::default(),
             conn,
             path: path.into(),
             shared: Some(Shared {

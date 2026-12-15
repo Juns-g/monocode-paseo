@@ -141,6 +141,17 @@ pub(crate) fn phase(period: Duration, cx: &mut App) -> f32 {
     into as f32 / period.as_nanos() as f32
 }
 
+fn shimmer_seconds(elapsed: Duration) -> f32 {
+    // Match activity's 1.6-second sweep before converting to its float input.
+    let period = Duration::from_millis(1600);
+    let nanos = (elapsed.as_nanos() % period.as_nanos()) as u64;
+    Duration::from_nanos(nanos).as_secs_f32()
+}
+
+pub(crate) fn shimmer(text: String, elapsed: Duration) -> AnyElement {
+    crate::activity::shimmer(text, shimmer_seconds(elapsed))
+}
+
 #[cfg(test)]
 pub(crate) fn running(cx: &App) -> bool {
     cx.try_global::<Clock>().is_some_and(|clock| clock.running)
@@ -330,6 +341,17 @@ mod tests {
     use super::*;
     use gpui::{Context, Render, TestAppContext, div, prelude::*};
     use std::{cell::Cell, rc::Rc};
+
+    #[test]
+    fn shimmer_keeps_subsecond_steps_at_long_uptimes() {
+        let uptime = Duration::from_secs(100 * 24 * 3600);
+        for millis in [0, 66, 132, 1599, 1600, 1666] {
+            assert_eq!(
+                shimmer_seconds(uptime + Duration::from_millis(millis)),
+                Duration::from_millis(millis % 1600).as_secs_f32()
+            );
+        }
+    }
 
     struct Spinner {
         spinning: bool,

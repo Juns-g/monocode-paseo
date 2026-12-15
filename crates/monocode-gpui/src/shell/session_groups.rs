@@ -296,7 +296,8 @@ impl Shell {
         self.project_groups_for(&self.workspace.project)
     }
     pub(super) fn project_groups_for(&self, project: &str) -> Groups {
-        self.groups.get(project).cloned().unwrap_or_default()
+        let owner = self.sidebar_groups_owner_for(project);
+        self.groups.get(&owner).cloned().unwrap_or_default()
     }
     /// A Paseo sub agent currently nested on its parent's rail.
     pub(super) fn paseo_nested_child(&self, id: i64) -> bool {
@@ -323,8 +324,14 @@ impl Shell {
         }
     }
     pub(super) fn ensure_project_groups(&mut self) -> bool {
-        let project = self.workspace.project.clone();
-        self.ensure_groups_for(&project)
+        let projects = self.sidebar_scope_projects_for(&self.workspace.project);
+        let mut ok = true;
+        for project in projects {
+            if !self.ensure_groups_for(&project) {
+                ok = false;
+            }
+        }
+        ok
     }
     pub(super) fn update_groups(
         &mut self,
@@ -335,7 +342,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let project = self.workspace.project.clone();
+        let project = self.sidebar_groups_owner_for(&self.workspace.project);
         let groups = self.groups.entry(project.clone()).or_default();
         change(groups);
         let groups = groups.clone();
@@ -394,25 +401,55 @@ impl Shell {
             &reminders,
         )
     }
+    pub(super) fn sidebar_search_reveals_groups(&self) -> bool {
+        !self.query.is_empty() && self.rails.paseo_folded_query.as_ref() != Some(&self.query)
+    }
+
+    pub(super) fn set_paseo_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        self.update_groups(cx, |groups| {
+            groups.pinned_collapsed = collapsed;
+            groups.reminders_collapsed = collapsed;
+            for folder in &mut groups.folders {
+                folder.collapsed = collapsed;
+            }
+        });
+        for bucket in crate::paseo_host::StatusBucket::ALL {
+            self.set_paseo_group_collapsed(Some(bucket), collapsed);
+        }
+        self.set_paseo_group_collapsed(None, collapsed);
+        self.set_paseo_subagents_collapsed(collapsed);
+        self.rails.paseo_folded_query = (collapsed && !self.query.is_empty()).then(|| self.query.clone());
+        self.rails.paseo_disclosures.values_mut().for_each(|open| *open = !collapsed);
+        for &parent in self.rails.started.keys() {
+            self.rails.paseo_disclosures.insert(parent, !collapsed);
+        }
+        if collapsed {
+            self.rails.paseo_show_all.clear();
+        } else {
+            self.rails.paseo_show_all.extend(self.rails.started.keys().copied());
+        }
+        self.refresh_paseo_session_visibility(cx);
+    }
+
     /// The sessions in the order the sidebar shows them, for stepping,
     /// range selection and menus: only rows that are drawn, children as their
     /// parent's rail lists them.
     pub(super) fn sidebar_navigation_ids(&self, cx: &App) -> Vec<i64> {
-        let paseo = crate::paseo_host::project_ui(&self.workspace.preferences);
-        let mut ids = self.sidebar_session_ids(cx);
-        if paseo && !self.rails.started.is_empty() {
-            // A child is a row of its parent's rail, never of the list. Only
-            // the rails of parents in this list count: another project's
-            // leftovers must not take a plain session out.
-            let listed: HashSet<_> = ids.iter().copied().collect();
-            let nested: HashSet<_> = self
-                .rails
-                .started
-                .iter()
-                .filter(|(parent, _)| listed.contains(parent))
-                .flat_map(|(_, kids)| kids.iter().copied())
-                .collect();
-            ids.retain(|id| !nested.contains(id));
+        let ids = self.sidebar_session_ids(cx);
+        if crate::paseo_host::project_ui(&self.workspace.preferences) {
+            use super::sidebar_list::Row;
+            let entries = self.session_entries(&ids, cx);
+            let rows = self.build_sidebar_rows_for(&self.workspace.project, &ids, &entries, &self.rails.children, cx);
+            let mut navigation = Vec::with_capacity(ids.len());
+            for row in rows {
+                if let Row::Session(id)
+                | Row::GroupedSession { id, .. }
+                | Row::Subagent { id, .. }
+                | Row::ClassicGroupMember { id, .. } = row {
+                    self.append_paseo_navigation(id, &mut navigation, cx);
+                }
+            }
+            return navigation;
         }
         let groups = self.project_groups();
         let entries: Vec<_> = self
@@ -429,28 +466,7 @@ impl Shell {
                     }
             })
             .collect();
-        let mut navigation = navigation_ids(&entries, !self.query.is_empty());
-        if paseo {
-            let mut with_rails = Vec::with_capacity(navigation.len());
-            for id in navigation {
-                with_rails.push(id);
-                let open = self
-                    .rails
-                    .paseo_disclosures
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(!self.query.is_empty());
-                if let (true, Some(children)) = (open, self.rails.started.get(&id)) {
-                    let (shown, _) = self.paseo_rail_children(id, children, cx);
-                    with_rails.extend(shown.into_iter().filter_map(|entry| match entry {
-                        rails::ChildEntry::Real(child) => Some(child),
-                        _ => None,
-                    }));
-                }
-            }
-            navigation = with_rails;
-        }
-        navigation
+        navigation_ids(&entries, !self.query.is_empty())
     }
     /// Leaves the selection only rows still drawn, after a rail folds.
     pub(super) fn prune_hidden_selection(&mut self, cx: &App) {
@@ -750,7 +766,7 @@ impl Shell {
                     due_at,
                     fired_at: None,
                 }));
-                let project = self.workspace.project.clone();
+                let project = self.sidebar_groups_owner_for(&self.workspace.project);
                 if let Some(groups) = self.groups.get_mut(&project) {
                     groups.reminders_collapsed = false;
                 }
@@ -1356,7 +1372,7 @@ impl Shell {
 
     /// A virtualized group renders its header separately from its member cards.
     pub(super) fn sidebar_group_header(&self, entry: &Entry, cx: &mut Context<Self>) -> AnyElement {
-        let searching = !self.query.is_empty();
+        let searching = self.sidebar_search_reveals_groups();
         let folders = self.project_groups();
         let (key, name, glyph, color, collapsed, sessions): (
             String,
@@ -1420,7 +1436,7 @@ impl Shell {
         entry: &Entry,
         cx: &App,
     ) -> AnyElement {
-        let searching = !self.query.is_empty();
+        let searching = self.sidebar_search_reveals_groups();
         let folders = self.project_groups_for(project);
         let (name, glyph, color, collapsed, sessions): (
             String,
@@ -1677,7 +1693,7 @@ impl Shell {
                     .strip_prefix("folder:")
                     .map(|id| RenameTarget::Folder(id.into()));
                 window.focus(&this.sidebar_focus, cx);
-                if !this.query.is_empty() {
+                if this.sidebar_search_reveals_groups() {
                     return;
                 }
                 let key = toggle_key.clone();
@@ -1863,7 +1879,7 @@ impl Shell {
                     .strip_prefix("folder:")
                     .map(|id| RenameTarget::Folder(id.into()));
                 window.focus(&this.sidebar_focus, cx);
-                if !this.query.is_empty() {
+                if this.sidebar_search_reveals_groups() {
                     return;
                 }
                 this.update_groups(cx, |groups| match toggle_key.as_str() {

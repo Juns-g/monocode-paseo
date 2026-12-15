@@ -2556,7 +2556,10 @@ mod paseo_tests {
                 .update(visual, |view, _, cx| {
                     view.busy = false;
                     send(view, "/operator", cx);
-                    assert!(view.status.starts_with("Only /plan"), "{}", view.status);
+                    assert_eq!(
+                        view.status,
+                        crate::i18n::t("This command is not supported in this Paseo session.")
+                    );
                     assert_eq!(view.input.read(cx).content.as_ref(), "/operator");
                 })
                 .unwrap();

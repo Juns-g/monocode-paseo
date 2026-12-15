@@ -526,7 +526,7 @@ impl Shell {
                 6. + CORNER_BUTTONS_WIDTH + 12. + controls
             };
         }
-        if !self.git.read(cx).available() {
+        if !self.right_panel_available(cx) {
             return 6. + 24. + 12. + controls;
         }
         // The toggle and the compact tool tabs, including the open label's padding.
@@ -552,7 +552,7 @@ impl Shell {
             .flex_shrink_0()
             .flex()
             .items_center();
-        if !self.git.read(cx).available() {
+        if !self.right_panel_available(cx) {
             return row
                 .pl_1p5()
                 .pr(px(12. + self.window_controls))
@@ -571,18 +571,27 @@ impl Shell {
             .corner_reveal
             .as_ref()
             .and_then(|reveal| reveal.progress(current, window, cx));
-        let mut tabs = vec![
-            (
-                "right-panel-explorer",
-                "Explorer",
-                "file-script",
-                RightTab::Files,
-            ),
-            ("right-panel-history", "History", "clock", RightTab::Graph),
-        ];
+        let mut tabs = Vec::new();
+        for tab in crate::right_panel::RightTab::normalize(&self.workspace.right_panel_tabs) {
+            match tab {
+                RightTab::Files => tabs.push((
+                    "right-panel-explorer",
+                    "Explorer",
+                    "file-script",
+                    RightTab::Files,
+                )),
+                RightTab::Graph => {
+                    tabs.push(("right-panel-history", "History", "clock", RightTab::Graph))
+                }
+                RightTab::Agents if self.paseo_agents_tab_enabled() => {
+                    tabs.push(("right-panel-agents", "Agents", "bot", RightTab::Agents))
+                }
+                _ => {}
+            }
+        }
         if self.terminal_in_panel(cx) {
             tabs.insert(
-                1,
+                1.min(tabs.len()),
                 (
                     "right-panel-terminal",
                     "Terminal",

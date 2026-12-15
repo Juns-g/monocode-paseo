@@ -435,7 +435,50 @@ fn main() {
             .iter()
             .map(|s| (s.id, s.cwd.clone()))
             .collect::<Vec<_>>();
-        let mut workspace = workspace::Workspace::restore(saved.as_deref(), &metadata, &host.cwd);
+        let saved_json = saved
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        let saved_projects: Vec<String> = saved_json
+            .as_ref()
+            .and_then(|state| {
+                state["projects"]
+                    .as_array()
+                    .or_else(|| state["preferences"]["paseo_visible_projects"].as_array())
+            })
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let merged_projects = paseo_host::merge_boot_projects(
+            &saved_projects,
+            &host.server_id,
+            &host.projects,
+            &host.selection,
+        );
+        let local_prefix = format!("remote://{}/", host.server_id);
+        let boot_project = saved_json
+            .as_ref()
+            .and_then(|state| state["project"].as_str())
+            .filter(|p| {
+                merged_projects.iter().any(|m| m == p)
+                    && (p.starts_with(&local_prefix)
+                        || summaries.iter().any(|s| s.cwd == *p && !s.archived))
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if merged_projects.iter().any(|m| m == &host.cwd) {
+                    host.cwd.clone()
+                } else {
+                    merged_projects
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| host.cwd.clone())
+                }
+            });
+        let mut workspace =
+            workspace::Workspace::restore(saved.as_deref(), &metadata, &boot_project);
         paseo_host::restrict_workspace(&mut workspace);
         for (key, label) in &host.labels {
             workspace
@@ -452,7 +495,7 @@ fn main() {
         );
         workspace.preferences.extra.insert(
             "paseo_visible_projects".into(),
-            serde_json::json!(host.projects),
+            serde_json::json!(&merged_projects),
         );
         workspace.preferences.extra.insert(
             paseo_host::PROJECT_SELECTION.into(),
@@ -470,7 +513,7 @@ fn main() {
             paseo_host::PASEO_HOSTS.into(),
             serde_json::to_value(&host.hosts).expect("paseo hosts"),
         );
-        workspace.projects = host.projects.clone();
+        workspace.projects = merged_projects;
         for (key, path) in &host.icons {
             workspace
                 .project_appearance
@@ -478,7 +521,7 @@ fn main() {
                 .or_default()
                 .logo = Some(path.clone());
         }
-        workspace.project = host.cwd.clone();
+        workspace.project = boot_project;
         if !summaries
             .iter()
             .any(|s| Some(s.id) == workspace.active && s.cwd == workspace.project)
@@ -491,7 +534,9 @@ fn main() {
                 .find(|s| s.cwd == workspace.project && !s.archived)
         {
             workspace.active = Some(s.id);
-            workspace.tabs.push(s.id);
+            if !workspace.tabs.contains(&s.id) {
+                workspace.tabs.push(s.id);
+            }
         }
         saved = Some(serde_json::to_string(&workspace).expect("Paseo workspace"));
     }

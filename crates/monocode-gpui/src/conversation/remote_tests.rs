@@ -2126,10 +2126,13 @@ fn paseo_slash_commands_match_the_agent_and_dispatch_verbatim(cx: &mut TestAppCo
         window
             .update(visual, |v, _, cx| {
                 assert_eq!(v.input.read(cx).content.as_ref(), "/review ");
-                let unknown = if modes { "/review-other" } else { "/compact" };
+                let unknown = if modes { "/operator" } else { "/compact" };
                 v.input.update(cx, |i, cx| i.set_text(unknown.into(), cx));
                 v.send(cx);
-                assert!(v.status.contains("Only /plan"), "{}", v.status);
+                assert_eq!(
+                    v.status,
+                    crate::i18n::t("This command is not supported in this Paseo session.")
+                );
                 assert_eq!(v.input.read(cx).content.as_ref(), unknown);
                 v.input.update(cx, |i, cx| i.set_text(prompt.into(), cx));
                 v.attachments.push("/tmp/image.png".into());
@@ -2155,6 +2158,109 @@ fn paseo_slash_commands_match_the_agent_and_dispatch_verbatim(cx: &mut TestAppCo
         assert_eq!(sent.len(), 1, "{prompt}");
         assert_eq!(sent[0]["text"], prompt);
         assert!(sent[0].get("intent").is_none());
+    }
+}
+
+#[gpui::test]
+fn paseo_dispatches_slash_prefixed_prose_and_paths_while_blocking_local_only_commands(
+    cx: &mut TestAppContext,
+) {
+    let (_host, open, sends) = commands_fixture(false);
+    let window = cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        cx.set_global(crate::settings::Preferences::default());
+        cx.open_window(Default::default(), open).unwrap()
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    for _ in 0..400 {
+        visual.run_until_parked();
+        if visual.debug_bounds("paseo-command-review").is_some()
+            || !window.read_with(visual, |v, _| !v.loaded).unwrap_or(true)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    window
+        .update(visual, |v, w, cx| {
+            w.focus(&v.input.focus_handle(cx), cx);
+            v.input.update(cx, |i, cx| i.set_text("/".into(), cx));
+        })
+        .unwrap();
+    for _ in 0..400 {
+        visual.run_until_parked();
+        if visual.debug_bounds("paseo-command-review").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    window
+        .update(visual, |v, _, cx| {
+            for blocked in [
+                "/operator delegate",
+                "/orchestrator run",
+                "/orchestrate task",
+                "/mcp",
+                "/stage",
+                "/commit",
+                "/visualize flow",
+                "/add-to-folder demo",
+                "/plan step",
+                "/compact",
+            ] {
+                v.input.update(cx, |i, cx| i.set_text(blocked.into(), cx));
+                v.send(cx);
+                assert_eq!(
+                    v.status,
+                    crate::i18n::t("This command is not supported in this Paseo session."),
+                    "blocked command: {blocked}"
+                );
+                assert_eq!(v.input.read(cx).content.as_ref(), blocked);
+                assert!(!v.settings.plan && !v.settings.operator && !v.settings.orchestrator);
+            }
+            v.input
+                .update(cx, |i, cx| i.set_text("/draft save".into(), cx));
+            v.send(cx);
+            assert!(v.status.contains("save drafts"), "{}", v.status);
+            assert_eq!(v.input.read(cx).content.as_ref(), "/draft save");
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(sends.lock().unwrap().is_empty());
+
+    let prompts = [
+        "/ai 为啥要评测，直接用什么 bjev? 还是啥\n然后评测没必要吧",
+        "/Users/demo/src/lib.rs 帮我看下",
+    ];
+    for (idx, prompt) in prompts.iter().enumerate() {
+        window
+            .update(visual, |v, _, cx| {
+                v.status = "Ready".into();
+                v.input
+                    .update(cx, |i, cx| i.set_text((*prompt).into(), cx));
+                v.send(cx);
+                assert_eq!(v.input.read(cx).content.as_ref(), "");
+                assert!(!v.settings.plan && !v.settings.operator && !v.settings.orchestrator);
+            })
+            .unwrap();
+        for _ in 0..500 {
+            visual.run_until_parked();
+            if sends.lock().unwrap().len() > idx {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        window
+            .update(visual, |v, _, _| {
+                v.busy = false;
+            })
+            .unwrap();
+    }
+    let sent = sends.lock().unwrap();
+    assert_eq!(sent.len(), prompts.len());
+    for (idx, prompt) in prompts.iter().enumerate() {
+        assert_eq!(sent[idx]["text"], *prompt);
     }
 }
 

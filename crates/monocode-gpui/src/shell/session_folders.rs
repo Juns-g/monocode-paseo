@@ -217,7 +217,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let project = self.sessions[&id].read(cx).summary.cwd.clone();
+        let project = self.sidebar_groups_owner_for(&self.sessions[&id].read(cx).summary.cwd);
         self.ensure_groups_for(&project);
         let folders = self
             .groups

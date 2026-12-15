@@ -62,6 +62,7 @@ pub(crate) enum RightTab {
     Files,
     Changes,
     Graph,
+    Agents,
     /// The project's terminal, when it opens in the panel. Always last and
     /// never part of the saved order.
     Terminal,
@@ -72,6 +73,7 @@ impl RightTab {
             Self::Files => "Explorer",
             Self::Changes => "Changes",
             Self::Graph => "History",
+            Self::Agents => "Agents",
             Self::Terminal => "Terminal",
         }
     }
@@ -79,7 +81,7 @@ impl RightTab {
     /// Changes has no tab; the title bar's diff stat opens it.
     pub(crate) fn normalize(order: &[RightTab]) -> Vec<RightTab> {
         let mut out = Vec::new();
-        for tab in order.iter().chain(&[Self::Files, Self::Graph]) {
+        for tab in order.iter().chain(&[Self::Files, Self::Graph, Self::Agents]) {
             if !matches!(tab, Self::Terminal | Self::Changes) && !out.contains(tab) {
                 out.push(*tab);
             }
@@ -250,6 +252,7 @@ pub(crate) struct RightPanel {
     pub explorer: Entity<Explorer>,
     pub changes: Entity<Changes>,
     pub history: Entity<History>,
+    agents_renderer: Option<AgentsRenderer>,
     focus: FocusHandle,
     tab: RightTab,
     order: Vec<RightTab>,
@@ -267,6 +270,7 @@ pub(crate) struct RightPanel {
     tab_bounds: Vec<crate::popover::AnchorSlot>,
     _subscriptions: Vec<Subscription>,
 }
+type AgentsRenderer = Box<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 impl EventEmitter<PanelEvent> for RightPanel {}
 impl Focusable for RightPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -300,6 +304,7 @@ impl RightPanel {
             explorer,
             changes,
             history,
+            agents_renderer: None,
             tab,
             order: RightTab::normalize(&order),
             shown: false,
@@ -310,17 +315,31 @@ impl RightPanel {
             drag: None,
             reveal: None,
             skip_click: false,
-            tab_bounds: (0..4).map(|_| Default::default()).collect(),
+            tab_bounds: (0..5).map(|_| Default::default()).collect(),
             _subscriptions: subscriptions,
         }
     }
     pub(crate) fn tab(&self) -> RightTab {
-        self.tab
+        match self.tab {
+            RightTab::Agents if self.agents_renderer.is_none() => RightTab::Files,
+            tab => tab,
+        }
     }
-    /// The tabs in strip order: the saved two, with Terminal between them
-    /// when enabled.
+    // The shell supplies the active conversation without the panel owning it.
+    #[allow(dead_code)] // Connected by the lineage integration.
+    pub(crate) fn set_agents_renderer(
+        &mut self,
+        renderer: AgentsRenderer,
+        cx: &mut Context<Self>,
+    ) {
+        self.agents_renderer = Some(renderer);
+        self.sync_panes(cx);
+        cx.notify();
+    }
+    /// The saved tabs in strip order, with Terminal inserted when enabled.
     pub(crate) fn tabs(&self) -> Vec<RightTab> {
         let mut tabs = self.order.clone();
+        tabs.retain(|tab| *tab != RightTab::Agents || self.agents_renderer.is_some());
         if self.terminal_tab {
             tabs.insert(1.min(tabs.len()), RightTab::Terminal);
         }
@@ -382,7 +401,7 @@ impl RightPanel {
     fn sync_panes(&mut self, cx: &mut Context<Self>) {
         let (shown, tab) = match self.sidebar_tab {
             Some(tab) => (true, tab),
-            None => (self.shown, self.tab),
+            None => (self.shown, self.tab()),
         };
         self.explorer.update(cx, |e, cx| {
             e.set_enabled(shown && tab == RightTab::Files, cx)
@@ -395,7 +414,7 @@ impl RightPanel {
         });
     }
     pub(crate) fn focus_pane(&self, window: &mut Window, cx: &mut App) {
-        let focus = match (self.shown, self.tab) {
+        let focus = match (self.shown, self.tab()) {
             (true, RightTab::Files) => self.explorer.focus_handle(cx),
             (true, RightTab::Graph) => self.history.focus_handle(cx),
             _ => self.focus.clone(),
@@ -505,11 +524,12 @@ impl RightPanel {
             .into_iter()
             .enumerate()
             .map(|(ix, tab)| {
-                let active = self.tab == tab;
+                let active = self.tab() == tab;
                 let (id, path) = match tab {
                     RightTab::Files => ("right-panel-tab-Explorer", "file-script"),
                     RightTab::Changes => ("right-panel-tab-Changes", "git-branch"),
                     RightTab::Graph => ("right-panel-tab-History", "clock"),
+                    RightTab::Agents => ("right-panel-tab-Agents", "bot"),
                     RightTab::Terminal => ("right-panel-tab-Terminal", "terminal"),
                 };
                 let unfolded = match progress {
@@ -590,8 +610,8 @@ impl RightPanel {
 }
 
 impl Render for RightPanel {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let pane: AnyElement = match self.tab {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane: AnyElement = match self.tab() {
             RightTab::Files => self
                 .explorer
                 .clone()
@@ -606,6 +626,12 @@ impl Render for RightPanel {
                 .history
                 .clone()
                 .cached(StyleRefinement::default().flex_1().min_h_0().w_full())
+                .into_any_element(),
+            RightTab::Agents => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .children(self.agents_renderer.as_ref().map(|render| render(window, cx)))
                 .into_any_element(),
             // The shell paints the terminal over this pane.
             RightTab::Terminal => div().into_any_element(),
@@ -639,13 +665,47 @@ mod tests {
     fn tab_order_keeps_known_tabs_once() {
         assert_eq!(
             RightTab::normalize(&[RightTab::Graph, RightTab::Graph]),
-            [RightTab::Graph, RightTab::Files]
+            [RightTab::Graph, RightTab::Files, RightTab::Agents]
         );
         assert_eq!(
             RightTab::normalize(&[RightTab::Changes, RightTab::Graph]),
-            [RightTab::Graph, RightTab::Files]
+            [RightTab::Graph, RightTab::Files, RightTab::Agents]
         );
         assert_eq!(format_integer(1234567), "1,234,567");
         assert_eq!(format_integer(12), "12");
+    }
+
+    #[test]
+    fn agents_tab_round_trips_and_preserves_saved_position() {
+        let old: Vec<RightTab> = serde_json::from_str(r#"["files","graph"]"#).unwrap();
+        assert_eq!(RightTab::normalize(&old), [RightTab::Files, RightTab::Graph, RightTab::Agents]);
+        let reordered = RightTab::normalize(&[RightTab::Agents, RightTab::Terminal, RightTab::Agents]);
+        assert_eq!(reordered, [RightTab::Agents, RightTab::Files, RightTab::Graph]);
+        assert_eq!(serde_json::to_string(&reordered).unwrap(), r#"["agents","files","graph"]"#);
+    }
+
+    #[gpui::test]
+    fn agents_renderer_supplies_the_visible_tab_content(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|window, cx| {
+            let git = cx.new(|cx| ProjectGit::new("/test".into(), cx));
+            RightPanel::new(git, RightTab::Agents, Vec::new(), window, cx)
+        });
+        window.update(cx, |panel, _, cx| {
+            panel.set_agents_renderer(
+                Box::new(|_, _| {
+                    div().h(px(20.)).id("agents-test-content")
+                        .debug_selector(|| "agents-test-content".into())
+                        .child("Agent lineage").into_any_element()
+                }),
+                cx,
+            );
+            assert_eq!(panel.tab(), RightTab::Agents);
+            assert_eq!(panel.tabs(), [RightTab::Files, RightTab::Graph, RightTab::Agents]);
+            panel.set_terminal_tab(true, cx);
+            assert_eq!(panel.tabs(), [RightTab::Files, RightTab::Terminal, RightTab::Graph, RightTab::Agents]);
+        }).unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("agents-test-content").is_some());
     }
 }

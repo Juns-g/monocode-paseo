@@ -1,10 +1,15 @@
 //! Native task snapshots and delegated runs, driven only by structured metadata.
 use super::{
-    TranscriptView,
+    OpenPaseoDescendantFromTranscript, PaseoDescendantSnapshot, TranscriptView,
     live_phase::{LiveScroll, live_phase},
 };
 use crate::theme::*;
 use crate::{
+    conversation::{
+        OpenPaseoAgent,
+        paseo_descendants::{agent_action, agent_marker, agent_status_color, attention_label, short_host_label, summary_color},
+    },
+    i18n::t,
     markdown, markdown_model,
     reveal::{Disclosure, Motion},
 };
@@ -16,12 +21,230 @@ use monocode_core::tool::{
     ToolCall, ToolState,
     tasks::{AgentRun, AgentStep, Panel, TaskList, TaskStatus},
 };
+use monocode_core::transcript::Row;
+use serde_json::Value;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     time::{Duration, Instant},
 };
+
+pub(super) struct PaseoDispatch {
+    pub(super) start: usize,
+    call: ToolCall,
+    agent_id: Option<String>,
+    title: Option<String>,
+}
+
+impl PaseoDispatch {
+    fn parse(start: usize, text: &str) -> Option<Self> {
+        let call: ToolCall = serde_json::from_str(text).ok()?;
+        let name = call.name.to_ascii_lowercase().replace('-', "_");
+        let paseo = name.contains("paseo");
+        let creation = ["create_agent", "dispatch_agent", "spawn_agent", "create_subagent"];
+        if !creation.contains(&name.as_str()) && !(paseo && creation.iter().any(|action| name.ends_with(action))) {
+            return None;
+        }
+        let data = [
+            serde_json::from_str(&call.output).ok(),
+            call.display.clone(),
+            serde_json::from_str(&call.input).ok(),
+        ];
+        let agent_id = data.iter().flatten().find_map(|value| dispatch_field(value, true, 0));
+        let title = data.iter().flatten().find_map(|value| dispatch_field(value, false, 0));
+        Some(Self { start, call, agent_id, title })
+    }
+
+    fn snapshot<'a>(&self, snapshots: &'a HashMap<String, PaseoDescendantSnapshot>) -> Option<&'a PaseoDescendantSnapshot> {
+        if let Some(id) = &self.agent_id {
+            return snapshots.get(id);
+        }
+        let title = self.title.as_deref()?;
+        let mut matches = snapshots.values().filter(|agent| agent.title.trim() == title);
+        let agent = matches.next()?;
+        matches.next().is_none().then_some(agent)
+    }
+}
+
+fn dispatch_field(value: &Value, id: bool, depth: usize) -> Option<String> {
+    if depth >= 8 {
+        return None;
+    }
+    let read = |value: &Value| dispatch_field(value, id, depth + 1);
+    match value {
+        Value::Object(fields) => {
+            let keys: &[&str] = if id { &["agentId", "agent_id"] } else { &["agentTitle", "agentName", "title", "name"] };
+            let keys = keys.iter().filter_map(|key| fields.get(*key));
+            let nested_id = fields.get("agent").and_then(|agent| agent.get("id")).filter(|_| id);
+            keys.chain(nested_id)
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| ["agent", "result", "output", "structuredContent", "content", "text", "data", "arguments"]
+                    .iter().filter_map(|key| fields.get(*key)).find_map(read))
+        }
+        Value::Array(values) => values.iter().find_map(read),
+        Value::String(text) => serde_json::from_str(text).ok().as_ref().and_then(read),
+        _ => None,
+    }
+}
+
+pub(super) fn paseo_dispatch_run(
+    rows: &[Row],
+    start: usize,
+    mut end: usize,
+    turn_end: usize,
+    text: &str,
+) -> Option<(Vec<PaseoDispatch>, usize)> {
+    let mut dispatches = vec![PaseoDispatch::parse(start, text)?];
+    while end < turn_end && rows[end].role == "tool" {
+        let next = (end + 1..turn_end).find(|&i| rows[i].first).unwrap_or(turn_end);
+        let text: String = rows[end..next].iter().map(|row| row.text.as_str()).collect();
+        let Some(dispatch) = PaseoDispatch::parse(end, &text) else { break };
+        dispatches.push(dispatch);
+        end = next;
+    }
+    if dispatches.len() == 1 && dispatches[0].agent_id.is_none() && dispatches[0].title.is_none() {
+        return None;
+    }
+    Some((dispatches, end))
+}
+
+pub(super) fn render_paseo_dispatches(
+    view: &mut TranscriptView,
+    dispatches: &[PaseoDispatch],
+    cx: &mut Context<TranscriptView>,
+) -> AnyElement {
+    let start = dispatches[0].start;
+    let key = format!("paseo-dispatches:{start}");
+    let multi = dispatches.len() > 1;
+    let search = view.search_match.as_ref().map(|(start, _)| *start)
+        .filter(|start| dispatches.iter().any(|dispatch| dispatch.start == *start));
+    let open = !multi || search.is_some() || view.agent_panels.part_open(&key, true);
+    let snapshots: Vec<_> = dispatches.iter()
+        .map(|dispatch| dispatch.snapshot(&view.paseo_descendants).cloned())
+        .collect();
+    let running = snapshots.iter().flatten().filter(|agent| !agent.archived && agent.status == "running").count();
+    let done = snapshots.iter().flatten().filter(|agent| agent.archived || agent.status == "done").count();
+    div().id(("paseo-dispatches", start)).min_w_0().w_full().flex().flex_col().rounded_md()
+        .when(multi, |d| d.bg(content(0.035)).p(px(4.)).child(
+            div().id("paseo-dispatch-toggle").role(Role::Button).aria_expanded(open)
+                .flex().items_center().gap(px(6.)).px(px(4.)).py(px(3.))
+                .rounded_md().cursor_pointer().hover(|s| s.bg(content(0.06)))
+                .text_size(px(12.)).text_color(content(0.78))
+                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12.))
+                .child(t("Dispatched {count} subagents · {running} running / {done} finished")
+                    .replace("{count}", &dispatches.len().to_string())
+                    .replace("{running}", &running.to_string())
+                    .replace("{done}", &done.to_string()))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.toggle_agent_part(key.clone(), !open, start, cx);
+                })),
+        ))
+        .when(open, |d| d.children(dispatches.iter().zip(snapshots).enumerate().map(|(index, (dispatch, snapshot))| {
+            let child = if let Some(agent) = snapshot {
+                let details = format!("paseo-dispatch-tool:{}", dispatch.start);
+                let show_tool = view.agent_panels.part_open(&details, false) || search == Some(dispatch.start);
+                div().flex().flex_col().min_w_0()
+                    .child(paseo_dispatch_agent(agent, dispatch.start, details, show_tool, cx))
+                    .when(show_tool, |d| d.child(view.tool(dispatch.call.clone(), dispatch.start, false, cx)))
+                    .into_any_element()
+            } else {
+                view.tool(dispatch.call.clone(), dispatch.start, false, cx)
+            };
+            div().relative().flex_shrink_0().min_w_0()
+                .when(multi, |d| d.pl(px(17.)).child(crate::activity::rail_branch_at(index + 1 == dispatches.len(), true, 2.)))
+                .child(child)
+        })))
+        .into_any_element()
+}
+
+fn paseo_dispatch_agent(
+    agent: PaseoDescendantSnapshot,
+    start: usize,
+    details: String,
+    show_tool: bool,
+    cx: &mut Context<TranscriptView>,
+) -> AnyElement {
+    let target = OpenPaseoAgent {
+        server_id: agent.server_id,
+        host_label: agent.host_label.clone(),
+        agent_id: agent.agent_id,
+        cwd: agent.cwd,
+        title: agent.title.clone(),
+        open_in_split: false,
+    };
+    let split = target.clone();
+    let dot = agent_status_color(&agent.status, agent.needs_input, agent.archived);
+    div().id(("paseo-dispatch-agent", start)).role(Role::Button)
+        .debug_selector(move || format!("paseo-dispatch-agent-{start}"))
+        .min_w_0().flex().items_start().gap(px(6.)).px(px(3.)).py(px(4.))
+        .rounded_md().cursor_pointer().hover(|s| s.bg(content(0.06)))
+        .child(agent_marker(&agent.provider, dot, pane_fill()))
+        .child(div().min_w_0().flex_1().flex().flex_col()
+            .child(div().flex().items_center().flex_wrap().gap(px(5.))
+                .child(div().min_w_0().text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM).child(agent.title))
+                .when(!agent.host_label.is_empty(), |d| d.child(div().text_size(px(10.))
+                    .text_color(content(0.5)).child(short_host_label(&agent.host_label)))))
+            .children(agent.summary.filter(|summary| !summary.trim().is_empty()).map(|summary| {
+                div().truncate().text_size(px(11.)).line_height(px(14.))
+                    .text_color(summary_color(agent.summary_kind.as_deref())).child(summary)
+            })))
+        .children(attention_label(&agent.status, agent.needs_input).map(|label| {
+            div().text_size(px(10.)).text_color(dot).child(t(label))
+        }))
+        .child(agent_action("paseo-dispatch-tool", "Tool details", "terminal")
+            .aria_expanded(show_tool)
+            .on_click(cx.listener(move |view, _, _, cx| {
+                cx.stop_propagation();
+                view.toggle_agent_part(details.clone(), !show_tool, start, cx);
+            })))
+        .child(agent_action("paseo-dispatch-split", "Open in right split", "panel-right")
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(OpenPaseoDescendantFromTranscript(OpenPaseoAgent { open_in_split: true, ..split.clone() }));
+            })))
+        .on_click(cx.listener(move |_, event: &gpui::ClickEvent, _, cx| {
+            cx.emit(OpenPaseoDescendantFromTranscript(OpenPaseoAgent {
+                open_in_split: event.modifiers().alt, ..target.clone()
+            }));
+        }))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod paseo_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tasks_resolve_paseo_mcp_result_ids_and_unambiguous_titles() {
+        let mut call = ToolCall::new("create-1", "mcp__paseo__create_agent");
+        call.output = json!({"content": [{"type": "text", "text": "{\"agentId\":\"child\"}"}]}).to_string();
+        call.input = json!({"agentId": "other", "title": "Worker"}).to_string();
+        let dispatch = PaseoDispatch::parse(0, &serde_json::to_string(&call).unwrap()).unwrap();
+        let mut snapshots = HashMap::from([("child".into(), PaseoDescendantSnapshot {
+            agent_id: "child".into(), title: "Worker".into(), status: "running".into(), ..Default::default()
+        })]);
+        assert_eq!(dispatch.snapshot(&snapshots).unwrap().status, "running");
+        snapshots.get_mut("child").unwrap().status = "done".into();
+        assert_eq!(dispatch.snapshot(&snapshots).unwrap().status, "done");
+        snapshots.get_mut("child").unwrap().summary = Some("Finished".into());
+        assert_eq!(dispatch.snapshot(&snapshots).unwrap().summary.as_deref(), Some("Finished"));
+
+        call.output.clear();
+        call.input.clear();
+        call.display = Some(json!({"title": "Worker"}));
+        let by_title = PaseoDispatch::parse(1, &serde_json::to_string(&call).unwrap()).unwrap();
+        assert_eq!(by_title.snapshot(&snapshots).unwrap().agent_id, "child");
+        snapshots.insert("other".into(), snapshots["child"].clone());
+        assert!(by_title.snapshot(&snapshots).is_none());
+        call.name = "mcp__other__create_agent".into();
+        assert!(PaseoDispatch::parse(2, &serde_json::to_string(&call).unwrap()).is_none());
+    }
+}
 
 pub(super) fn render(
     view: &mut TranscriptView,
@@ -308,10 +531,10 @@ impl TranscriptView {
         let phase = self
             .rows
             .iter()
-            .find(|row| row.key.0 == start && row.in_phase())
+            .find(|row| row.owns_source(start) && row.in_phase())
             .and_then(|row| row.phase_group());
         for (ix, row) in self.rows.iter().enumerate() {
-            if row.key.0 == start
+            if row.owns_source(start)
                 || matches!(row.body, super::Body::Phase { group, .. } if Some(group) == phase && self.windowed_phase(group))
             {
                 self.list.remeasure_items(ix..ix + 1);
