@@ -2413,5 +2413,6 @@
   "External subagents": "跨项目子对话",
   "Subagent": "子对话",
   "Jump to parent conversation": "跳至父对话",
-  "Jump to parent: {title}": "跳至父对话：{title}"
+  "Jump to parent: {title}": "跳至父对话：{title}",
+  "This command is not supported in this Paseo session.": "当前 Paseo 会话不支持该本地命令。"
 }

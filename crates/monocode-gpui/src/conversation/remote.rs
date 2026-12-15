@@ -628,6 +628,26 @@ pub(crate) fn prepare_remote_open_with(
     })
 }
 
+const LOCAL_COMPOSER_COMMANDS: &[&str] = &[
+    "plan",
+    "draft",
+    "compact",
+    "operator",
+    "orchestrator",
+    "orchestrate",
+    "mcp",
+    "stage",
+    "commit",
+    "visualize",
+    "add-to-folder",
+];
+
+fn is_local_composer_command(text: &str) -> bool {
+    LOCAL_COMPOSER_COMMANDS
+        .iter()
+        .any(|command| monocode_core::composer::consume_command(text, command).is_some())
+}
+
 impl Conversation {
     pub(super) fn paseo_controls(&self) -> bool {
         self.is_remote()
@@ -1206,12 +1226,20 @@ impl Conversation {
             self.launch_prompt("/compact".into(), cx);
             return true;
         }
-        if text.starts_with('/')
-            && !self.completion.read(cx).paseo_command(text)
-            && (self.paseo_controls()
-                || !["/plan", "/draft"]
-                    .iter()
-                    .any(|command| text == *command || text.starts_with(&format!("{command} "))))
+        if self.paseo_controls() {
+            if text.starts_with('/')
+                && !self.completion.read(cx).paseo_command(text)
+                && is_local_composer_command(text)
+            {
+                self.status =
+                    crate::i18n::t("This command is not supported in this Paseo session.");
+                cx.notify();
+                return true;
+            }
+        } else if text.starts_with('/')
+            && !["/plan", "/draft"]
+                .iter()
+                .any(|command| text == *command || text.starts_with(&format!("{command} ")))
         {
             self.status =
                 "Only /plan, /compact and saved drafts are supported by this remote host.".into();
