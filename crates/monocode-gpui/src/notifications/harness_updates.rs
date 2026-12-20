@@ -26,17 +26,15 @@ pub(crate) struct HarnessUpdates {
 }
 impl EventEmitter<HarnessUpdatesEvent> for HarnessUpdates {}
 impl HarnessUpdates {
-    pub(crate) fn new(hidden: Vec<String>, cx: &mut Context<Self>) -> Self {
-        let mut this = Self {
+    pub(crate) fn new(_hidden: Vec<String>, _cx: &mut Context<Self>) -> Self {
+        // Do not auto-check or pop up harness updates on launch; users can still
+        // trigger a manual check from Settings -> General.
+        Self {
             updates: Vec::new(),
             rows: HashMap::new(),
             checking: false,
             generation: 0,
-        };
-        if harness_updates::claim_launch_check() {
-            this.check_now(hidden, cx);
         }
-        this
     }
     pub(crate) fn is_visible(&self) -> bool {
         !self.updates.is_empty()
@@ -301,5 +299,21 @@ impl Render for HarnessUpdates {
                 ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn launch_does_not_auto_check_or_show_harness_updates(cx: &mut TestAppContext) {
+        let entity = cx.new(|cx| HarnessUpdates::new(Vec::new(), cx));
+        entity.read_with(cx, |notice, _| {
+            assert!(!notice.is_visible());
+            assert!(!notice.checking);
+            assert!(notice.updates.is_empty());
+        });
     }
 }
