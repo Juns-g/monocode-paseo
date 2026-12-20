@@ -146,6 +146,12 @@ impl Fence {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TableColumn {
+    pub preferred: f32,
+    pub min: f32,
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) enum Part {
     Text {
@@ -161,7 +167,7 @@ pub(crate) enum Part {
     },
     Table {
         cells: Vec<Vec<Vec<InlineRun>>>,
-        columns: Arc<[f32]>,
+        columns: Arc<[TableColumn]>,
         align: Vec<TableAlign>,
         header: bool,
         last: bool,
@@ -311,23 +317,134 @@ fn flatten(
     }
 }
 
-fn table_column_widths(rows: &[Vec<Vec<InlineRun>>]) -> Arc<[f32]> {
-    let count = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-    let mut widths = vec![160_f32; count];
-    // These are preferred flex widths, not fixed cell widths. Sample the whole
-    // table once so virtualized chunks use the same columns. Short labels keep
-    // the stylesheet's 160px minimum; prose receives more of the available room.
-    for row in rows {
-        for (col, cell) in row.iter().enumerate() {
-            let chars = runs_text(cell)
-                .lines()
-                .map(|line| line.chars().count())
-                .max()
-                .unwrap_or(0);
-            widths[col] = widths[col].max((chars as f32 * 6. + 20.).clamp(160., 480.));
+const TABLE_COL_MIN_FLOOR: f32 = 56.;
+const TABLE_COL_MIN_CAP: f32 = 140.;
+const TABLE_COL_CODE_MIN_CAP: f32 = 200.;
+const TABLE_COL_MAX: f32 = 440.;
+const TABLE_CELL_PAD_X: f32 = 22.;
+
+fn is_wide_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x115F
+            | 0x2014
+            | 0x2329..=0x232A
+            | 0x2600..=0x27BF
+            | 0x2E80..=0x303E
+            | 0x3040..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFF
+    )
+}
+
+fn cell_preferred_width(cell: &[InlineRun], header: bool) -> f32 {
+    let rich = cell.iter().any(|r| r.style.code);
+    let mut max_line: f32 = 0.;
+    let mut current: f32 = 0.;
+    for run in cell {
+        if run.style.code {
+            // Code chips in 12px tables render at 9.6px mono + 12px horizontal pill padding
+            // (+ 14px icon + 4px gap for file chips).
+            let chip_extra = 12. + if is_file_chip(&run.text) { 18. } else { 0. };
+            let mut chip_line: f32 = 0.;
+            for line in run.text.split('\n') {
+                let width: f32 = line
+                    .chars()
+                    .map(|ch| if is_wide_char(ch) { 10.0 } else { 6.1 })
+                    .sum();
+                chip_line = chip_line.max(width);
+            }
+            current += chip_line + chip_extra;
+            continue;
+        }
+        let weight = if header || run.style.bold { 1.06 } else { 1.0 };
+        if !rich && run.style.task.is_some() {
+            current += 16.;
+        }
+        for ch in run.text.chars() {
+            if ch == '\n' {
+                max_line = max_line.max(current);
+                current = 0.;
+            } else if ch.is_whitespace() {
+                current += 3.5;
+            } else if is_wide_char(ch) {
+                current += 12.0 * weight;
+            } else if matches!(
+                ch,
+                '.' | ','
+                    | ':'
+                    | ';'
+                    | '!'
+                    | '|'
+                    | '/'
+                    | '\''
+                    | '`'
+                    | 'i'
+                    | 'l'
+                    | 'I'
+                    | '1'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+            ) {
+                current += 4.5 * weight;
+            } else if matches!(ch, 'm' | 'w' | 'M' | 'W') {
+                current += 9.5 * weight;
+            } else {
+                current += 6.1 * weight;
+            }
         }
     }
-    widths.into()
+    max_line = max_line.max(current);
+    if max_line > 0. {
+        max_line + TABLE_CELL_PAD_X
+    } else {
+        0.
+    }
+}
+
+fn table_column_widths(rows: &[Vec<Vec<InlineRun>>]) -> Arc<[TableColumn]> {
+    let count = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let mut preferred = vec![TABLE_COL_MIN_FLOOR; count];
+    let mut has_code = vec![false; count];
+    // Sample the whole table once so virtualized chunks stay column-aligned.
+    // Compact columns keep their natural single-line width instead of forcing
+    // a 160px floor; wider columns share remaining room and shrink down to
+    // their cap (wider for inline code, which cannot break at hyphens) before
+    // horizontal scrolling kicks in.
+    for (row_ix, row) in rows.iter().enumerate() {
+        let header = row_ix == 0;
+        for (col, cell) in row.iter().enumerate() {
+            let width = cell_preferred_width(cell, header);
+            preferred[col] = preferred[col].max(width.clamp(TABLE_COL_MIN_FLOOR, TABLE_COL_MAX));
+            has_code[col] |= cell.iter().any(|run| run.style.code);
+        }
+    }
+    preferred
+        .into_iter()
+        .zip(has_code)
+        .map(|(preferred, code)| {
+            let cap = if code {
+                TABLE_COL_CODE_MIN_CAP
+            } else {
+                TABLE_COL_MIN_CAP
+            };
+            TableColumn {
+                preferred,
+                min: preferred.min(cap),
+            }
+        })
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// Split text while keeping every byte and its inline style; storage boundaries
@@ -396,13 +513,14 @@ fn inline_selected(
     now: Instant,
     word_base: usize,
     font_size: f32,
+    align: TableAlign,
     selection: Option<TextSelection>,
     prepared: Option<&cache::PreparedInline>,
     source_cwd: Option<&str>,
 ) -> AnyElement {
     if runs.iter().any(|r| r.style.code) {
         return rich_inline(
-            runs, id, tone, fade, now, word_base, font_size, selection, source_cwd,
+            runs, id, tone, fade, now, word_base, font_size, align, selection, source_cwd,
         );
     }
     let uncached;
@@ -514,9 +632,27 @@ fn rich_inline(
     _now: Instant,
     mut word: usize,
     font_size: f32,
+    align: TableAlign,
     selection: Option<TextSelection>,
     source_cwd: Option<&str>,
 ) -> AnyElement {
+    let (chip_line, chip_py, chip_min_h) = if font_size <= 12.5 {
+        (16., 2., 20.)
+    } else if font_size <= 15. {
+        (18., 3., 24.)
+    } else {
+        let line = (font_size * 0.8 * 1.45).round().max(18.);
+        (line, 3., line + 6.)
+    };
+    let prose_line = if font_size <= 12.5 {
+        18.
+    } else if font_size <= 15. {
+        24.
+    } else if font_size <= 19. {
+        27.
+    } else {
+        30.
+    };
     let mut children = Vec::new();
     let mut offset = 0;
     for (run_ix, run) in runs.iter().enumerate() {
@@ -537,14 +673,28 @@ fn rich_inline(
             let clicked_selection = selected.clone();
             let hovered_selection = selected.clone();
             // The icon and padding are inside the selection's hit area, so a
-            // press anywhere on the chip starts a selection.
+            // press anywhere on the chip starts a selection. Wrap StyledText in
+            // a min_w_0 flex item so Taffy passes the constrained chip width
+            // instead of keeping its unwrapped min-content width.
+            let text_selector = SharedString::from(format!("{id}-code-text-{run_ix}"));
+            let chip_selector = SharedString::from(format!("{id}-code-{run_ix}"));
             let child = div()
+                .min_w_0()
+                .max_w_full()
+                .min_h(px(chip_min_h))
                 .flex()
                 .items_center()
                 .gap_1()
                 .px(px(6.))
+                .py(px(chip_py))
                 .when(file, |d| d.child(crate::activity::file_icon(&text, 14.)))
-                .child(styled.into_any_element())
+                .child(
+                    div()
+                        .debug_selector(move || text_selector.to_string())
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .child(styled.into_any_element()),
+                )
                 .into_any_element();
             let child = if let Some(selected) = selected {
                 selected.wrap(text.clone().into(), layout, child)
@@ -553,10 +703,9 @@ fn rich_inline(
             };
             children.push(
                 div()
-                    .id(SharedString::from(format!("{id}-code-{run_ix}")))
-                    .flex()
-                    .items_center()
-                    .min_h(px(24.))
+                    .id(chip_selector.clone())
+                    .debug_selector(move || chip_selector.to_string())
+                    .min_w_0()
                     .max_w_full()
                     .rounded(px(6.))
                     .bg(style
@@ -565,7 +714,8 @@ fn rich_inline(
                         .unwrap_or_else(|| content(0.08)))
                     .font_family(crate::fonts::mono())
                     .text_size(px(font_size * 0.8))
-                    .line_height(px(24.))
+                    .line_height(px(chip_line))
+                    .text_left()
                     .text_color(content(1.))
                     .when_some(hovered_selection, |d, selection| {
                         let text = SharedString::from(text.clone());
@@ -651,9 +801,10 @@ fn rich_inline(
                     div()
                         .id(SharedString::from(format!("{id}-{run_ix}-{part_ix}")))
                         .debug_selector(move || format!("rich-prose-{run_ix}-{part_ix}"))
+                        .min_w_0()
                         .max_w_full()
                         .text_size(px(font_size))
-                        .line_height(px(24.))
+                        .line_height(px(prose_line))
                         .opacity(alpha)
                         .when(link.is_some(), |d| {
                             d.cursor(gpui::CursorStyle::PointingHand)
@@ -691,9 +842,12 @@ fn rich_inline(
         .role(Role::Label)
         .aria_label(runs.iter().map(|run| run.text.as_str()).collect::<String>())
         .w_full()
+        .min_w_0()
         .flex()
         .flex_wrap()
         .items_center()
+        .when(align == TableAlign::Center, |d| d.justify_center())
+        .when(align == TableAlign::Right, |d| d.justify_end())
         .children(children)
         .into_any_element()
 }
@@ -828,6 +982,7 @@ pub(crate) fn body_selected(
                     0 => 14.,
                     _ => 16.,
                 },
+                TableAlign::Left,
                 selection,
                 prepared.and_then(|prepared| prepared.inline.as_ref()),
                 row.source_cwd.as_deref(),
@@ -854,66 +1009,78 @@ pub(crate) fn body_selected(
             align,
             header,
             last,
-        } => body
-            .id(id.clone())
-            .overflow_x_scroll()
-            .restrict_scroll_to_axis()
-            .rounded_t(px(if *header { 10. } else { 0. }))
-            .rounded_b(px(if *last { 10. } else { 0. }))
-            .border_1()
-            .border_color(content(0.1))
-            .bg(content(0.06))
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(columns.len() as f32 * 160.))
-                    .flex()
-                    .flex_col()
-                    .children(cells.iter().enumerate().map(|(ix, cells)| {
-                        div()
-                            .w_full()
-                            .flex()
-                            .when(ix > 0 || !*header, |d| {
-                                d.border_t_1().border_color(content(0.05))
-                            })
-                            .children(columns.iter().enumerate().map(|(col, width)| {
-                                let cell = cells.get(col).map(Vec::as_slice).unwrap_or_default();
-                                div()
-                                    .w(px(*width))
-                                    .min_w(px(160.))
-                                    .flex_grow(*width)
-                                    .flex_shrink_1()
-                                    .px(px(10.))
-                                    .py_2()
-                                    .text_size(px(12.))
-                                    .line_height(px(18.))
-                                    .when(*header && ix == 0, |d| {
-                                        d.font_weight(FontWeight::SEMIBOLD)
-                                    })
-                                    .when(align.get(col) == Some(&TableAlign::Center), |d| {
-                                        d.text_center()
-                                    })
-                                    .when(align.get(col) == Some(&TableAlign::Right), |d| {
-                                        d.text_right()
-                                    })
-                                    .child(inline_selected(
-                                        cell,
-                                        format!("{id}-{ix}-{col}").into(),
-                                        tone,
-                                        None,
-                                        now,
-                                        0,
-                                        12.,
-                                        selection.as_ref().map(|selection| {
-                                            selection.offset(table_offset(&row.part, ix, col))
-                                        }),
-                                        None,
-                                        row.source_cwd.as_deref(),
-                                    ))
-                            }))
-                    })),
-            )
-            .into_any_element(),
+        } => {
+            let min_table_width: f32 = columns.iter().map(|col| col.min).sum();
+            body.id(id.clone())
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .rounded_t(px(if *header { 10. } else { 0. }))
+                .rounded_b(px(if *last { 10. } else { 0. }))
+                .border_1()
+                .border_color(content(0.1))
+                .bg(content(0.06))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(min_table_width))
+                        .flex()
+                        .flex_col()
+                        .children(cells.iter().enumerate().map(|(ix, cells)| {
+                            div()
+                                .w_full()
+                                .flex()
+                                .when(ix > 0 || !*header, |d| {
+                                    d.border_t_1().border_color(content(0.05))
+                                })
+                                .children(columns.iter().enumerate().map(|(col, width)| {
+                                    let cell =
+                                        cells.get(col).map(Vec::as_slice).unwrap_or_default();
+                                    let cell_align =
+                                        align.get(col).copied().unwrap_or(TableAlign::Left);
+                                    div()
+                                        .debug_selector(move || format!("table-cell-{ix}-{col}"))
+                                        .w(px(width.preferred))
+                                        .min_w(px(width.min))
+                                        .flex_grow(width.preferred)
+                                        .flex_shrink(if width.preferred > width.min {
+                                            1.
+                                        } else {
+                                            0.
+                                        })
+                                        .overflow_hidden()
+                                        .px(px(10.))
+                                        .py_2()
+                                        .text_size(px(12.))
+                                        .line_height(px(18.))
+                                        .when(*header && ix == 0, |d| {
+                                            d.font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .when(cell_align == TableAlign::Center, |d| {
+                                            d.text_center()
+                                        })
+                                        .when(cell_align == TableAlign::Right, |d| {
+                                            d.text_right()
+                                        })
+                                        .child(inline_selected(
+                                            cell,
+                                            format!("{id}-{ix}-{col}").into(),
+                                            tone,
+                                            None,
+                                            now,
+                                            0,
+                                            12.,
+                                            cell_align,
+                                            selection.as_ref().map(|selection| {
+                                                selection.offset(table_offset(&row.part, ix, col))
+                                            }),
+                                            None,
+                                            row.source_cwd.as_deref(),
+                                        ))
+                                }))
+                        })),
+                )
+                .into_any_element()
+        }
         Part::Code { .. } => body.into_any_element(),
         Part::Mermaid { fence } => body
             .child(mermaid::Diagram {
@@ -1194,6 +1361,7 @@ mod rich_wrap_tests {
                     Instant::now(),
                     0,
                     14.,
+                    TableAlign::Left,
                     None,
                     None,
                 ))
@@ -1218,5 +1386,329 @@ mod rich_wrap_tests {
             prose.size.height > px(24.),
             "long prose did not wrap: {prose:?}"
         );
+    }
+
+    struct CodeWrapFixture {
+        width: f32,
+        text: String,
+    }
+    impl gpui::Render for CodeWrapFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let runs = vec![InlineRun {
+                text: self.text.clone(),
+                style: InlineStyle {
+                    code: true,
+                    ..Default::default()
+                },
+            }];
+            div()
+                .w(px(self.width))
+                .debug_selector(|| "code-wrap".into())
+                .child(rich_inline(
+                    &runs,
+                    "chip".into(),
+                    Tone::Normal,
+                    None,
+                    Instant::now(),
+                    0,
+                    12.,
+                    TableAlign::Left,
+                    None,
+                    None,
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn long_inline_code_chip_wraps_inside_narrow_column(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| CodeWrapFixture {
+                    width: 150.,
+                    text: "agent-plan/deepseek-v4-1-flash-1214-261214".into(),
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let container = visual.debug_bounds("code-wrap").unwrap();
+        let chip = visual.debug_bounds("chip-code-0").unwrap();
+        let text = visual.debug_bounds("chip-code-text-0").unwrap();
+        assert!(
+            chip.right() <= container.right() + px(0.5),
+            "chip {chip:?} exceeds container {container:?}"
+        );
+        assert!(
+            text.right() <= chip.right() + px(0.5),
+            "code text {text:?} overflows chip {chip:?}"
+        );
+        assert!(
+            chip.size.height > px(24.),
+            "long inline code chip did not wrap: {chip:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn short_inline_code_chip_hugs_text_without_stretching(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| CodeWrapFixture {
+                    width: 400.,
+                    text: "responses".into(),
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let chip = visual.debug_bounds("chip-code-0").unwrap();
+        assert!(
+            chip.size.width < px(120.),
+            "short inline code chip stretched unexpectedly: {chip:?}"
+        );
+        assert!(
+            chip.size.height <= px(22.),
+            "short table inline code chip wrapped unnecessarily: {chip:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn long_file_chip_wraps_beside_icon_without_overflow(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| CodeWrapFixture {
+                    width: 150.,
+                    text: "crates/monocode-gpui/src/transcript/selection.rs".into(),
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let container = visual.debug_bounds("code-wrap").unwrap();
+        let chip = visual.debug_bounds("chip-code-0").unwrap();
+        let text = visual.debug_bounds("chip-code-text-0").unwrap();
+        assert!(
+            chip.right() <= container.right() + px(0.5),
+            "file chip {chip:?} exceeds container {container:?}"
+        );
+        assert!(
+            text.right() <= chip.right() + px(0.5),
+            "file chip text {text:?} overflows chip {chip:?}"
+        );
+        assert!(
+            chip.size.height > px(24.),
+            "long file chip did not wrap: {chip:?}"
+        );
+    }
+
+    const MAGPIE_TABLE_MD: &str = "\
+## 二、`magpie-agent-plan` 当前可用模型 (DevInfra 网关 · 共 12 个)
+
+均同时支持 `responses` + `messages` 与视觉输入；预估倍率取自方舟 `ListAgentPlanVirtualModelID` 的 `DisplayFactor`
+（最终扣费按实际输入/输出/缓存实时折算 USD，预估倍率仅供参考）：
+
+| Magpie 模型 ID | 展示名 | 预估倍率 | 上下文 / 最大输出 | 思考档位 | 实时负载 |
+| --- | --- | ---: | --- | --- | --- |
+| `agent-plan/deepseek-v4-1-flash-1214-261214` | DS 1214 | **0.6x** | 1M / 393k | none/low/high/max | 中 |
+| `agent-plan/doubao-seed-2-1-lite-260915` | Seed 2.1 Lite | **1.0x** | 1M / 262k | none/minimal/low/medium/high/xhigh/max | 低 |
+| `agent-plan/doubao-seed-2-2-turbo-261215` | Seed 2.2 Turbo | **1.7x** | 1M / 262k | none/low/high/max | 低 |
+| `agent-plan/coze-2-2-turbo-261215` | coze-2.2-turbo | **1.7x** | 1M / 262k | none/low/high/max | 低 |
+| `agent-plan/doubao-seed-evolving-latest-version` | Seed Evolving | **1.7x** | 1M / 262k | none/low/high/max | 低 |
+| `agent-plan/kimi-k3-1-pro-261024` | Kimi K3.1 Pro | **11.0x** | 1M / 1M | low/high/max | 中 |
+| `agent-plan/glm-5-4-261123` | GLM-5.4 | **11.5x** | 1M / 131k | low/high/max | 中 |
+| `agent-plan/ark-code-latest` | Auto 路由 | 按实际路由模型 | 128k / 8k | low/medium/high | — |
+| `agent-plan/gpt-6-2-sol-261117` | GPT-6.2 Sol | 接口未公布* | 1.05M / 128k | low/medium/high/xhigh/max | — |
+| `agent-plan/gpt-6-2-astra-261117` | GPT-6.2 Astra | 接口未公布* | 1.05M / 128k | low/medium/high/xhigh/max | — |
+| `agent-plan/gpt-6-1-sol-260929` | GPT-6.1 Sol | 接口未公布* | 1.05M / 128k | low/medium/high/xhigh/max | — |
+| `agent-plan/gpt-6-astra-260903` | GPT-6 Astra | 接口未公布* | 1.05M / 128k | low/medium/high/xhigh/max | — |
+";
+
+    #[test]
+    fn table_column_widths_stay_compact_for_short_columns_and_account_for_cjk_and_code() {
+        let tree = crate::markdown_model::parse_full(MAGPIE_TABLE_MD);
+        let table = tree
+            .blocks
+            .iter()
+            .find_map(|b| matches!(b.block, Block::Table { .. }).then_some(&b.block))
+            .expect("table block");
+        let table_rows = rows(table);
+        let Part::Table { columns, .. } = &table_rows[0].part else {
+            panic!("expected Part::Table");
+        };
+        assert_eq!(columns.len(), 6);
+        // Col 0 holds 46-char inline code IDs; Col 5 holds 4-char CJK header + 1-char load.
+        assert!(
+            columns[0].preferred >= 290.,
+            "code column preferred too small: {:?}",
+            columns[0]
+        );
+        assert!(
+            columns[3].preferred >= 110.,
+            "CJK header column underestimated: {:?}",
+            columns[3]
+        );
+        assert!(
+            columns[5].preferred <= 90.,
+            "short load column should not bloat to 160px: {:?}",
+            columns[5]
+        );
+        let total_min: f32 = columns.iter().map(|c| c.min).sum();
+        assert!(
+            total_min <= 786.,
+            "compact 6-column table min width {total_min} should fit standard 786px reading column"
+        );
+    }
+
+    #[gpui::test]
+    fn transcript_table_code_chips_stay_inside_cells_with_selection(cx: &mut TestAppContext) {
+        use crate::transcript::TranscriptView;
+        use monocode_core::transcript::Row;
+        for pane_width in [860., 1240.] {
+            let window = cx.update(|cx| {
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                            gpui::point(px(0.), px(0.)),
+                            gpui::size(px(pane_width), px(720.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| TranscriptView::new()),
+                )
+                .unwrap()
+            });
+            window
+                .update(cx, |view, _, cx| {
+                    view.patch(
+                        0,
+                        vec![Row {
+                            role: "assistant".into(),
+                            text: MAGPIE_TABLE_MD.into(),
+                            first: true,
+                            sent_at: None,
+                        }],
+                        cx,
+                    );
+                })
+                .unwrap();
+            let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+            let bounds = |visual: &mut gpui::VisualTestContext, selector: String| {
+                let selector: &'static str = Box::leak(selector.into_boxed_str());
+                visual.debug_bounds(selector)
+            };
+            let table_ix = (0..8)
+                .find(|k| bounds(visual, format!("md-{k}-1-0-code-0")).is_some())
+                .unwrap_or_else(|| panic!("missing table code chip at pane {pane_width}"));
+            for row_ix in 1..=12 {
+                let c0 = bounds(visual, format!("table-cell-{row_ix}-0"))
+                    .unwrap_or_else(|| panic!("missing cell ({row_ix}, 0) at pane {pane_width}"));
+                let c1 = bounds(visual, format!("table-cell-{row_ix}-1")).unwrap();
+                let c5 = bounds(visual, format!("table-cell-{row_ix}-5")).unwrap();
+                assert!(
+                    c0.right() <= c1.left() + px(0.5),
+                    "row {row_ix} col 0 {c0:?} overlaps col 1 {c1:?} at pane {pane_width}"
+                );
+                assert!(
+                    c0.size.width > c5.size.width * 2.,
+                    "code ID column {c0:?} should be much wider than short load column {c5:?} at pane {pane_width}"
+                );
+                let chip = bounds(visual, format!("md-{table_ix}-{row_ix}-0-code-0"))
+                    .unwrap_or_else(|| panic!("missing chip row {row_ix} at pane {pane_width}"));
+                let text = bounds(visual, format!("md-{table_ix}-{row_ix}-0-code-text-0"))
+                    .unwrap_or_else(|| {
+                        panic!("missing chip text row {row_ix} at pane {pane_width}")
+                    });
+                assert!(
+                    chip.right() <= c0.right() + px(0.5),
+                    "row {row_ix} chip {chip:?} overflows cell {c0:?} at pane {pane_width}"
+                );
+                assert!(
+                    text.right() <= chip.right() + px(0.5),
+                    "row {row_ix} code text {text:?} overflows chip {chip:?} at pane {pane_width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[ignore = "Requires Metal; writes PNGs to MONOCODE_SHOTS_DIR"]
+    fn table_inline_code_shots() {
+        use crate::transcript::TranscriptView;
+        use monocode_core::transcript::Row;
+        let Some(directory) = std::env::var_os("MONOCODE_SHOTS_DIR") else {
+            return;
+        };
+        let directory = std::path::PathBuf::from(directory);
+        let label = std::env::var("MONOCODE_SHOTS_LABEL").unwrap_or_else(|_| "after".into());
+        std::fs::create_dir_all(&directory).unwrap();
+        let preferences = crate::settings::Preferences {
+            native_locale: Some("zh-CN".into()),
+            theme: "dark".into(),
+            ..Default::default()
+        };
+        crate::i18n::configure(&preferences);
+        crate::theme::configure(&preferences, false);
+        let mut cx = gpui::HeadlessAppContext::with_platform(
+            Arc::new(gpui_apple::AppleTextSystem::new()),
+            Arc::new(crate::assets::Assets),
+            || {
+                Ok(Some(Box::new(
+                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                )))
+            },
+        );
+        cx.allow_parking();
+        cx.update(|cx| {
+            cx.set_global(preferences);
+            cx.set_reduce_motion(true);
+        });
+        let draw = |cx: &mut gpui::HeadlessAppContext, window: gpui::AnyWindowHandle| {
+            for _ in 0..8 {
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+            }
+        };
+        for (name, pane_width) in [("narrow", 900.), ("wide", 1240.)] {
+            let mut handle = None;
+            let window = cx
+                .open_window(gpui::size(px(pane_width), px(780.)), |_, cx| {
+                    let view = cx.new(|_| TranscriptView::new());
+                    handle = Some(view.clone());
+                    view
+                })
+                .unwrap();
+            let view = handle.unwrap();
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.patch(
+                        0,
+                        vec![Row {
+                            role: "assistant".into(),
+                            text: MAGPIE_TABLE_MD.into(),
+                            first: true,
+                            sent_at: None,
+                        }],
+                        cx,
+                    );
+                });
+            });
+            draw(&mut cx, window.into());
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(directory.join(format!("table-{name}-{label}.png")))
+                .unwrap();
+        }
     }
 }
