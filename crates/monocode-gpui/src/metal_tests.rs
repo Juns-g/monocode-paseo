@@ -588,6 +588,65 @@ fn backdrop_marker_blurs_only_inside_its_rounded_bounds() {
 
 #[test]
 #[ignore = "Requires a Metal device; run explicitly on macOS"]
+fn dark_backdrop_blur_clamps_white_highlights_without_darkening_dark_backdrop() {
+    use gpui::{Edges, Hsla, rgb, white};
+    let mut renderer = MetalRenderer::new_headless(Arc::new(parking_lot::Mutex::new(
+        InstanceBufferPool::default(),
+    )));
+    let full = Bounds::new(
+        point(ScaledPixels(0.), ScaledPixels(0.)),
+        size(ScaledPixels(128.), ScaledPixels(32.)),
+    );
+    let quad = |order, bounds: Bounds<ScaledPixels>, background: Hsla, border_color| Quad {
+        order,
+        border_style: Default::default(),
+        bounds,
+        content_mask: ContentMask { bounds: full },
+        background: background.into(),
+        border_color,
+        corner_radii: Corners::all(ScaledPixels(0.)),
+        border_widths: Edges::default(),
+    };
+    let dark: Hsla = rgb(0x1a1d26).into();
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(0, full, dark, Default::default()));
+    scene.insert_primitive(quad(
+        1,
+        Bounds::new(
+            point(ScaledPixels(64.), ScaledPixels(0.)),
+            size(ScaledPixels(64.), ScaledPixels(32.)),
+        ),
+        white(),
+        Default::default(),
+    ));
+    scene.insert_primitive(quad(
+        2,
+        full,
+        gpui::transparent_black(),
+        gpui_apple::metal_renderer::backdrop_blur_dark_marker(6.),
+    ));
+    scene.finish();
+    let pixels = renderer
+        .render_scene_to_image(&scene, size(DevicePixels(128), DevicePixels(32)))
+        .unwrap();
+    let dark_px = pixels.get_pixel(12, 16);
+    assert!(
+        dark_px[0].abs_diff(0x1a) <= 2
+            && dark_px[1].abs_diff(0x1d) <= 2
+            && dark_px[2].abs_diff(0x26) <= 2,
+        "dark region must stay untouched, got {:?}",
+        dark_px
+    );
+    let white_px = pixels.get_pixel(116, 16);
+    assert!(
+        (55..=82).contains(&white_px[0]),
+        "white backdrop must soften to smoked glass, got {:?}",
+        white_px
+    );
+}
+
+#[test]
+#[ignore = "Requires a Metal device; run explicitly on macOS"]
 fn drop_shadows_paint_only_outside_their_element() {
     let mut renderer = MetalRenderer::new_headless(Arc::new(parking_lot::Mutex::new(
         InstanceBufferPool::default(),

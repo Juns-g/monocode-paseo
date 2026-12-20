@@ -554,6 +554,8 @@ impl From<Quad> for Primitive {
 // it first. Shared so every renderer that frosts agrees on the marker.
 const BACKDROP_MARKER_HUE: f32 = 0.707_106_77;
 const BACKDROP_MARKER_SATURATION: f32 = 0.577_215_7;
+const BACKDROP_DARK_MARKER_SATURATION: f32 = 0.618_034;
+const BACKDROP_DARK_MAX_LUMA: f32 = 0.27;
 const BACKDROP_MAX_SIGMA: f32 = 4096.;
 
 /// The border colour that marks a quad as frosted glass: before drawing it,
@@ -569,15 +571,39 @@ pub fn backdrop_blur_marker(sigma: f32) -> Hsla {
     }
 }
 
-/// The blur `quad` asks for in device pixels, if it carries
-/// [`backdrop_blur_marker`].
-pub fn backdrop_blur_sigma(quad: &Quad) -> Option<f32> {
+/// Like [`backdrop_blur_marker`], for dark-mode overlays whose light text sits
+/// over arbitrary content: clamps bright highlights in the blurred backdrop
+/// without darkening dark regions.
+pub fn backdrop_blur_dark_marker(sigma: f32) -> Hsla {
+    Hsla {
+        h: BACKDROP_MARKER_HUE,
+        s: BACKDROP_DARK_MARKER_SATURATION,
+        l: (sigma / BACKDROP_MAX_SIGMA).clamp(0., 1.),
+        a: 0.,
+    }
+}
+
+/// The blur `(sigma, max_luma)` `quad` asks for in device pixels, if it carries
+/// [`backdrop_blur_marker`] or [`backdrop_blur_dark_marker`].
+pub fn backdrop_blur_spec(quad: &Quad) -> Option<(f32, f32)> {
     let color = quad.border_color;
-    (color.h == BACKDROP_MARKER_HUE
-        && color.s == BACKDROP_MARKER_SATURATION
-        && color.a == 0.
-        && color.l > 0.)
-        .then_some(color.l * BACKDROP_MAX_SIGMA)
+    if color.h != BACKDROP_MARKER_HUE || color.a != 0. || color.l <= 0. {
+        return None;
+    }
+    let sigma = color.l * BACKDROP_MAX_SIGMA;
+    if color.s == BACKDROP_MARKER_SATURATION {
+        Some((sigma, 0.))
+    } else if color.s == BACKDROP_DARK_MARKER_SATURATION {
+        Some((sigma, BACKDROP_DARK_MAX_LUMA))
+    } else {
+        None
+    }
+}
+
+/// The blur `quad` asks for in device pixels, if it carries
+/// [`backdrop_blur_marker`] or [`backdrop_blur_dark_marker`].
+pub fn backdrop_blur_sigma(quad: &Quad) -> Option<f32> {
+    backdrop_blur_spec(quad).map(|(sigma, _)| sigma)
 }
 
 #[derive(Debug, Copy, Clone)]

@@ -341,7 +341,7 @@ impl QuestionCard {
                                         div()
                                             .text_size(px(11.5))
                                             .line_height(px(16.))
-                                            .text_color(content(0.5))
+                                            .text_color(content(0.58))
                                             .child(option.description.clone()),
                                     )
                                 }),
@@ -385,7 +385,7 @@ impl QuestionCard {
                         d.child(
                             div()
                                 .text_size(px(11.))
-                                .text_color(content(0.45))
+                                .text_color(content(0.52))
                                 .child("Select all that apply"),
                         )
                     }),
@@ -423,7 +423,7 @@ impl QuestionCard {
             .items_center()
             .gap(px(2.))
             .text_size(px(12.))
-            .text_color(content(0.45))
+            .text_color(content(0.52))
             .when_some(countdown, |d, text| {
                 d.child(div().mr(px(6.)).text_size(px(11.)).child(text))
             })
@@ -498,7 +498,7 @@ impl QuestionCard {
                         .flex_1()
                         .pl(px(2.))
                         .text_size(px(12.))
-                        .text_color(content(0.4))
+                        .text_color(content(0.5))
                         .child(if item.options.len() > 1 {
                             format!("Press 1–{} to choose", item.options.len().min(9))
                         } else {
@@ -630,7 +630,7 @@ impl Render for QuestionCard {
                     move |d, t| d.left(px(-shift * t)).opacity(1. - t),
                 )
         });
-        let (fill, blur) = (composer_fill(), composer_blur());
+        let (fill, opaque, blur) = (composer_fill(), floating_fill(), composer_blur());
         div()
             .id("provider-question")
             .key_context("QuestionCard")
@@ -659,17 +659,23 @@ impl Render for QuestionCard {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        let surface = gpui::fill(bounds, fill).corner_radii(px(RADIUS - 1.));
                         #[cfg(any(target_os = "macos", target_os = "windows"))]
-                        let surface = if blur > 0. {
-                            surface.border_color(gpui::backdrop_blur_marker(
-                                blur * window.scale_factor(),
-                            ))
-                        } else {
-                            surface
+                        let surface = {
+                            let _ = opaque;
+                            let surface = gpui::fill(bounds, fill).corner_radii(px(RADIUS - 1.));
+                            if blur > 0. {
+                                surface.border_color(gpui::backdrop_blur_dark_marker(
+                                    blur * window.scale_factor(),
+                                ))
+                            } else {
+                                surface
+                            }
                         };
                         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                        let _ = blur;
+                        let surface = {
+                            let _ = (fill, blur);
+                            gpui::fill(bounds, opaque).corner_radii(px(RADIUS - 1.))
+                        };
                         window.paint_quad(surface);
                     },
                 )
@@ -912,5 +918,38 @@ mod tests {
         click(visual, "question-skip");
         click(visual, "question-skip");
         assert_eq!(*replies.borrow(), vec![None]);
+    }
+    #[gpui::test]
+    fn dark_question_card_marks_dark_backdrop_blur_on_frosted_platforms(
+        cx: &mut TestAppContext,
+    ) {
+        crate::theme::configure(&crate::settings::Preferences::default(), false);
+        let (window, _replies, _events) = card(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let expected = composer_fill();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let expected = floating_fill();
+        window
+            .update(visual, |_, window, _| {
+                let scale = window.scale_factor();
+                let surface = window
+                    .painted_quads()
+                    .into_iter()
+                    .find(|quad| {
+                        (quad.corner_radii.top_left.0 / scale - (RADIUS - 1.)).abs() < 0.1
+                            && quad.background.as_solid() == Some(expected)
+                    })
+                    .expect("question card paints expected background");
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                assert!(
+                    gpui::backdrop_blur_spec(&surface)
+                        .is_some_and(|(sigma, max_luma)| sigma > 0. && max_luma > 0.)
+                );
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                assert_eq!(gpui::backdrop_blur_spec(&surface), None);
+            })
+            .unwrap();
     }
 }

@@ -1326,6 +1326,19 @@ fragment float4 backdrop_composite_fragment(BackdropVertexOutput input [[stage_i
   float2 position = input.position.xy;
   float2 local = position - params->region_origin;
   float4 soft = blurred.sample(linear_sampler, local / params->region_size);
+  if (params->padding > 0. && soft.a > 1e-4) {
+    float3 rgb = soft.rgb / soft.a;
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    float cap = params->padding;
+    float knee = cap * 0.6;
+    if (luma > knee) {
+      float excess = luma - knee;
+      float range = max(cap - knee, 1e-4);
+      float mapped = knee + range * (excess / (excess + range));
+      rgb *= mapped / luma;
+      soft.rgb = rgb * soft.a;
+    }
+  }
   float4 sharp = original.read(uint2(clamp(local, float2(0.), params->region_size - 1.)));
   float2 half_size = params->size * 0.5;
   float2 corner = abs(position - (params->origin + half_size)) - half_size + params->corner_radius;

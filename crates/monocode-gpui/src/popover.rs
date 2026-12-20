@@ -547,7 +547,7 @@ pub(crate) fn paint_glass(
         gpui::fill(bounds, opaque)
     } else {
         gpui::fill(bounds, tint)
-            .border_color(gpui::backdrop_blur_marker(BLUR * window.scale_factor()))
+            .border_color(gpui::backdrop_blur_dark_marker(BLUR * window.scale_factor()))
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let quad = {

@@ -1054,8 +1054,8 @@ impl MetalRenderer {
                     for ix in range.clone() {
                         let quad = &scene.quads[ix];
                         let fade = edge_fade_kind(quad);
-                        let sigma = backdrop_sigma(quad);
-                        if fade.is_none() && sigma.is_none() {
+                        let blur = backdrop_spec(quad);
+                        if fade.is_none() && blur.is_none() {
                             continue;
                         }
                         self.draw_quads(
@@ -1127,8 +1127,15 @@ impl MetalRenderer {
                                     }
                                 }
                             }
-                        } else if let Some(sigma) = sigma {
-                            self.blur_backdrop(quad, sigma, texture, viewport_size, command_buffer);
+                        } else if let Some((sigma, max_luma)) = blur {
+                            self.blur_backdrop(
+                                quad,
+                                sigma,
+                                max_luma,
+                                texture,
+                                viewport_size,
+                                command_buffer,
+                            );
                         }
                         command_encoder = new_command_encoder_for_texture(
                             command_buffer,
@@ -1567,6 +1574,7 @@ impl MetalRenderer {
         &mut self,
         quad: &Quad,
         sigma: f32,
+        max_luma: f32,
         target: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
         command_buffer: &metal::CommandBufferRef,
@@ -1663,7 +1671,7 @@ impl MetalRenderer {
             region_size: [region.0 as f32, region.1 as f32],
             viewport_size: viewport,
             corner_radius: quad.corner_radii.top_left.0,
-            padding: 0.,
+            padding: max_luma,
         };
         let encoder = new_command_encoder_for_texture(command_buffer, target, viewport_size, None);
         encoder.set_render_pipeline_state(&self.backdrop_composite_pipeline_state);
@@ -2176,8 +2184,8 @@ fn build_pipeline_state(
 
 // Monocode: frosted popovers. The marker lives in gpui so every renderer
 // that frosts agrees on it.
-pub use gpui::backdrop_blur_marker;
-use gpui::backdrop_blur_sigma as backdrop_sigma;
+pub use gpui::{backdrop_blur_dark_marker, backdrop_blur_marker};
+use gpui::backdrop_blur_spec as backdrop_spec;
 const EDGE_FADE_BEGIN: f32 = 0.271828;
 const EDGE_FADE_END: f32 = 0.314159;
 const HORIZONTAL_FADE_BEGIN: f32 = 0.161803;

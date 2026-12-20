@@ -6596,18 +6596,25 @@ impl Render for TranscriptView {
 
 /// The frosted fill behind the round controls floating over the transcript.
 pub(crate) fn floating_surface() -> impl IntoElement {
+    let (light, fill, opaque) = (is_light(), content(0.04), floating_fill());
     canvas(
         |_, _, _| {},
-        |bounds, _, window, _| {
+        move |bounds, _, window, _| {
             let radius = bounds.size.height / 2.;
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            window.paint_quad(
-                gpui::fill(bounds, content(0.04))
+            let quad = if light {
+                gpui::fill(bounds, opaque).corner_radii(radius)
+            } else {
+                gpui::fill(bounds, fill)
                     .corner_radii(radius)
-                    .border_color(gpui::backdrop_blur_marker(12. * window.scale_factor())),
-            );
+                    .border_color(gpui::backdrop_blur_dark_marker(12. * window.scale_factor()))
+            };
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            window.paint_quad(gpui::fill(bounds, rgb(CHAT)).corner_radii(radius));
+            let quad = {
+                let _ = (light, fill);
+                gpui::fill(bounds, opaque).corner_radii(radius)
+            };
+            window.paint_quad(quad);
         },
     )
     .absolute()
