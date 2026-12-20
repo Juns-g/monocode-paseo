@@ -4,13 +4,11 @@ import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {DaemonClient} from 'paseo-source/packages/client/src/daemon-client.ts';
-import {createWebSocketTransportFactory} from 'paseo-source/packages/client/src/daemon-client-websocket-transport.ts';
 import {createHostChannelTransport} from 'paseo-source/packages/client/src/hosts/index.ts';
 import {CLIENT_CAPS} from 'paseo-source/packages/protocol/src/client-capabilities.ts';
 import {DEFAULT_CLIENT_CAPABILITIES} from 'paseo-source/packages/client/src/connection/index.ts';
-import WebSocket from 'paseo-source/node_modules/ws/wrapper.mjs';
-import {readLocalCredentialForTarget} from 'paseo-source/packages/server/src/server/local-credential.ts';
-import {createHostClient} from 'paseo-source/packages/client/src/node/index.ts';
+import {isUnixOwnerEndpoint} from 'paseo-source/packages/server/src/server/owner-ipc.ts';
+import {createHostClient,createHostTransportFactory} from 'paseo-source/packages/client/src/node/index.ts';
 import {HttpsProxyAgent} from 'paseo-source/node_modules/https-proxy-agent/dist/index.js';
 
 export const PASEO_CLIENT_CAPABILITIES = {
@@ -61,19 +59,36 @@ export function createDirectHostClient({connection}){
     capabilities:PASEO_CLIENT_CAPABILITIES,logger:SILENT_LOGGER,webSocketAgent:proxyAgentFor,
   });
 }
+function localTarget(){
+  const home=paseoHome();
+  let lock;
+  try{lock=JSON.parse(readFileSync(join(home,'paseo.pid'),'utf8'));}catch{return {address:endpoint};}
+  if(lock.ownerEndpoint){
+    if(typeof lock.ownerEndpoint!=='string'||!isUnixOwnerEndpoint(home,lock.ownerEndpoint))
+      throw Error('Invalid Paseo owner socket for the configured home');
+    return {address:lock.ownerEndpoint};
+  }
+  // A pre-IPC daemon can only receive its legacy token on the configured loopback port.
+  if(['127.0.0.1','localhost','[::1]','0.0.0.0'].some(host=>lock.listen===host+':'+url.port)){
+    try{
+      const token=readFileSync(join(home,'local-credential'),'utf8').trim();
+      if(/^[A-Za-z0-9_-]{43}$/.test(token))return {address:endpoint,legacyLocalCredential:token};
+    }catch{}
+  }
+  return {address:endpoint};
+}
 export function createClient(capabilities=PASEO_CLIENT_CAPABILITIES) {
-return new DaemonClient({url:url.href,
-  transportFactory:createWebSocketTransportFactory((url,options)=>new WebSocket(url,options?.protocols,{headers:options?.headers})),
-  clientId:`monocode-paseo-prototype-${randomUUID()}`,clientType:'cli',appVersion:'0.2.6',
-  localCredential:()=>{
-    const home=paseoHome();
-    // Same verified local port, including Desktop's wildcard listener. Never sent remotely.
-    return readLocalCredentialForTarget(home,endpoint)||readLocalCredentialForTarget(home,'0.0.0.0:'+url.port)||undefined;
-  },
-  reconnect:{enabled:true,baseDelayMs:500,maxDelayMs:5000},connectTimeoutMs:10000,
-  capabilities,
-  logger:SILENT_LOGGER,
-});
+  const {address,legacyLocalCredential}=localTarget();
+  return createHostClient(address,{
+    clientId:`monocode-paseo-prototype-${randomUUID()}`,clientType:'cli',appVersion:'0.2.14',
+    ...(legacyLocalCredential ? {legacyLocalCredential} : {
+      // A headless daemon may start after the UI. Re-read its socket on reconnect.
+      transportFactory:attempt=>createHostTransportFactory(localTarget().address)(attempt),
+    }),
+    reconnect:{enabled:true,baseDelayMs:500,maxDelayMs:5000},connectTimeoutMs:10000,
+    capabilities,
+    logger:SILENT_LOGGER,
+  });
 }
 
 export function createRoutedClient({origin,serverId,scopeId,routeId}) {
