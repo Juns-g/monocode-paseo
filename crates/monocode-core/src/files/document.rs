@@ -58,7 +58,11 @@ pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
     if super::remote::is_remote(cwd) {
         if let Some(remote) = crate::remote::parse_remote_path(&cwd.to_string_lossy()) {
             let path = path.to_string_lossy();
-            let host = if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+            let host = if path.starts_with('/')
+                || path == "~"
+                || path.starts_with("~/")
+                || path.as_bytes().get(1) == Some(&b':')
+            {
                 path.into_owned()
             } else {
                 super::join_path(&remote.host_path, &path)
@@ -478,5 +482,14 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         assert!(matches!(read_document(&path).unwrap(), Document::Text(_)));
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn remote_resolve_path_preserves_tilde_home_targets() {
+        let cwd = Path::new("remote://srv-devbox/home/dev/project");
+        let resolved = resolve_path(Path::new("~/.agents/AGENTS.md"), cwd);
+        assert_eq!(resolved, Path::new("remote://srv-devbox/~/.agents/AGENTS.md"));
+        let parsed = crate::remote::parse_remote_path(&resolved.to_string_lossy()).unwrap();
+        assert_eq!(parsed.environment_id, "srv-devbox");
+        assert_eq!(parsed.host_path, "~/.agents/AGENTS.md");
     }
 }

@@ -125,9 +125,10 @@ pub fn parse_remote_path(path: &str) -> Option<RemotePath> {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes.len() == 2 || bytes[2] == b'/');
+    let tilde = host_path == "~" || host_path.starts_with("~/");
     Some(RemotePath {
         environment_id: environment_id.into(),
-        host_path: if drive {
+        host_path: if drive || tilde {
             host_path.into()
         } else {
             format!("/{host_path}")

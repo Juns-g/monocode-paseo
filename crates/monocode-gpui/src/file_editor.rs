@@ -1070,6 +1070,7 @@ impl gpui::Render for FileEditor {
                 self.input.clone().into_any_element()
             }
         } else {
+            let remote = monocode_core::files::remote::is_remote(std::path::Path::new(&self.path));
             div()
                 .size_full()
                 .flex()
@@ -1086,7 +1087,7 @@ impl gpui::Render for FileEditor {
                         .or(self.error.clone())
                         .unwrap_or_else(|| "Opening file…".into()),
                 )
-                .when(!self.loading, |d| {
+                .when(!self.loading && !remote, |d| {
                     d.child(
                         div()
                             .id("open-file-externally")
@@ -1127,25 +1128,27 @@ impl gpui::Render for FileEditor {
                                     .child("Retry")
                                     .on_click(cx.listener(|this, _, _, cx| this.load(true, cx))),
                             )
-                            .child(
-                                div()
-                                    .id("reveal-file")
-                                    .role(Role::Button)
-                                    .aria_label("Reveal")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(content(0.1))
-                                    .child("Reveal")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let path = PathBuf::from(&this.path);
-                                        cx.background_executor()
-                                            .spawn(async move {
-                                                let _ = monocode_core::files::reveal_path(&path);
-                                            })
-                                            .detach();
-                                    })),
-                            )
+                            .when(!remote, |d| {
+                                d.child(
+                                    div()
+                                        .id("reveal-file")
+                                        .role(Role::Button)
+                                        .aria_label("Reveal")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(content(0.1))
+                                        .child("Reveal")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let path = PathBuf::from(&this.path);
+                                            cx.background_executor()
+                                                .spawn(async move {
+                                                    let _ = monocode_core::files::reveal_path(&path);
+                                                })
+                                                .detach();
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("copy-file-path")
@@ -1157,8 +1160,13 @@ impl gpui::Render for FileEditor {
                                     .bg(content(0.1))
                                     .child("Copy path")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        let copied = monocode_core::remote::parse_remote_path(
+                                            &this.path,
+                                        )
+                                        .map(|r| r.host_path)
+                                        .unwrap_or_else(|| this.path.clone());
                                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            this.path.clone(),
+                                            copied,
                                         ))
                                     })),
                             ),

@@ -1623,6 +1623,302 @@ test('remote PaseoHost omits local FS capabilities, skips Mac stat/realpath, cre
   }
 });
 
+test('remote PaseoHost proxies readonly files and git via Paseo client and still blocks writes',async()=>{
+  const rf=remoteFixture('srv-devbox-ai');
+  const remoteFiles=new Map([
+    [`${REMOTE_CWD}/src/app.ts`,Buffer.from('const a = 1;\nconst b = 20;\nconst c = 3;\n','utf8')],
+    [`/tmp/outside.md`,Buffer.from('# Outside note\nline2\n','utf8')],
+  ]);
+  const calls=[];
+  rf.client.readFile=async(cwd,rel)=>{
+    calls.push(['readFile',cwd,rel]);
+    const full=cwd==='/'?`/${rel}`:`${cwd.replace(/\/+$/,'')}/${rel}`;
+    const bytes=remoteFiles.get(full);
+    if(!bytes)throw Error('ENOENT');
+    return {bytes,mime:'text/plain',size:bytes.length,path:rel,kind:'text'};
+  };
+  rf.client.listDirectory=async(cwd,rel)=>{
+    calls.push(['listDirectory',cwd,rel]);
+    return {
+      path:rel,
+      entries:[
+        {name:'.DS_Store',path:'.DS_Store',kind:'file',size:12,modifiedAt:'2026-12-15T10:00:00.000Z'},
+        {name:'app.ts',path:'src/app.ts',kind:'file',size:40,modifiedAt:'2026-12-15T12:00:00.000Z'},
+        {name:'utils',path:'src/utils',kind:'directory',size:0,modifiedAt:'2026-12-15T11:00:00.000Z'},
+      ],
+    };
+  };
+  rf.client.getCheckoutStatus=async cwd=>{
+    calls.push(['getCheckoutStatus',cwd]);
+    return {
+      cwd,error:null,requestId:'s1',isGit:true,isPaseoOwnedWorktree:false,
+      repoRoot:cwd,mainRepoRoot:null,currentBranch:'feat/ui-fix',isDirty:true,
+      baseRef:'main',aheadBehind:{ahead:2,behind:0},aheadOfOrigin:1,behindOfOrigin:0,
+      hasRemote:true,remoteUrl:'ssh://example/repo.git',
+    };
+  };
+  rf.client.getCheckoutDiff=async(cwd,compare)=>{
+    calls.push(['getCheckoutDiff',cwd,compare.mode]);
+    return {
+      cwd,error:null,
+      files:[{
+        path:'src/app.ts',isNew:false,isDeleted:false,additions:1,deletions:1,status:'ok',
+        hunks:[{
+          oldStart:1,oldCount:3,newStart:1,newCount:3,
+          lines:[
+            {type:'header',content:'@@ -1,3 +1,3 @@'},
+            {type:'context',content:'const a = 1;'},
+            {type:'remove',content:'const b = 2;'},
+            {type:'add',content:'const b = 20;'},
+            {type:'context',content:'const c = 3;'},
+          ],
+        }],
+      }],
+    };
+  };
+  const store={
+    get environmentId(){return rf.host.serverId;},
+    authenticated:v=>v===TOKEN,
+    projects:()=>rf.host.fileProjects(),
+    project:id=>rf.host.fileProject(id),
+  };
+  const server=createHostServer({store},[],undefined,rf.host);
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const endpoint=`http://127.0.0.1:${server.address().port}`;
+  const rpc=async(method,params={})=>{
+    const res=await fetch(`${endpoint}/rpc`,{
+      method:'POST',
+      headers:{Authorization:`Bearer ${TOKEN}`,'Content-Type':'application/json'},
+      body:JSON.stringify({version:1,environmentId:'srv-devbox-ai',method,params}),
+    });
+    return {status:res.status,body:await res.json()};
+  };
+  try{
+    const desc=(await rpc('environment.describe')).body.result;
+    for(const cap of ['files.read','files.list','workspace.run','diff','git.index','git.fileDiff','git.branches']){
+      assert.equal(desc.capabilities.includes(cap),true,`expected capability ${cap}`);
+    }
+    assert.equal(desc.capabilities.includes('files.write'),false);
+    assert.equal(desc.capabilities.includes('paseo.hosts'),false);
+    assert.equal((await rpc('projects.list',{})).status,200);
+
+    const binOut=await rpc('workspace.run',{command:'read_binary_file',args:{path:`${REMOTE_CWD}/src/app.ts`}});
+    assert.equal(binOut.status,200);
+    assert.equal(Buffer.from(binOut.body.result,'base64').toString('utf8'),'const a = 1;\nconst b = 20;\nconst c = 3;\n');
+
+    const outsideOut=await rpc('workspace.run',{command:'read_text_file',args:{path:'/tmp/outside.md'}});
+    assert.equal(outsideOut.status,200);
+    assert.equal(outsideOut.body.result,'# Outside note\nline2\n');
+
+    const listOut=await rpc('workspace.run',{command:'list_dir',args:{path:`${REMOTE_CWD}/src`}});
+    assert.equal(listOut.status,200);
+    assert.deepEqual(listOut.body.result,[
+      {name:'utils',path:`${REMOTE_CWD}/src/utils`,isDir:true,ignored:false},
+      {name:'app.ts',path:`${REMOTE_CWD}/src/app.ts`,isDir:false,ignored:false},
+    ]);
+
+    const statOut=await rpc('workspace.run',{command:'stat_files',args:{paths:[`${REMOTE_CWD}/src/app.ts`,`${REMOTE_CWD}/src/missing.ts`]}});
+    assert.equal(statOut.status,200);
+    assert.equal(statOut.body.result[0].size,40);
+    assert.equal(typeof statOut.body.result[0].mtimeMs,'number');
+    assert.equal(statOut.body.result[1].missing,true);
+
+    const idxOut=await rpc('workspace.run',{command:'git_diff_index',args:{cwd:REMOTE_CWD}});
+    assert.equal(idxOut.status,200);
+    assert.equal(idxOut.body.result.branch,'feat/ui-fix');
+    assert.equal(idxOut.body.result.additions,1);
+    assert.equal(idxOut.body.result.files[0].path,'src/app.ts');
+
+    const fileDiffOut=await rpc('workspace.run',{command:'git_file_diff',args:{cwd:REMOTE_CWD,relative:'src/app.ts',staged:false}});
+    assert.equal(fileDiffOut.status,200);
+    assert.equal(fileDiffOut.body.result.original,'const a = 1;\nconst b = 2;\nconst c = 3;\n');
+    assert.equal(fileDiffOut.body.result.current,'const a = 1;\nconst b = 20;\nconst c = 3;\n');
+
+    const rawDiffOut=await rpc('git.diff',{projectId:`paseo:${REMOTE_CWD}`});
+    assert.equal(rawDiffOut.status,200);
+    assert.match(rawDiffOut.body.result,/\-const b = 2;\n\+const b = 20;/);
+
+    const readOut=await rpc('files.read',{projectId:`paseo:${REMOTE_CWD}`,path:'src/app.ts'});
+    assert.equal(readOut.status,200);
+    assert.match(readOut.body.result,/const b = 20;/);
+
+    const filesListOut=await rpc('files.list',{projectId:`paseo:${REMOTE_CWD}`,path:'src'});
+    assert.equal(filesListOut.status,200);
+    assert.equal(filesListOut.body.result[0].path,'src/utils');
+
+    for(const writeCmd of ['write_text_file','create_path','git_commit']){
+      const out=await rpc('workspace.run',{command:writeCmd,args:{path:`${REMOTE_CWD}/src/app.ts`,cwd:REMOTE_CWD}});
+      assert.equal(out.status,400);
+      assert.match(out.body.error,/远程宿主机暂不支持/);
+    }
+    assert.ok(calls.length>=6);
+  }finally{
+    server.close();
+    server.closeAllConnections?.();
+    rf.close();
+  }
+});
+
+test('remote PaseoHost supports project index, tilde paths, conditional read cache, and readonly git history/worktrees/pr',async()=>{
+  const rf=remoteFixture('srv-devbox-ai');
+  let conditionalCalls=0;
+  let fileRev='rev-1';
+  let fileBody='hello v1\n';
+  const dirTree=new Map([
+    ['.',[
+      {name:'src',kind:'directory',size:0,modifiedAt:'2026-12-20T10:00:00.000Z'},
+      {name:'node_modules',kind:'directory',size:0,modifiedAt:'2026-12-20T10:00:00.000Z'},
+      {name:'README.md',kind:'file',size:12,modifiedAt:'2026-12-20T10:00:00.000Z'},
+    ]],
+    ['src',[
+      {name:'index.ts',kind:'file',size:24,modifiedAt:'2026-12-20T10:00:00.000Z'},
+    ]],
+    ['node_modules',[
+      {name:'should-skip.js',kind:'file',size:10,modifiedAt:'2026-12-20T10:00:00.000Z'},
+    ]],
+  ]);
+  rf.client.listDirectory=async(cwd,rel)=>{
+    if(cwd!==REMOTE_CWD)throw Error(`unexpected cwd ${cwd}`);
+    return {path:rel,entries:dirTree.get(rel)??[]};
+  };
+  rf.client.readFile=async(cwd,rel)=>{
+    if(cwd==='~'&&rel==='.agents/AGENTS.md'){
+      return {bytes:Buffer.from('# Home rules\n','utf8'),mime:'text/markdown',size:13,path:rel,kind:'text'};
+    }
+    return {bytes:Buffer.from(fileBody,'utf8'),mime:'text/plain',size:fileBody.length,path:rel,kind:'text'};
+  };
+  rf.client.readFileConditional=async(cwd,rel,opts)=>{
+    conditionalCalls++;
+    if(cwd==='~'&&rel==='.agents/AGENTS.md'){
+      return {status:'modified',revision:'home-1',bytes:Buffer.from('# Home rules\n','utf8')};
+    }
+    if(opts?.ifRevision===fileRev)return {status:'not_modified',revision:fileRev};
+    return {status:'modified',revision:fileRev,bytes:Buffer.from(fileBody,'utf8')};
+  };
+  rf.client.getCheckoutStatus=async()=>({
+    cwd:REMOTE_CWD,error:null,requestId:'s1',isGit:true,currentBranch:'feat/remote-fs',
+    baseRef:'main',hasRemote:true,
+  });
+  rf.client.getBranchSuggestions=async()=>({
+    branches:['main','feat/remote-fs'],
+    branchDetails:[
+      {name:'main',committerDate:1700000000,hasLocal:true,hasRemote:true},
+      {name:'feat/remote-fs',committerDate:1700000100,hasLocal:true,hasRemote:false},
+      {name:'release/v2',committerDate:1700000050,hasLocal:false,hasRemote:true},
+    ],
+    error:null,
+  });
+  rf.client.listCheckoutCommits=async()=>({
+    baseRef:'main',
+    commits:[{
+      sha:'abcdef1234567890',shortSha:'abcdef1',subject:'feat: add remote fs',
+      authorName:'Juns',authorDate:'2026-12-20T06:00:00.000Z',isOnRemote:true,
+      files:[{path:'src/index.ts',additions:5,deletions:1,status:'modified'}],
+    }],
+  });
+  rf.client.getCommitFileDiff=async(cwd,sha,rel)=>({
+    file:{
+      path:rel,isNew:false,isDeleted:false,additions:1,deletions:1,status:'ok',
+      hunks:[{lines:[{type:'context',content:'a'},{type:'remove',content:'b'},{type:'add',content:'c'}]}],
+    },
+  });
+  rf.client.listCheckoutWorktrees=async()=>([
+    {path:REMOTE_CWD,branchName:'feat/remote-fs',head:'abcdef1',createdAt:'2026-12-20T00:00:00Z',containsCwd:true},
+    {path:'/home/dev/wt-2',branchName:'main',head:'1111111',createdAt:'2026-12-19T00:00:00Z',containsCwd:false},
+  ]);
+  rf.client.checkoutPrStatus=async()=>({
+    cwd:REMOTE_CWD,error:null,
+    status:{number:42,title:'Enable remote files',url:'https://example.test/pr/42',state:'OPEN'},
+  });
+  const store={
+    get environmentId(){return rf.host.serverId;},
+    authenticated:v=>v===TOKEN,
+    projects:()=>rf.host.fileProjects(),
+    project:id=>rf.host.fileProject(id),
+  };
+  const server=createHostServer({store},[],undefined,rf.host);
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const endpoint=`http://127.0.0.1:${server.address().port}`;
+  const rpc=async(method,params={})=>{
+    const res=await fetch(`${endpoint}/rpc`,{
+      method:'POST',
+      headers:{Authorization:`Bearer ${TOKEN}`,'Content-Type':'application/json'},
+      body:JSON.stringify({version:1,environmentId:'srv-devbox-ai',method,params}),
+    });
+    return {status:res.status,body:await res.json()};
+  };
+  try{
+    const desc=(await rpc('environment.describe')).body.result;
+    assert.equal(desc.capabilities.includes('files.index'),true);
+    assert.equal(desc.capabilities.includes('git.worktrees'),true);
+    assert.equal((await rpc('projects.list',{})).status,200);
+
+    // Quick open / project index skips node_modules
+    const projFiles=await rpc('workspace.run',{command:'list_project_files',args:{cwd:REMOTE_CWD}});
+    assert.equal(projFiles.status,200);
+    assert.deepEqual(projFiles.body.result.map(f=>f.relative),['README.md','src/index.ts']);
+
+    const idxRpc=await rpc('files.index',{projectId:`paseo:${REMOTE_CWD}`});
+    assert.equal(idxRpc.status,200);
+    assert.deepEqual(idxRpc.body.result,['README.md','src/index.ts']);
+
+    // Tilde path (both ~/... and legacy /~/...)
+    const homeOut=await rpc('workspace.run',{command:'read_text_file',args:{path:'~/.agents/AGENTS.md'}});
+    assert.equal(homeOut.status,200);
+    assert.equal(homeOut.body.result,'# Home rules\n');
+    const legacyHomeOut=await rpc('workspace.run',{command:'read_text_file',args:{path:'/~/.agents/AGENTS.md'}});
+    assert.equal(legacyHomeOut.status,200);
+    assert.equal(legacyHomeOut.body.result,'# Home rules\n');
+
+    // Conditional read cache: 1st fetch returns rev-1, 2nd hits not_modified, 3rd picks up rev-2
+    const r1=await rpc('workspace.run',{command:'read_text_file',args:{path:`${REMOTE_CWD}/src/index.ts`}});
+    assert.equal(r1.body.result,'hello v1\n');
+    const r2=await rpc('workspace.run',{command:'read_text_file',args:{path:`${REMOTE_CWD}/src/index.ts`}});
+    assert.equal(r2.body.result,'hello v1\n');
+    fileRev='rev-2';fileBody='hello v2\n';
+    const r3=await rpc('workspace.run',{command:'read_text_file',args:{path:`${REMOTE_CWD}/src/index.ts`}});
+    assert.equal(r3.body.result,'hello v2\n');
+    assert.ok(conditionalCalls>=3);
+
+    // Branches, history, commit files/diff, head message, worktrees, PR status
+    const br=await rpc('workspace.run',{command:'git_branches',args:{cwd:REMOTE_CWD}});
+    assert.equal(br.status,200);
+    assert.deepEqual(br.body.result.branches,['feat/remote-fs','main']);
+    assert.deepEqual(br.body.result.remotes,[{name:'release/v2',remote:'origin'}]);
+
+    const hist=await rpc('workspace.run',{command:'git_history',args:{cwd:REMOTE_CWD,limit:50}});
+    assert.equal(hist.status,200);
+    assert.equal(hist.body.result.head,'abcdef1234567890');
+    assert.equal(hist.body.result.commits[0].subject,'feat: add remote fs');
+
+    const cfiles=await rpc('workspace.run',{command:'git_commit_files',args:{cwd:REMOTE_CWD,sha:'abcdef1'}});
+    assert.equal(cfiles.status,200);
+    assert.equal(cfiles.body.result[0].relative,'src/index.ts');
+
+    const cdiff=await rpc('workspace.run',{command:'git_commit_file_diff',args:{cwd:REMOTE_CWD,sha:'abcdef1234567890',relative:'src/index.ts'}});
+    assert.equal(cdiff.status,200);
+    assert.equal(cdiff.body.result.original,'a\nb\n');
+    assert.equal(cdiff.body.result.current,'a\nc\n');
+
+    const headMsg=await rpc('workspace.run',{command:'git_head_message',args:{cwd:REMOTE_CWD}});
+    assert.equal(headMsg.status,200);
+    assert.equal(headMsg.body.result,'feat: add remote fs');
+
+    const wts=await rpc('git.worktrees',{projectId:`paseo:${REMOTE_CWD}`});
+    assert.equal(wts.status,200);
+    assert.equal(wts.body.result.worktrees.length,2);
+    assert.equal(wts.body.result.worktrees[0].main,true);
+
+    const pr=await rpc('workspace.run',{command:'git_pr_status',args:{cwd:REMOTE_CWD}});
+    assert.equal(pr.status,200);
+    assert.equal(pr.body.result.number,42);
+  }finally{
+    server.close();
+    server.closeAllConnections?.();
+    rf.close();
+  }
+});
+
 test('primary PaseoHost dispatches paseo.hosts.list and paseo.hosts.connect via HostRegistry',async()=>{
   const lf=fixture();
   const rf=remoteFixture('srv-devbox-ai');

@@ -15,6 +15,7 @@ import {normalizePosixPath,validateWorktreeSpec,listProjectWorktrees,verifyExist
 import {supportedRewindModes,extractUserMessageId,rewindPaseoAgent} from './rewind.mjs';
 import {queryDescendants} from './descendants.mjs';
 import {TimelineBreaker,isTimelineDisconnectError} from './timeline-breaker.mjs';
+import {remoteFsCapabilities,runRemoteWorkspaceCommand,runRemoteHostMethod} from './remote-fs.mjs';
 
 export const SERVER='fixture-server'; // Synthetic test identity; runtime learns and pins the handshake.
 const WORKSPACE_CHOICE_LIMIT=20; // Menu shows recent workspaces; creation still validates the full list.
@@ -295,7 +296,9 @@ export class PaseoHost {
   }
   sideQuestions(){return this.connected&&this.client.getLastServerInfoMessage()?.features?.agentSideQuestions===true;}
   capabilities(){
-    const caps=[...(this.isRemoteHost?BASE_CAPABILITIES:CAPABILITIES)];
+    const caps=this.isRemoteHost
+      ?[...BASE_CAPABILITIES,...remoteFsCapabilities(this.client)]
+      :[...CAPABILITIES];
     if(typeof this.client.listCommands==='function')caps.push('paseo.commands');
     if(this.sideQuestions())caps.push('paseo.sideQuestions');
     const features=this.connected?this.client.getLastServerInfoMessage()?.features:null;
@@ -1415,8 +1418,12 @@ export class PaseoHost {
       const result=await this.client.archiveAgent(entry.agent.id);this.bumpAgentMutation(entry.agent.id);return {result};
     }
     if(method==='sessions.delete')throw Error('删除远程会话不受支持；请在 Paseo 处理。');
-    if(this.isRemoteHost&&(method==='workspace.run'||['files.read','files.list','files.index','files.search','files.searchContent','git.diff','git.branches','git.worktrees','git.index','git.fileDiff','projects.browse','git.switch','git.createBranch','git.worktreeCreate','files.create','files.write','git.action'].includes(method))){
-      throw Error('远程宿主机暂不支持本地文件浏览与本地 Git 读取，请在 Paseo 查看。');
+    if(this.isRemoteHost){
+      if(method==='workspace.run')return {result:(await runRemoteWorkspaceCommand(this,p.command,p.args))??null};
+      if(['files.read','files.list','files.index','git.diff','git.branches','git.worktrees','git.index','git.fileDiff'].includes(method))
+        return await runRemoteHostMethod(this,method,p);
+      if(['files.search','files.searchContent','projects.browse','git.switch','git.createBranch','git.worktreeCreate','files.create','files.write','git.action'].includes(method))
+        throw Error('远程宿主机暂不支持该本地文件或 Git 操作，请在 Paseo 查看。');
     }
     if(method==='workspace.run'){
       const reads=['list_dir','list_project_files','read_text_file','read_binary_file','read_file_preview','stat_files','git_diff_index','git_diff_files','git_diff_stats','git_file_diff','git_locate_files','git_head_message','git_pr_status','git_history','git_commit_files','git_commit_file_diff','git_staged_context','git_range_context','git_branches','git_worktrees','search_project'];
