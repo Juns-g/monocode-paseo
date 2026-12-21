@@ -33,6 +33,7 @@ use std::{
 pub(super) struct PaseoDispatch {
     pub(super) start: usize,
     call: ToolCall,
+    tool_call_id: Option<String>,
     agent_id: Option<String>,
     title: Option<String>,
 }
@@ -43,7 +44,12 @@ impl PaseoDispatch {
         let name = call.name.to_ascii_lowercase().replace('-', "_");
         let paseo = name.contains("paseo");
         let creation = ["create_agent", "dispatch_agent", "spawn_agent", "create_subagent"];
-        if !creation.contains(&name.as_str()) && !(paseo && creation.iter().any(|action| name.ends_with(action))) {
+        let is_paseo_creation =
+            creation.contains(&name.as_str()) || (paseo && creation.iter().any(|action| name.ends_with(action)));
+        let is_provider_subagent = matches!(name.as_str(), "invoke_subagent" | "subagent")
+            || name.ends_with("__invoke_subagent")
+            || (matches!(name.as_str(), "agent" | "task") && call.panel().is_none());
+        if !is_paseo_creation && !is_provider_subagent {
             return None;
         }
         let data = [
@@ -51,14 +57,39 @@ impl PaseoDispatch {
             call.display.clone(),
             serde_json::from_str(&call.input).ok(),
         ];
+        let tool_call_id = is_provider_subagent
+            .then(|| call.id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         let agent_id = data.iter().flatten().find_map(|value| dispatch_field(value, true, 0));
         let title = data.iter().flatten().find_map(|value| dispatch_field(value, false, 0));
-        Some(Self { start, call, agent_id, title })
+        Some(Self { start, call, tool_call_id, agent_id, title })
     }
 
     fn snapshot<'a>(&self, snapshots: &'a HashMap<String, PaseoDescendantSnapshot>) -> Option<&'a PaseoDescendantSnapshot> {
+        if let Some(call_id) = &self.tool_call_id
+            && let Some(agent) = snapshots
+                .values()
+                .find(|agent| agent.tool_call_id.as_deref() == Some(call_id.as_str()))
+        {
+            return Some(agent);
+        }
         if let Some(id) = &self.agent_id {
-            return snapshots.get(id);
+            if let Some(agent) = snapshots.get(id) {
+                return Some(agent);
+            }
+            let suffix = format!(":{id}");
+            let mut matches = snapshots
+                .values()
+                .filter(|agent| agent.provider_subagent && agent.agent_id.ends_with(&suffix));
+            if let Some(agent) = matches.next()
+                && matches.next().is_none()
+            {
+                return Some(agent);
+            }
+            if self.tool_call_id.is_none() {
+                return None;
+            }
         }
         let title = self.title.as_deref()?;
         let mut matches = snapshots.values().filter(|agent| agent.title.trim() == title);
@@ -74,7 +105,11 @@ fn dispatch_field(value: &Value, id: bool, depth: usize) -> Option<String> {
     let read = |value: &Value| dispatch_field(value, id, depth + 1);
     match value {
         Value::Object(fields) => {
-            let keys: &[&str] = if id { &["agentId", "agent_id"] } else { &["agentTitle", "agentName", "title", "name"] };
+            let keys: &[&str] = if id {
+                &["agentId", "agent_id", "conversationId", "conversation_id", "subagentId", "subagent_id"]
+            } else {
+                &["agentTitle", "agentName", "title", "Role", "role", "name", "description"]
+            };
             let keys = keys.iter().filter_map(|key| fields.get(*key));
             let nested_id = fields.get("agent").and_then(|agent| agent.get("id")).filter(|_| id);
             keys.chain(nested_id)
@@ -106,7 +141,11 @@ pub(super) fn paseo_dispatch_run(
         dispatches.push(dispatch);
         end = next;
     }
-    if dispatches.len() == 1 && dispatches[0].agent_id.is_none() && dispatches[0].title.is_none() {
+    if dispatches.len() == 1
+        && dispatches[0].tool_call_id.is_none()
+        && dispatches[0].agent_id.is_none()
+        && dispatches[0].title.is_none()
+    {
         return None;
     }
     Some((dispatches, end))
@@ -243,6 +282,32 @@ mod paseo_tests {
         assert!(by_title.snapshot(&snapshots).is_none());
         call.name = "mcp__other__create_agent".into();
         assert!(PaseoDispatch::parse(2, &serde_json::to_string(&call).unwrap()).is_none());
+    }
+
+    #[test]
+    fn tasks_resolve_provider_subagent_by_tool_call_id_and_conversation_id() {
+        let mut call = ToolCall::new("tc-antigravity-1", "invoke_subagent");
+        call.input = json!({"Role": "Article Reviewer", "TypeName": "research"}).to_string();
+        let dispatch = PaseoDispatch::parse(0, &serde_json::to_string(&call).unwrap()).unwrap();
+        let synthetic_id = "paseo-subagent:parent-1:sub-uuid-99".to_owned();
+        let snapshots = HashMap::from([(
+            synthetic_id.clone(),
+            PaseoDescendantSnapshot {
+                agent_id: synthetic_id.clone(),
+                provider_subagent: true,
+                tool_call_id: Some("tc-antigravity-1".into()),
+                title: "Article Reviewer".into(),
+                status: "done".into(),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(dispatch.snapshot(&snapshots).unwrap().agent_id, synthetic_id);
+
+        let mut call_by_conv = ToolCall::new("tc-other", "invoke_subagent");
+        call_by_conv.output = json!({"conversationId": "sub-uuid-99"}).to_string();
+        let dispatch2 =
+            PaseoDispatch::parse(1, &serde_json::to_string(&call_by_conv).unwrap()).unwrap();
+        assert_eq!(dispatch2.snapshot(&snapshots).unwrap().agent_id, synthetic_id);
     }
 }
 

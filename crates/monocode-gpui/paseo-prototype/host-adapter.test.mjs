@@ -3461,3 +3461,116 @@ test('models.list bounds concurrency and preserves model catalog if feature budg
     }
   }finally{f.close();}
 });
+
+test('provider subagents surface in paseo.descendants, open read-only via paseo.providerSubagent.open, sync timeline, and paginate',async()=>{
+  const f=fixture();
+  try{
+    const sub1={
+      id:'sub-ag-1',
+      parentAgentId:'a',
+      provider:'antigravity',
+      title:'Codebase Reviewer',
+      description:'Audit structure',
+      subtitle:'Read 4 files',
+      status:'completed',
+      createdAt:'2026-10-25T00:01:00Z',
+      updatedAt:'2026-10-25T00:02:00Z',
+      toolCallId:'tc-invoke-1',
+      cwd:'/fixture',
+    };
+    const subNested={
+      id:'sub-ag-2',
+      parentAgentId:'a',
+      parentSubagentId:'sub-ag-1',
+      provider:'antigravity',
+      title:'Nested Researcher',
+      description:null,
+      subtitle:null,
+      status:'running',
+      createdAt:'2026-10-25T00:01:30Z',
+      updatedAt:'2026-10-25T00:02:30Z',
+      toolCallId:'tc-invoke-2',
+      cwd:'/fixture',
+    };
+    f.client.getLastServerInfoMessage=()=>({serverId:SERVER,version:'0.22.0',features:{projectedSubagentTimeline:true}});
+    f.client.listProviderSubagents=async(parentId)=>{
+      assert.equal(parentId,'a');
+      return {parentAgentId:parentId,subagents:[sub1,subNested],error:null};
+    };
+    f.client.fetchProviderSubagentTimeline=async(parentId,subId,opts)=>{
+      assert.equal(parentId,'a');
+      if(opts.direction==='before'){
+        return {
+          epoch:'sub-ep-1',
+          hasOlder:false,
+          descriptor:sub1,
+          rows:[{seq:1,seqStart:1,seqEnd:1,timestamp:'2026-10-25T00:01:05Z',item:{type:'user_message',text:'Review article'}}],
+          error:null,
+        };
+      }
+      if(subId==='sub-ag-1'){
+        return {
+          epoch:'sub-ep-1',
+          hasOlder:true,
+          descriptor:sub1,
+          rows:[{seq:2,seqStart:2,seqEnd:2,timestamp:'2026-10-25T00:01:55Z',item:{type:'assistant_message',text:'Found 3 structural issues.'}}],
+          error:null,
+        };
+      }
+      return {
+        epoch:'sub-ep-2',
+        hasOlder:false,
+        descriptor:subNested,
+        rows:[{seq:1,seqStart:1,seqEnd:1,timestamp:'2026-10-25T00:02:20Z',item:{type:'tool_call',callId:'c1',name:'read_file',status:'running',metadata:{title:'Read README'}}}],
+        error:null,
+      };
+    };
+    await f.host.directory(true);
+
+    // 1. Parent descendants tree includes nested provider subagents with summaries and toolCallId.
+    const tree=(await f.host.request('paseo.descendants',{agentId:'a',serverId:SERVER})).result;
+    assert.equal(tree.children.length,1);
+    const first=tree.children[0];
+    assert.equal(first.agentId,'paseo-subagent:a:sub-ag-1');
+    assert.equal(first.providerSubagent,true);
+    assert.equal(first.labeledChild,true);
+    assert.equal(first.toolCallId,'tc-invoke-1');
+    assert.equal(first.status,'done');
+    assert.equal(first.summary,'Found 3 structural issues.');
+    assert.equal(first.children.length,1);
+    assert.equal(first.children[0].agentId,'paseo-subagent:a:sub-ag-2');
+    assert.equal(first.children[0].status,'running');
+
+    // 2. Querying descendants of the provider subagent populates parent/ancestors for back-navigation.
+    const childTree=(await f.host.request('paseo.descendants',{agentId:'paseo-subagent:a:sub-ag-2',serverId:SERVER})).result;
+    assert.equal(childTree.parent.agentId,'paseo-subagent:a:sub-ag-1');
+    assert.equal(childTree.ancestors[1].agentId,'a');
+
+    // 3. Opening via paseo.providerSubagent.open returns project + read-only summary with parent link.
+    const opened=(await f.host.request('paseo.providerSubagent.open',{sessionId:'paseo-subagent:a:sub-ag-1'})).result;
+    assert.equal(opened.project.id,'paseo:/fixture');
+    assert.equal(opened.session.id,'paseo-subagent:a:sub-ag-1');
+    assert.equal(opened.session.paseoProviderSubagent,true);
+    assert.equal(opened.session.paseoSubagentParentId,'a');
+    assert.equal(opened.session.readOnly,true);
+
+    // 4. sessions.sync and sessions.historyBefore project subagent timeline without mutations.
+    const synced=(await f.host.request('sessions.sync',{sessionId:'paseo-subagent:a:sub-ag-1'})).result;
+    assert.equal(synced.kind,'snapshot');
+    assert.equal(synced.value.session.paseoProviderSubagent,true);
+    assert.equal(synced.value.session.blocks[0].text,'Found 3 structural issues.');
+    assert.deepEqual(synced.value.session.historyWindow,{epoch:'sub-ep-1',before:2});
+
+    const older=(await f.host.request('sessions.historyBefore',{sessionId:'paseo-subagent:a:sub-ag-1',epoch:'sub-ep-1',before:2,limit:40})).result;
+    assert.equal(older.blocks[0].role,'user');
+    assert.equal(older.blocks[0].text,'Review article');
+    assert.equal(older.before,null);
+
+    // 5. view succeeds as no-op; send/configure/archiveIfIdle refuse mutations cleanly.
+    const viewed=(await f.host.request('commands.dispatch',{type:'view',sessionId:'paseo-subagent:a:sub-ag-1',commandId:'v1'})).result;
+    assert.equal(viewed.sessionId,'paseo-subagent:a:sub-ag-1');
+    await assert.rejects(f.host.request('commands.dispatch',{type:'send',sessionId:'paseo-subagent:a:sub-ag-1',commandId:'s1',text:'hi'}),/read-only/i);
+    const arch=(await f.host.request('paseo.archiveIfIdle',{sessionId:'paseo-subagent:a:sub-ag-1',projectId:'paseo:/fixture'})).result;
+    assert.equal(arch.archived,false);
+  }finally{f.close();}
+});

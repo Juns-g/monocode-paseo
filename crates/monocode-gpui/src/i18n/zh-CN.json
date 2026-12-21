@@ -2416,5 +2416,7 @@
   "Subagent": "子对话",
   "Jump to parent conversation": "跳至父对话",
   "Jump to parent: {title}": "跳至父对话：{title}",
-  "This command is not supported in this Paseo session.": "当前 Paseo 会话不支持该本地命令。"
+  "This command is not supported in this Paseo session.": "当前 Paseo 会话不支持该本地命令。",
+  "Resolve pending approval before steering.": "请先处理当前审批后再引导对话。",
+  "Provider subagent is read-only. Continue in the parent conversation.": "子 Agent 对话为只读视图，请在父对话中继续交流。"
 }

@@ -14,6 +14,14 @@ import {buildPaseoForkContext} from './fork.mjs';
 import {normalizePosixPath,validateWorktreeSpec,listProjectWorktrees,verifyExistingWorktreeCwd} from './worktrees.mjs';
 import {supportedRewindModes,extractUserMessageId,rewindPaseoAgent} from './rewind.mjs';
 import {queryDescendants} from './descendants.mjs';
+import {
+  parseProviderSubagentId,
+  formatProviderSubagentId,
+  buildProviderSubagentSummary,
+  providerSubagentSupportsList,
+  providerSubagentSupportsTimeline,
+  normalizeProviderSubagentRows,
+} from './provider-subagents.mjs';
 import {TimelineBreaker,isTimelineDisconnectError} from './timeline-breaker.mjs';
 import {remoteFsCapabilities,runRemoteWorkspaceCommand,runRemoteHostMethod} from './remote-fs.mjs';
 
@@ -264,6 +272,7 @@ export class PaseoHost {
     this.snapshotPath=options.persistDirectory===true?join(directory,'paseo-directory-snapshot.json'):null;this.snapshotSavedAt=0;this.snapshotTried=false;
     this.descendantRegistry=options.descendantRegistry??this.hostRegistry??null;
     this.descendantSummaryCache=new Map();
+    this.providerSubagents=new Map();
     this.serverId=options.expectedServerId??client.getLastServerInfoMessage()?.serverId??null;
     this.projectTimeline=projectTimeline;this.attempts=new Attempts(directory);
     this.statuses=new Map();this.entries=new Map();this.projects=new Map();this.histories=new Map();this.numbers=new Map();
@@ -632,7 +641,106 @@ export class PaseoHost {
     const entries=page.entries.slice(-1000);
     return {entries,page:{...page,hasOlder:Boolean(page.hasOlder||entries.length<page.entries.length)}};
   }
+  async resolveProviderSubagent(syntheticId,force=false){
+    const parsed=parseProviderSubagentId(syntheticId);
+    if(!parsed)throw Error('Invalid Paseo provider subagent id');
+    const parentEntry=await this.target(parsed.parentAgentId);
+    const cached=this.providerSubagents.get(syntheticId);
+    const fresh=cached&&!force&&cached.descriptor?.status!=='running'&&Date.now()-cached.fetchedAt<3000;
+    if(fresh)return {parentEntry,descriptor:cached.descriptor,parsed};
+    if(!providerSubagentSupportsList(this.client)){
+      if(cached)return {parentEntry,descriptor:cached.descriptor,parsed};
+      throw Error('Paseo host does not support provider subagents');
+    }
+    const listed=await this.client.listProviderSubagents(parsed.parentAgentId,{includeArchived:true});
+    this.identity();
+    if(listed?.error)throw Error(listed.error);
+    const now=Date.now();
+    let matched=null;
+    for(const descriptor of listed?.subagents??[]){
+      if(!descriptor?.id)continue;
+      const key=formatProviderSubagentId(parsed.parentAgentId,descriptor.id);
+      this.providerSubagents.set(key,{descriptor,parentAgentId:parsed.parentAgentId,subagentId:descriptor.id,fetchedAt:now});
+      if(descriptor.id===parsed.subagentId)matched=descriptor;
+    }
+    if(!matched&&cached)matched=cached.descriptor;
+    if(!matched)throw Error('Unknown Paseo provider subagent');
+    return {parentEntry,descriptor:matched,parsed};
+  }
+  async loadProviderSubagentHistory(syntheticId){
+    const {parentEntry,descriptor,parsed}=await this.resolveProviderSubagent(syntheticId,true);
+    let page=null;
+    let rows=[];
+    let unsupportedNotice=null;
+    if(providerSubagentSupportsTimeline(this.client)){
+      page=await this.client.fetchProviderSubagentTimeline(parsed.parentAgentId,parsed.subagentId,{
+        direction:'tail',
+        limit:this.isRemoteHost?REMOTE_HISTORY_TAIL:100,
+      });
+      this.identity();
+      if(page?.error)throw Error(page.error);
+      rows=normalizeProviderSubagentRows(page?.rows);
+    }else{
+      unsupportedNotice='Update the Paseo host to view subagent conversations.';
+    }
+    const effectiveDescriptor=page?.descriptor??descriptor;
+    this.providerSubagents.set(syntheticId,{
+      descriptor:effectiveDescriptor,
+      parentAgentId:parsed.parentAgentId,
+      subagentId:parsed.subagentId,
+      fetchedAt:Date.now(),
+    });
+    const s=buildProviderSubagentSummary({
+      parentEntry,
+      descriptor:effectiveDescriptor,
+      serverId:this.serverId,
+      projectId:parentEntry.projectId,
+      harnessName:harness,
+    });
+    const epoch=page?.epoch||'subagent';
+    const pseudoAgent={
+      status:effectiveDescriptor.status==='running'?'running':effectiveDescriptor.status==='failed'?'error':'idle',
+      activeTurn:effectiveDescriptor.status==='running'?{turnId:'subagent'}:null,
+      pendingPermissions:[],
+    };
+    const blocks=projectBlocks({epoch,agent:pseudoAgent},rows,()=>null,()=>null);
+    if(unsupportedNotice){
+      blocks.push({id:`provider-subagent-unsupported:${syntheticId}`,role:'error',text:unsupportedNotice});
+    }
+    const session={
+      id:syntheticId,
+      harness:s.harness,
+      providerSessionId:null,
+      model:s.model,
+      modelSettings:{},
+      runtimeMode:s.runtimeMode,
+      title:s.title,
+      cwd:s.cwd,
+      busy:s.status==='running',
+      readOnly:true,
+      paseoProviderSubagent:true,
+      paseoProviderSubagentId:parsed.subagentId,
+      paseoParentAgentId:parsed.parentAgentId,
+      blocks,
+      historyWindow:{epoch,before:page?.hasOlder&&rows.length?rows[0].seqStart:null},
+    };
+    let h=this.histories.get(syntheticId);
+    if(!h){
+      while(this.histories.size>=16){const [key,old]=this.histories.entries().next().value;old.subscription?.();old.subscription=null;this.histories.delete(key);}
+      h={dirty:true,entries:[],generation:0};this.histories.set(syntheticId,h);
+    }
+    this.histories.delete(syntheticId);this.histories.set(syntheticId,h);
+    const content={...s,session,runId:effectiveDescriptor.status==='running'?'subagent':undefined};
+    const signature=JSON.stringify(content);
+    if(signature!==h.signature){
+      if(h.snapshot)h.previous=h.snapshot;
+      h.snapshot={...content,revision:++this.revision};h.signature=signature;
+    }
+    h.entries=rows;h.page=page;h.dirty=false;
+    return h;
+  }
   async history(id){
+    if(parseProviderSubagentId(id))return this.loadProviderSubagentHistory(id);
     const minSeq=this.agentMutationSeq(id);
     while(true){
       const inflight=this.historyWork.get(id);
@@ -984,6 +1092,13 @@ export class PaseoHost {
   }
   async command(c){
     this.identity();if(c.type==='create')return this.create(c);
+    if(parseProviderSubagentId(c.sessionId)){
+      if(c.type==='view'){
+        if(!c.commandId||typeof c.commandId!=='string')throw Error('Missing command identity');
+        return {commandId:c.commandId,sessionId:c.sessionId,revision:this.revision};
+      }
+      throw Error('Provider subagent is read-only. Continue in the parent conversation.');
+    }
     const entry=await this.target(c.sessionId),agent=entry.agent,control=this.control(agent);
     // Viewing only clears non-permission attention. It is idempotent, not an
     // at-most-once send; do not grow or rewrite the durable command journal.
@@ -1118,6 +1233,20 @@ export class PaseoHost {
     if(method==='attachments.upload')return {result:this.attachments.upload(p)};
     if(method==='attachments.read')return {result:this.attachments.read(p)};
     if(method==='paseo.readImage')return {result:await this.readImage(p)};
+    if(method==='paseo.providerSubagent.open'){
+      const id=typeof p?.sessionId==='string'?p.sessionId:p?.agentId;
+      const {parentEntry,descriptor}=await this.resolveProviderSubagent(id,true);
+      const project=this.projects.get(parentEntry.projectId);
+      if(!project)throw Error('Unknown Paseo project');
+      const session=buildProviderSubagentSummary({
+        parentEntry,
+        descriptor,
+        serverId:this.serverId,
+        projectId:parentEntry.projectId,
+        harnessName:harness,
+      });
+      return {result:{project,session}};
+    }
     if(method==='paseo.descendants'){
       const registry=this.descendantRegistry??this.hostRegistry??null;
       return {result:await queryDescendants({
@@ -1287,7 +1416,23 @@ export class PaseoHost {
     if(method==='sessions.historyBefore') {
       if(!Number.isSafeInteger(p.before)||p.before<0)throw Error('Invalid history cursor');
       if(typeof p.epoch!=='string'||!p.epoch)throw Error('Invalid history epoch');
-      const limit=Math.min(this.isRemoteHost?REMOTE_HISTORY_BEFORE:100,Math.max(1,Number.isFinite(p.limit)?Math.trunc(p.limit):100)),entry=await this.target(p.sessionId),id=entry.agent.id;
+      const limit=Math.min(this.isRemoteHost?REMOTE_HISTORY_BEFORE:100,Math.max(1,Number.isFinite(p.limit)?Math.trunc(p.limit):100));
+      const parsedSubagent=parseProviderSubagentId(p.sessionId);
+      if(parsedSubagent){
+        if(!providerSubagentSupportsTimeline(this.client))throw Error('Update the Paseo host to view subagent conversations.');
+        const page=await this.client.fetchProviderSubagentTimeline(parsedSubagent.parentAgentId,parsedSubagent.subagentId,{
+          direction:'before',
+          cursor:{epoch:p.epoch,seq:p.before},
+          limit,
+        });
+        this.identity();
+        if(page?.error)throw Error(page.error);
+        if(page.epoch!==p.epoch||page.reset||page.staleCursor)throw Error('Paseo 历史已变化，请重新同步 (history changed)');
+        const rows=normalizeProviderSubagentRows(page.rows);
+        const blocks=projectBlocks({epoch:page.epoch,partial:true},rows,()=>null,()=>null);
+        return {result:{epoch:page.epoch,blocks,before:page.hasOlder&&rows.length?rows[0].seqStart:null}};
+      }
+      const entry=await this.target(p.sessionId),id=entry.agent.id;
       const updatedAt=entry.agent.updatedAt??null;
       const tripped=this.timelineBreaker.state(id,updatedAt,'before');
       if(tripped)throw Error(this.timelineBreaker.noticeText(tripped));
@@ -1311,6 +1456,21 @@ export class PaseoHost {
     if(method==='commands.dispatch')return {result:await this.command(p)};
     if(method==='sessions.update'||method==='paseo.archiveIfIdle'){
       const onlyIdle=method==='paseo.archiveIfIdle';
+      const parsedSubagent=parseProviderSubagentId(p.sessionId);
+      if(parsedSubagent){
+        if(onlyIdle)return {result:{archived:false,reason:'read_only'}};
+        const canArchive=p.archived===true
+          &&typeof this.client.archiveProviderSubagents==='function'
+          &&this.client.getLastServerInfoMessage()?.features?.providerSubagentArchive===true;
+        if(canArchive){
+          const res=await this.client.archiveProviderSubagents(parsedSubagent.parentAgentId,{subagentIds:[parsedSubagent.subagentId]});
+          this.identity();
+          if(res?.error)throw Error(res.error);
+          const {parentEntry,descriptor}=await this.resolveProviderSubagent(p.sessionId,true);
+          return {result:buildProviderSubagentSummary({parentEntry,descriptor,serverId:this.serverId,projectId:parentEntry.projectId,harnessName:harness})};
+        }
+        throw Error('Provider subagent is read-only. Continue in the parent conversation.');
+      }
       let e=await this.target(p.sessionId); // Revalidates identity and fetches live agent state.
       if(onlyIdle){
         if(e.agent.archivedAt)return {result:{archived:false,alreadyArchived:true}};

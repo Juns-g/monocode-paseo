@@ -796,6 +796,69 @@ pub(crate) fn ensure_remote_agent_session(
         }
     }
 
+    // Fast path for provider-native subagents (`paseo-subagent:<parent>:<subagent>`):
+    // open directly via Paseo's provider_subagents endpoint instead of scanning `sessions.list`.
+    if target_agent_id.starts_with("paseo-subagent:") {
+        let opened = connections.request(
+            &machine.id,
+            "paseo.providerSubagent.open",
+            json!({"sessionId": target_agent_id}),
+        )?;
+        let matched_project = opened
+            .get("project")
+            .filter(|v| v.is_object())
+            .ok_or("Missing Paseo provider subagent project")?
+            .clone();
+        let matched_session = opened
+            .get("session")
+            .filter(|v| v.is_object())
+            .ok_or("Missing Paseo provider subagent summary")?
+            .clone();
+        let (remote_project, summary) = {
+            let guard = store.lock().map_err(|_| "Store unavailable")?;
+            guard.ephemeral_remote_status(&machine.environment_id);
+            let remote_project =
+                guard.remember_remote_project(&machine.environment_id, &matched_project)?;
+            let summary = guard.register_remote_summary(&remote_project, &matched_session)?;
+            (remote_project, summary)
+        };
+        let raw_name = matched_project["name"].as_str().unwrap_or("Paseo");
+        let project_label = if target_server_id == local_server_id || host_label.trim().is_empty() {
+            Some(raw_name.to_owned())
+        } else {
+            Some(format!("{raw_name} · {host_label}"))
+        };
+        let icon_path = cache_project_icon(directory, &remote_project.key, &matched_project)
+            .ok()
+            .flatten();
+        let presentation = Some(json!({
+            "bucket": matched_session["paseoBucket"],
+            "enteredAt": matched_session["paseoStatusEnteredAt"],
+            "createdAt": matched_session["createdAt"],
+            "workspaceAnchor": false,
+            "paseoCwd": matched_session["cwd"],
+            "paseoArchiveParentAgentId": matched_session["paseoParentAgentId"],
+            "paseoSubagentParentId": matched_session["paseoSubagentParentId"],
+            "paseoSubagentParentServerId": matched_session["paseoSubagentParentServerId"],
+            "paseoAgentId": matched_session["id"],
+            "isSubagent": true,
+            "paseoProviderSubagent": true,
+        }));
+        let running = matched_session["status"].as_str() == Some("running");
+        return Ok(OpenedPaseoAgent {
+            session_id: summary.id,
+            summary,
+            running,
+            needs_input: false,
+            draft: false,
+            presentation,
+            project_key: remote_project.key,
+            project_label,
+            icon_path,
+            connected_host,
+        });
+    }
+
     // Slow path: locate the session's project on `machine` and register it into Store.
     let projects_val = connections.request(
         &machine.id,

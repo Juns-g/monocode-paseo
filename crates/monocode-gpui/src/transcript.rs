@@ -255,6 +255,8 @@ pub(crate) struct PaseoDescendantSnapshot {
     pub(crate) server_id: String,
     pub(crate) host_label: String,
     pub(crate) agent_id: String,
+    pub(crate) provider_subagent: bool,
+    pub(crate) tool_call_id: Option<String>,
     pub(crate) cwd: String,
     pub(crate) title: String,
     pub(crate) provider: String,

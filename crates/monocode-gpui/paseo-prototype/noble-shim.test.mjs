@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {sha256, hmac, x25519, chacha20poly1305} from './noble-shim.mjs';
+import {sha256, hmac, x25519, ed25519, chacha20poly1305} from './noble-shim.mjs';
 
 const hex = s => Uint8Array.from(Buffer.from(s.replace(/\s+/g, ''), 'hex'));
 const toHex = b => Buffer.from(b).toString('hex');
@@ -43,4 +43,19 @@ test('chacha20poly1305 matches RFC 8439 §2.8.2 and rejects tampering', () => {
   // Empty AAD round trip (the relay transport form).
   const plain = chacha20poly1305(key, nonce).encrypt(new Uint8Array([1, 2, 3]));
   assert.deepEqual(chacha20poly1305(key, nonce).decrypt(plain), new Uint8Array([1, 2, 3]));
+});
+
+test('ed25519 matches RFC 8032 §7.1 vector 1 and round-trips keygen/sign/verify', () => {
+  const secret = hex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60');
+  const expectedPub = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a';
+  const expectedSig = 'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b';
+  const pub = ed25519.getPublicKey(secret);
+  assert.equal(toHex(pub), expectedPub);
+  const sig = ed25519.sign(new Uint8Array(0), secret);
+  assert.equal(toHex(sig), expectedSig);
+  assert.equal(ed25519.verify(sig, new Uint8Array(0), pub), true);
+  const pair = ed25519.keygen();
+  assert.equal(pair.secretKey.length, 32);
+  assert.equal(pair.publicKey.length, 32);
+  assert.equal(ed25519.verify(ed25519.sign(new Uint8Array([1, 2, 3]), pair.secretKey), new Uint8Array([1, 2, 3]), pair.publicKey), true);
 });

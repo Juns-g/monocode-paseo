@@ -171,9 +171,15 @@ impl Conversation {
         if invert && self.busy && message.steer {
             self.follow_ups.requested = Some(message.id.clone());
         }
+        let was_empty = self.follow_ups.state.messages.is_empty();
+        if was_empty && !self.stopping && self.settings.usage_limit.is_none() {
+            // A stale `paused` flag left over from an earlier stop on an emptied queue
+            // must never freeze newly queued messages on a later normal turn.
+            self.follow_ups.state.paused = false;
+        }
         self.follow_ups.motion.insert(
             &message.id,
-            self.follow_ups.state.messages.is_empty(),
+            was_empty,
             !cx.reduce_motion(),
         );
         self.follow_ups.state.messages.push(message);
@@ -304,6 +310,9 @@ impl Conversation {
             .state
             .messages
             .retain(|message| message.id != id);
+        if self.follow_ups.state.messages.is_empty() {
+            self.follow_ups.state.paused = false;
+        }
         if before != self.follow_ups.state.messages.len() {
             self.save_follow_ups(cx);
         }
@@ -379,7 +388,7 @@ impl Conversation {
             || self.preparing_worktree
             || (self.follow_ups.state.paused && self.follow_ups.requested.is_none())
             || self.follow_ups.sending.is_some()
-            || self.follow_ups.resuming
+            || (self.follow_ups.resuming && self.follow_ups.requested.is_none())
             || self.follow_ups.persisted < self.follow_ups.state.revision
         {
             return;
@@ -518,22 +527,23 @@ impl Conversation {
             self.defer_history_action(|this, cx| this.resume_queue(cx), cx);
             return;
         }
-        if self.busy || !self.follow_ups.state.paused || self.follow_ups.state.messages.is_empty() {
+        if !self.follow_ups.state.paused || self.follow_ups.state.messages.is_empty() {
             return;
         }
-        // Resume the interrupted provider turn before releasing its outbox,
-        // matching App.tsx's queueStatus = "resuming" continuation.
-        self.follow_ups.resuming = true;
-        self.launch_prompt("Continue from where you left off.".into(), cx);
-        if !self.busy {
-            self.follow_ups.resuming = false;
+        // Unpause and deliver queued user messages directly instead of injecting
+        // a synthetic "Continue from where you left off." turn ahead of them.
+        self.follow_ups.resuming = false;
+        self.follow_ups.state.paused = false;
+        for message in &mut self.follow_ups.state.messages {
+            message.error = None;
         }
-        cx.notify();
+        self.save_follow_ups(cx);
     }
     /// The queued row's Steer button. Paseo steers text only: a message with
     /// attachments says so and still goes out when the turn ends.
     pub(super) fn steer_queued(&mut self, id: &str, cx: &mut Context<Self>) {
         let paseo_busy = self.paseo_follow_ups() && self.busy;
+        let needs_approval = paseo_busy && self.needs_approval();
         let Some(message) = self
             .follow_ups
             .state
@@ -548,9 +558,14 @@ impl Conversation {
         }
         if paseo_busy && !message.attachments.is_empty() {
             message.error = Some("Paseo steering supports text only.".into());
+        } else if needs_approval {
+            message.error = Some("Resolve pending approval before steering.".into());
         } else {
             message.steer = true;
             message.error = None;
+            if !self.busy {
+                self.follow_ups.resuming = false;
+            }
             self.follow_ups.requested = Some(id.to_owned());
         }
         self.save_follow_ups(cx);
@@ -572,6 +587,7 @@ impl Conversation {
             return;
         }
         self.stop_if_busy(cx);
+        self.follow_ups.resuming = false;
         let mut message = self.follow_ups.state.messages.remove(index);
         message.steer = false;
         message.error = None;
@@ -744,6 +760,9 @@ impl Conversation {
                             .child(queue_button("queue-remove", "Remove queued message", "trash").opacity(if sending { 0.4 } else { 1. }).on_click(cx.listener(move |this, _, _, cx| {
                                 if !sending {
                                     this.follow_ups.state.messages.retain(|m| m.id != remove);
+                                    if this.follow_ups.state.messages.is_empty() {
+                                        this.follow_ups.state.paused = false;
+                                    }
                                     this.follow_ups.continuations.retain(|id| id != &remove);
                                     if this.follow_ups.requested.as_ref() == Some(&remove) { this.follow_ups.requested = this.follow_ups.continuations.front().cloned(); }
                                     this.save_follow_ups(cx);
@@ -1483,6 +1502,119 @@ mod tests {
                     [std::path::PathBuf::from("/tmp/new-file.txt")]
                 );
                 assert!(view.follow_ups.state.draft.is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn resume_queue_delivers_queued_message_directly_without_continue_prompt(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.cwd = "remote://test-host/project".into();
+                view.busy = true;
+                view.enqueue_follow_up("My real follow-up".into(), None, cx);
+                view.busy = false;
+                view.follow_ups.state.paused = true;
+                view.follow_ups.state.messages[0].error = Some("Old failure".into());
+                view.follow_ups.persisted = view.follow_ups.state.revision;
+                view.resume_queue(cx);
+                assert!(!view.follow_ups.state.paused);
+                assert!(!view.follow_ups.resuming);
+                assert!(view.follow_ups.state.messages[0].error.is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(
+                    view.transcript
+                        .read(cx)
+                        .find_matching_rows("Continue from where you left off.", true)
+                        .len(),
+                    0,
+                    "resuming a paused queue must not inject a synthetic Continue turn"
+                );
+                assert_eq!(
+                    view.transcript
+                        .read(cx)
+                        .find_matching_rows("My real follow-up", true)
+                        .len(),
+                    1,
+                    "resuming a paused queue must send the user's queued message directly"
+                );
+                view.stop_if_busy(cx);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn explicit_steer_is_not_swallowed_while_resuming(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let (controls, received) = std::sync::mpsc::channel();
+        window
+            .update(cx, |view, _, cx| {
+                view.busy = true;
+                view.controls = Some(controls);
+                view.follow_ups.ready = true;
+                view.enqueue_follow_up("Steer past resuming".into(), None, cx);
+                view.follow_ups.state.paused = true;
+                view.follow_ups.resuming = true;
+                let id = view.follow_ups.state.messages[0].id.clone();
+                view.steer_queued(&id, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let control = received
+            .try_recv()
+            .expect("explicit steer must dispatch even while resuming");
+        let Decision::Steer(message) = control.decision else {
+            panic!("expected steering");
+        };
+        assert_eq!(message.text, "Steer past resuming");
+    }
+
+    #[gpui::test]
+    fn queue_clears_paused_when_emptied_and_auto_advances_next_turn(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.cwd = "remote://test-host/project".into();
+                view.busy = true;
+                view.enqueue_follow_up("First queued".into(), None, cx);
+                let first_id = view.follow_ups.state.messages[0].id.clone();
+                view.follow_ups.state.paused = true;
+                // Delivering the only queued message empties the queue and must clear `paused`.
+                view.follow_up_delivered(&first_id, cx);
+                assert!(view.follow_ups.state.messages.is_empty());
+                assert!(!view.follow_ups.state.paused);
+
+                // Even if an older DB left `paused = true` on an empty queue, queueing a fresh
+                // message during a live turn clears `paused` so it auto-sends once the turn ends.
+                view.follow_ups.state.paused = true;
+                view.enqueue_follow_up("Auto advance next".into(), None, cx);
+                assert!(!view.follow_ups.state.paused);
+                view.follow_ups.persisted = view.follow_ups.state.revision;
+                view.busy = false;
+                view.pump_follow_ups(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(
+                    view.transcript
+                        .read(cx)
+                        .find_matching_rows("Auto advance next", true)
+                        .len(),
+                    1,
+                    "newly queued message must auto-send when a normal turn finishes"
+                );
+                view.stop_if_busy(cx);
             })
             .unwrap();
     }

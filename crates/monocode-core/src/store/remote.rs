@@ -528,10 +528,14 @@ impl Store {
         sessions.retain(|id, remote| {
             let keep = remote.project.environment_id != project.environment_id
                 || remote.project.project_id != project.project_id
-                || remote
-                    .session_id
-                    .as_ref()
-                    .is_none_or(|id| live_host_ids.contains(id))
+                || remote.session_id.as_ref().is_none_or(|id| {
+                    live_host_ids.contains(id)
+                        || (id.starts_with("paseo-subagent:")
+                            && remote
+                                .parent_session_id
+                                .as_deref()
+                                .is_some_and(|parent| live_host_ids.contains(parent)))
+                })
                 || !remote.outbox.is_empty()
                 || !remote.uploads.is_empty()
                 || remote.rejected.is_some();

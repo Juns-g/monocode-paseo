@@ -8,11 +8,14 @@ import {createHostChannelTransport} from 'paseo-source/packages/client/src/hosts
 import {CLIENT_CAPS} from 'paseo-source/packages/protocol/src/client-capabilities.ts';
 import {DEFAULT_CLIENT_CAPABILITIES} from 'paseo-source/packages/client/src/connection/index.ts';
 import {isUnixOwnerEndpoint} from 'paseo-source/packages/server/src/server/owner-ipc.ts';
-import {createHostClient,createHostTransportFactory} from 'paseo-source/packages/client/src/node/index.ts';
+import {createHostClient,createHostTransportFactory,createFileDeviceKeyStore} from 'paseo-source/packages/client/src/node/index.ts';
 import {HttpsProxyAgent} from 'paseo-source/node_modules/https-proxy-agent/dist/index.js';
 
 export const PASEO_CLIENT_CAPABILITIES = {
   ...Object.fromEntries(Object.keys(DEFAULT_CLIENT_CAPABILITIES).map(key=>[key,false])),
+  [CLIENT_CAPS.agentActiveTurnBehaviors]:true,
+  [CLIENT_CAPS.helloRejection]:true,
+  [CLIENT_CAPS.evolvableHelloRejection]:true,
   [CLIENT_CAPS.ownedSubscriptions]:true,
   [CLIENT_CAPS.allProviders]:true,
   [CLIENT_CAPS.explicitEventSubscriptions]:true,
@@ -20,6 +23,9 @@ export const PASEO_CLIENT_CAPABILITIES = {
   [CLIENT_CAPS.reasoningMergeEnum]:true,
   [CLIENT_CAPS.timelineNotifications]:true,
   [CLIENT_CAPS.timelineReplacementInvalidation]:true,
+  [CLIENT_CAPS.providerSubagents]:true,
+  [CLIENT_CAPS.projectedSubagentTimeline]:true,
+  [CLIENT_CAPS.providerSubagentArchive]:true,
 };
 // Plugin rows (next-input placeholders) only for the primary host; the legacy bridge would render them as unsupported messages.
 export const HOST_CLIENT_CAPABILITIES={...PASEO_CLIENT_CAPABILITIES,[CLIENT_CAPS.pluginTimelineItems]:true};
@@ -54,9 +60,11 @@ export function proxyAgentFor(address){
 // Direct remote host link (relay offer / ws / ssh target) owned by this sidecar; reconnects with backoff on its own.
 export function createDirectHostClient({connection}){
   return createHostClient(connection,{
-    clientId:`monocode-paseo-direct-${randomUUID()}`,clientType:'cli',appVersion:'0.2.6',
+    clientId:`monocode-paseo-direct-${randomUUID()}`,clientType:'cli',appVersion:'0.2.14',
     reconnect:{enabled:true,baseDelayMs:1000,maxDelayMs:30000},connectTimeoutMs:15000,
-    capabilities:PASEO_CLIENT_CAPABILITIES,logger:SILENT_LOGGER,webSocketAgent:proxyAgentFor,
+    capabilities:PASEO_CLIENT_CAPABILITIES,
+    deviceKeyStore:createFileDeviceKeyStore({paseoHome:paseoHome()}),
+    logger:SILENT_LOGGER,webSocketAgent:proxyAgentFor,
   });
 }
 function localTarget(){

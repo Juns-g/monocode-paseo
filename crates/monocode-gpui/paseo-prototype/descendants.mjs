@@ -6,6 +6,15 @@
 // summaries fetched from tail timelines.
 import {basename} from 'node:path';
 import {isTimelineAnsweredError} from './timeline-breaker.mjs';
+import {
+  formatProviderSubagentId,
+  parseProviderSubagentId,
+  mapProviderSubagentStatus,
+  providerSubagentTitle,
+  providerSubagentSupportsList,
+  providerSubagentSupportsTimeline,
+  normalizeProviderSubagentRows,
+} from './provider-subagents.mjs';
 
 const MAX_TREE_DEPTH = 8;
 const MAX_TREE_NODES = 64;
@@ -149,6 +158,13 @@ function agentKey(serverId, agentId) {
 // True only when the child's own labels name this exact parent on this exact
 // host; a match by bare id, `collab.by`, `parent_agent` or workspace anchor is not.
 export function labeledChildOf(node, parentServerId, parentAgentId) {
+  if (node.providerSubagent) {
+    if (!parentAgentId || !parentServerId || node.serverId !== parentServerId) return false;
+    const expectedParent = node.descriptor?.parentSubagentId
+      ? formatProviderSubagentId(node.parentAgentId, node.descriptor.parentSubagentId)
+      : node.parentAgentId;
+    return expectedParent === parentAgentId;
+  }
   const labels = node.entry?.agent?.labels ?? {};
   return Boolean(parentAgentId && parentServerId)
     && labels['paseo.parent-agent-id'] === parentAgentId
@@ -375,6 +391,129 @@ export async function queryDescendants({
     kids.push(node);
   }
 
+  // Merge provider-native subagents (Antigravity invoke_subagent, Claude Agent,
+  // Codex collab, OpenCode subagents) for the queried root conversation so they
+  // surface in the sidebar child rail, transcript cards, and subagent drawer.
+  const parsedRootSubagent = parseProviderSubagentId(rootAgentId);
+  const providerParentId = parsedRootSubagent ? parsedRootSubagent.parentAgentId : rootAgentId;
+  const rootHostEntry = hosts.find(h => h.serverId === rootServerId) ?? null;
+  if (rootHostEntry?.host?.connected && providerSubagentSupportsList(rootHostEntry.host.client)) {
+    let parentEntry = rootHostEntry.host.entries.get(providerParentId) ?? null;
+    if (!parentEntry && typeof rootHostEntry.host.target === 'function') {
+      try {
+        parentEntry = await withTimeout(
+          rootHostEntry.host.target(providerParentId),
+          SUMMARY_TIMEOUT_MS,
+          `provider subagent parent ${providerParentId}`,
+        );
+        if (parentEntry && !indexByKey.has(agentKey(rootServerId, providerParentId))) {
+          const a = parentEntry.agent;
+          const pKey = agentKey(rootServerId, a.id);
+          const cwd = a.cwd || parentEntry.project?.checkout?.cwd || '';
+          const pNode = {
+            key: pKey,
+            serverId: rootServerId,
+            hostLabel: rootHostEntry.label,
+            isRemote: rootHostEntry.isRemote,
+            host: rootHostEntry.host,
+            entry: parentEntry,
+            agentId: a.id,
+            title: readableTitle(parentEntry),
+            cwd,
+            repoName: extractRepoName(cwd, parentEntry.project?.projectName),
+            branch: parentEntry.project?.checkout?.currentBranch ?? null,
+            provider: a.provider || '',
+            model: a.model || '',
+            status: deriveNodeStatus(parentEntry),
+            needsInput: Boolean(a.pendingPermissions?.length),
+            archived: Boolean(a.archivedAt),
+            createdAt: stamp(a.createdAt),
+            updatedAt: stamp(a.updatedAt),
+            summary: null,
+            summaryKind: null,
+          };
+          indexByKey.set(pKey, pNode);
+          const list = indexByAgentId.get(a.id) ?? [];
+          list.push(pKey);
+          indexByAgentId.set(a.id, list);
+        }
+      } catch {
+        parentEntry = null;
+      }
+    }
+    if (parentEntry) {
+      try {
+        const listed = await withTimeout(
+          rootHostEntry.host.client.listProviderSubagents(providerParentId, {includeArchived: true}),
+          SUMMARY_TIMEOUT_MS,
+          `provider_subagents ${providerParentId}`,
+        );
+        const subagents = Array.isArray(listed?.subagents) ? listed.subagents : [];
+        const syntheticBySubId = new Map();
+        const now = Date.now();
+        for (const d of subagents) {
+          if (!d?.id) continue;
+          const syntheticId = formatProviderSubagentId(providerParentId, d.id);
+          const key = agentKey(rootServerId, syntheticId);
+          rootHostEntry.host.providerSubagents?.set(syntheticId, {
+            descriptor: d,
+            parentAgentId: providerParentId,
+            subagentId: d.id,
+            fetchedAt: now,
+          });
+          if (indexByKey.has(key)) continue;
+          const cwd = nonEmpty(d.cwd) || parentEntry.agent.cwd || parentEntry.project?.checkout?.cwd || '';
+          const fallbackSummary = nonEmpty(d.subtitle) || nonEmpty(d.description) || null;
+          const node = {
+            key,
+            serverId: rootServerId,
+            hostLabel: rootHostEntry.label,
+            isRemote: rootHostEntry.isRemote,
+            host: rootHostEntry.host,
+            entry: parentEntry,
+            agentId: syntheticId,
+            providerSubagent: true,
+            providerSubagentId: d.id,
+            parentAgentId: providerParentId,
+            toolCallId: nonEmpty(d.toolCallId),
+            descriptor: d,
+            title: providerSubagentTitle(d),
+            cwd,
+            repoName: extractRepoName(cwd, parentEntry.project?.projectName),
+            branch: parentEntry.project?.checkout?.currentBranch ?? null,
+            provider: nonEmpty(d.provider) || parentEntry.agent.provider || '',
+            model: '',
+            status: mapProviderSubagentStatus(d),
+            needsInput: false,
+            archived: Boolean(d.archivedAt),
+            createdAt: stamp(d.createdAt),
+            updatedAt: stamp(d.updatedAt),
+            summary: fallbackSummary,
+            summaryKind: null,
+          };
+          indexByKey.set(key, node);
+          syntheticBySubId.set(d.id, node);
+        }
+        const parentAgentKey = agentKey(rootServerId, providerParentId);
+        for (const node of syntheticBySubId.values()) {
+          const nestedParent = nonEmpty(node.descriptor?.parentSubagentId);
+          const nestedNode = nestedParent ? syntheticBySubId.get(nestedParent) : null;
+          const pKey = nestedNode && nestedNode.key !== node.key ? nestedNode.key : parentAgentKey;
+          if (!indexByKey.has(pKey)) continue;
+          parentOf.set(node.key, pKey);
+          let kids = childrenOf.get(pKey);
+          if (!kids) {
+            kids = [];
+            childrenOf.set(pKey, kids);
+          }
+          kids.push(node);
+        }
+      } catch {
+        // Older daemons (<0.22.0) or providers without subagent support degrade cleanly.
+      }
+    }
+  }
+
   const rootKey = agentKey(rootServerId, rootAgentId);
   const rootNode = indexByKey.get(rootKey) ?? null;
 
@@ -445,7 +584,7 @@ export async function queryDescendants({
         node.summaryKind = cached.summaryKind;
         continue;
       }
-      if (node.entry.agent.pendingPermissions?.length) {
+      if (!node.providerSubagent && node.entry.agent.pendingPermissions?.length) {
         const s = summarizeTailEntries([], node.entry.agent);
         node.summary = s.summary;
         node.summaryKind = s.summaryKind;
@@ -470,7 +609,53 @@ export async function queryDescendants({
     const workers = Array.from({length: Math.min(SUMMARY_CONCURRENCY, toFetch.length)}, async () => {
       while (cursorIdx < toFetch.length) {
         const node = toFetch[cursorIdx++];
-        if (!node.host.connected || typeof node.host.client?.fetchAgentTimeline !== 'function') continue;
+        if (!node.host.connected) continue;
+        if (node.providerSubagent) {
+          if (!providerSubagentSupportsTimeline(node.host.client)) continue;
+          const requestSeq = ++summaryRequestSeq;
+          latestSummaryRequest.set(node.key, requestSeq);
+          const settleLatest = () => latestSummaryRequest.get(node.key) === requestSeq && latestSummaryRequest.delete(node.key);
+          try {
+            const page = await withTimeout(
+              Promise.resolve().then(() =>
+                node.host.client.fetchProviderSubagentTimeline(node.parentAgentId, node.providerSubagentId, {
+                  direction: 'tail',
+                  limit: 12,
+                }),
+              ),
+              SUMMARY_TIMEOUT_MS,
+              `provider_subagent timeline ${node.providerSubagentId}`,
+            );
+            const rows = normalizeProviderSubagentRows(page?.rows);
+            const pseudoAgent = {
+              status: node.status === 'running' ? 'running' : node.status === 'error' ? 'error' : 'idle',
+              activeTurn: node.status === 'running' ? {turnId: 'subagent'} : null,
+            };
+            const result = summarizeTailEntries(rows, pseudoAgent);
+            const fallbackSummary = nonEmpty(node.descriptor?.subtitle) || nonEmpty(node.descriptor?.description) || null;
+            node.summary = result.summary ?? fallbackSummary;
+            node.summaryKind = result.summary ? result.summaryKind : null;
+            if (!settleLatest()) continue;
+            summaryCache.delete(node.key);
+            summaryCache.set(node.key, {
+              updatedAt: node.updatedAt,
+              status: node.status,
+              summary: node.summary,
+              summaryKind: node.summaryKind,
+              fetchedAt: Date.now(),
+            });
+            while (summaryCache.size > SUMMARY_CACHE_MAX) summaryCache.delete(summaryCache.keys().next().value);
+          } catch {
+            settleLatest();
+            const fallback = summaryCache.get(node.key);
+            if (fallback?.summary) {
+              node.summary = fallback.summary;
+              node.summaryKind = fallback.summaryKind ?? null;
+            }
+          }
+          continue;
+        }
+        if (typeof node.host.client?.fetchAgentTimeline !== 'function') continue;
         const updatedAt = node.entry?.agent?.updatedAt ?? null;
         if (node.host.isTimelineTripped?.(node.agentId, updatedAt, 'summary')) continue;
         const attemptEpoch = node.host.beginTimelineAttempt?.(node.agentId) ?? null;
@@ -538,6 +723,9 @@ export async function queryDescendants({
 
   const serialize = (branch, parentServerId, parentAgentId) => branch.map(({node, children}) => ({
     labeledChild: labeledChildOf(node, parentServerId, parentAgentId),
+    providerSubagent: Boolean(node.providerSubagent),
+    providerSubagentId: node.providerSubagentId ?? null,
+    toolCallId: node.toolCallId ?? null,
     serverId: node.serverId,
     hostLabel: node.hostLabel,
     isRemote: node.isRemote,

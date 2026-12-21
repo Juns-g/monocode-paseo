@@ -62,6 +62,9 @@ pub(super) struct DescendantRef {
 pub(super) struct DescendantNode {
     /// The child's own labels name its parent and that parent's host exactly.
     pub(super) labeled_child: bool,
+    /// Provider-native subagent (Antigravity invoke_subagent, Claude Agent, Codex collab, etc.).
+    pub(super) provider_subagent: bool,
+    pub(super) tool_call_id: Option<String>,
     pub(super) server_id: String,
     pub(super) host_label: String,
     pub(super) is_remote: bool,
@@ -302,7 +305,7 @@ fn finished_subagents(nodes: &[DescendantNode]) -> Vec<ArchiveSubagentTarget> {
             let has_active_children = visit(&node.children, seen, targets);
             has_active |= !node.archived || has_active_children;
             if matches!(node.status.as_str(), "done" | "idle")
-                && !node.archived && !node.needs_input && !has_active_children
+                && !node.archived && !node.provider_subagent && !node.needs_input && !has_active_children
                 && seen.insert((&node.server_id, &node.agent_id))
             {
                 targets.push(ArchiveSubagentTarget {
@@ -417,6 +420,8 @@ fn descendant_snapshots(nodes: &[DescendantNode]) -> HashMap<String, PaseoDescen
                 server_id: node.server_id.clone(),
                 host_label: node.host_label.clone(),
                 agent_id: node.agent_id.clone(),
+                provider_subagent: node.provider_subagent,
+                tool_call_id: node.tool_call_id.clone(),
                 cwd: node.cwd.clone(),
                 title: node.title.clone(),
                 provider: node.provider.clone(),
@@ -498,8 +503,9 @@ impl Conversation {
         .detach();
     }
 
-    /// Unarchived direct children on other hosts whose labels name this parent and
-    /// its host exactly, once per host and agent.
+    /// Unarchived direct children that are not already in the same-host session list:
+    /// cross-host labeled children plus provider-native subagents (e.g. Antigravity
+    /// `invoke_subagent`) shown directly under their parent in the sidebar rail.
     pub(crate) fn cross_host_children(&self) -> Vec<CrossHostChild> {
         let Some(tree) = &self.remote_state.descendants.tree else {
             return Vec::new();
@@ -509,26 +515,37 @@ impl Conversation {
             .iter()
             .filter(|node| {
                 !node.archived
-                    && node.labeled_child
                     && !tree.root.server_id.is_empty()
-                    && node.server_id != tree.root.server_id
+                    && ((node.labeled_child && node.server_id != tree.root.server_id)
+                        || node.provider_subagent)
                     && seen.insert((node.server_id.clone(), node.agent_id.clone()))
             })
-            .map(|node| CrossHostChild {
-                target: OpenPaseoAgent {
-                    server_id: node.server_id.clone(),
-                    host_label: node.host_label.clone(),
-                    agent_id: node.agent_id.clone(),
-                    cwd: node.cwd.clone(),
-                    title: node.title.clone(),
-                    open_in_split: false,
-                },
-                provider: node.provider.clone(),
-                status: node.status.clone(),
-                needs_input: node.needs_input,
-                updated_at: node.updated_at,
-                host: short_host_label(&node.host_label),
-                project: node.repo_name.clone(),
+            .map(|node| {
+                let same_host = node.server_id == tree.root.server_id;
+                CrossHostChild {
+                    target: OpenPaseoAgent {
+                        server_id: node.server_id.clone(),
+                        host_label: node.host_label.clone(),
+                        agent_id: node.agent_id.clone(),
+                        cwd: node.cwd.clone(),
+                        title: node.title.clone(),
+                        open_in_split: false,
+                    },
+                    provider: node.provider.clone(),
+                    status: node.status.clone(),
+                    needs_input: node.needs_input,
+                    updated_at: node.updated_at,
+                    host: if same_host {
+                        String::new()
+                    } else {
+                        short_host_label(&node.host_label)
+                    },
+                    project: if same_host {
+                        String::new()
+                    } else {
+                        node.repo_name.clone()
+                    },
+                }
             })
             .collect()
     }
@@ -777,7 +794,9 @@ impl Conversation {
         let dot = agent_status_color(&node.status, node.needs_input, node.archived);
         let age = format_relative_age(node.updated_at);
         let summary = node.summary.as_ref().filter(|s| !s.trim().is_empty());
-        let archivable = !node.archived && matches!(node.status.as_str(), "done" | "idle");
+        let archivable = !node.archived
+            && !node.provider_subagent
+            && matches!(node.status.as_str(), "done" | "idle");
         let breadcrumbs = compact.then(|| {
             flat.parent_path.iter().filter(|title| !title.is_empty()).copied().collect::<Vec<_>>().join(" › ")
         }).filter(|path| !path.is_empty());
@@ -797,7 +816,11 @@ impl Conversation {
             .child(div().min_w_0().text_size(px(12.5)).line_height(px(16.))
                 .font_weight(gpui::FontWeight::MEDIUM).text_color(content(if node.archived { 0.55 } else { 0.86 }))
                 .child(title_text))
-            .when(!node.host_label.is_empty() && (node.server_id != tree.root.server_id || node.is_remote), |d| {
+            .when(
+                !node.host_label.is_empty()
+                    && (node.server_id != tree.root.server_id
+                        || (node.is_remote && !node.provider_subagent)),
+                |d| {
                 d.child(lineage_tag(short_host_label(&node.host_label)))
             })
             .when(show_repo, |d| d.child(lineage_tag(short_host_label(&node.repo_name))))
@@ -1071,5 +1094,48 @@ mod tests {
         assert_eq!(descendant_summary(&tree.counts).1, "1 running");
         let archived = DescendantCounts { total: 2, archived: 2, ..Default::default() };
         assert_eq!(descendant_summary(&archived).1, "all archived");
+    }
+
+    #[test]
+    fn provider_subagents_skip_agent_archive_and_preserve_tool_call_id() {
+        let tree = parse_tree(json!({
+            "root": {"serverId": "ai", "agentId": "parent", "hostLabel": "Devbox AI"},
+            "children": [
+                {
+                    "labeledChild": true,
+                    "providerSubagent": true,
+                    "toolCallId": "tc-1",
+                    "serverId": "ai",
+                    "hostLabel": "Devbox AI",
+                    "isRemote": true,
+                    "agentId": "paseo-subagent:parent:sub-1",
+                    "title": "Code Reviewer",
+                    "status": "done",
+                    "archived": false
+                },
+                {
+                    "labeledChild": true,
+                    "providerSubagent": false,
+                    "serverId": "ai",
+                    "agentId": "real-child",
+                    "title": "Real Child",
+                    "status": "done",
+                    "archived": false
+                }
+            ],
+            "counts": {"total": 2, "active": 2, "done": 2}
+        }))
+        .unwrap();
+        assert_eq!(
+            finished_subagents(&tree.children),
+            [ArchiveSubagentTarget {
+                server_id: Some("ai".into()),
+                agent_id: "real-child".into(),
+            }]
+        );
+        let snaps = descendant_snapshots(&tree.children);
+        let sub = &snaps["paseo-subagent:parent:sub-1"];
+        assert!(sub.provider_subagent);
+        assert_eq!(sub.tool_call_id.as_deref(), Some("tc-1"));
     }
 }

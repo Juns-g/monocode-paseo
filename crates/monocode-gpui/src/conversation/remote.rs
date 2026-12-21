@@ -25,6 +25,7 @@ pub(super) struct State {
     pub(super) first_content_trace: Option<std::time::Instant>,
     pub(super) pending: bool,
     pub(super) online: bool,
+    pub(super) provider_subagent: bool,
     /// A send rejected only because a turn is running; not a remote command.
     send_blocked_notice: bool,
     pub(super) unbound: bool,
@@ -906,16 +907,26 @@ impl Conversation {
                         if initial && std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
                             this.remote_state.first_content_trace = Some(started);
                         }
-                        if let Some(state) = follow_ups
+                        if let Some(mut state) = follow_ups
                             && (state.revision > this.follow_ups.state.revision
                                 || (initial
                                     && this.follow_ups.persisted == 0
                                     && state.revision >= this.follow_ups.state.revision))
                         {
+                            if state.messages.is_empty() {
+                                state.paused = false;
+                            }
                             this.follow_ups.persisted = state.revision;
                             this.follow_ups.state = state;
                         }
                         this.remote_state.unbound = remote.session_id.is_none();
+                        this.remote_state.provider_subagent = remote
+                            .session_id
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with("paseo-subagent:"))
+                            || snapshot
+                                .as_ref()
+                                .is_some_and(|s| s["session"]["paseoProviderSubagent"] == true);
                         if let Some(choices) = workspace_choices {
                             this.remote_state.workspace_choices = choices;
                         }
@@ -1155,6 +1166,10 @@ impl Conversation {
                     )
                     .to_owned(),
             )
+        } else if self.remote_state.provider_subagent {
+            Some(crate::i18n::t(
+                "Provider subagent is read-only. Continue in the parent conversation.",
+            ))
         } else if self.remote_state.rewinding {
             Some(crate::i18n::t(
                 "Wait for Paseo rewind to finish before sending a message.",
@@ -1362,6 +1377,7 @@ impl Conversation {
     }
     pub(super) fn can_paseo_rewind(&self) -> bool {
         self.paseo_controls()
+            && !self.remote_state.provider_subagent
             && self.remote_state.capabilities.contains("paseo.rewind")
             && !self.remote_state.rewind_modes.is_empty()
             && !self.remote_state.unbound
