@@ -1,11 +1,17 @@
 //! Native port of `src/shared/ui/ImageLightbox.tsx`.
+use crate::popover::{Anchor, Menu, MenuAction, MenuEvent, menu_popover};
 use crate::theme::{black, icon, white};
 use gpui::{
     App, Bounds, BoxShadow, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Image,
     ImageFormat, ImgResourceLoader, KeyBinding, MouseButton, Pixels, Point, RenderImage, Role,
-    SharedString, Size, Window, actions, canvas, div, img, point, prelude::*, px, size,
+    SharedString, Size, Subscription, Task, Window, actions, canvas, div, img, point, prelude::*,
+    px, size,
 };
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Source {
@@ -38,6 +44,7 @@ pub(crate) fn bind(cx: &mut App) {
             KeyBinding::new(&format!("{modifier}-="), ZoomIn, Some("ImageLightbox")),
             KeyBinding::new(&format!("{modifier}--"), ZoomOut, Some("ImageLightbox")),
             KeyBinding::new(&format!("{modifier}-0"), ResetZoom, Some("ImageLightbox")),
+            KeyBinding::new(&format!("{modifier}-c"), crate::input::Copy, Some("ImageLightbox")),
         ]);
     }
     cx.bind_keys([KeyBinding::new("escape", Close, Some("ImageLightbox"))]);
@@ -106,7 +113,11 @@ pub(crate) struct ImageLightbox {
     source: Source,
     alt: SharedString,
     image: Option<Arc<RenderImage>>,
+    raw_image: Option<Arc<Image>>,
     failed: bool,
+    copied: bool,
+    copied_timer: Option<Task<()>>,
+    menu: Option<(Point<Pixels>, Entity<Menu>, Subscription)>,
     focus: FocusHandle,
     restore: Option<FocusHandle>,
     viewport: Size<Pixels>,
@@ -128,15 +139,18 @@ impl ImageLightbox {
             let renderer = cx.svg_renderer();
             let work = cx.background_executor().spawn(async move {
                 let bytes = monocode_core::composer::decode_image_data(&data).ok()?;
-                Image::from_bytes(format, bytes)
-                    .to_image_data(renderer)
-                    .ok()
+                let raw = Arc::new(Image::from_bytes(format, bytes));
+                let rendered = raw.to_image_data(renderer).ok()?;
+                Some((raw, rendered))
             });
             cx.spawn(async move |this, cx| {
-                let image = work.await;
+                let loaded = work.await;
                 let _ = this.update(cx, |this, cx| {
-                    this.failed = image.is_none();
-                    this.image = image;
+                    this.failed = loaded.is_none();
+                    if let Some((raw, rendered)) = loaded {
+                        this.raw_image = Some(raw);
+                        this.image = Some(rendered);
+                    }
                     cx.notify();
                 });
             })
@@ -159,15 +173,18 @@ impl ImageLightbox {
                 )
                 .ok()?;
                 let format = ImageFormat::from_mime_type(&mime).unwrap_or(ImageFormat::Png);
-                Image::from_bytes(format, bytes)
-                    .to_image_data(renderer)
-                    .ok()
+                let raw = Arc::new(Image::from_bytes(format, bytes));
+                let rendered = raw.to_image_data(renderer).ok()?;
+                Some((raw, rendered))
             });
             cx.spawn(async move |this, cx| {
-                let image = work.await;
+                let loaded = work.await;
                 let _ = this.update(cx, |this, cx| {
-                    this.failed = image.is_none();
-                    this.image = image;
+                    this.failed = loaded.is_none();
+                    if let Some((raw, rendered)) = loaded {
+                        this.raw_image = Some(raw);
+                        this.image = Some(rendered);
+                    }
                     cx.notify();
                 });
             })
@@ -179,15 +196,18 @@ impl ImageLightbox {
                 let (bytes, mime) =
                     monocode_core::remote::attachments::read_http_image(&url).ok()?;
                 let format = ImageFormat::from_mime_type(&mime).unwrap_or(ImageFormat::Png);
-                Image::from_bytes(format, bytes)
-                    .to_image_data(renderer)
-                    .ok()
+                let raw = Arc::new(Image::from_bytes(format, bytes));
+                let rendered = raw.to_image_data(renderer).ok()?;
+                Some((raw, rendered))
             });
             cx.spawn(async move |this, cx| {
-                let image = work.await;
+                let loaded = work.await;
                 let _ = this.update(cx, |this, cx| {
-                    this.failed = image.is_none();
-                    this.image = image;
+                    this.failed = loaded.is_none();
+                    if let Some((raw, rendered)) = loaded {
+                        this.raw_image = Some(raw);
+                        this.image = Some(rendered);
+                    }
                     cx.notify();
                 });
             })
@@ -208,7 +228,11 @@ impl ImageLightbox {
             source: open.source,
             alt: open.alt,
             image: None,
+            raw_image: None,
             failed: false,
+            copied: false,
+            copied_timer: None,
+            menu: None,
             focus,
             restore,
             viewport: window.viewport_size(),
@@ -217,6 +241,92 @@ impl ImageLightbox {
             transition: None,
             drag: None,
         }
+    }
+
+    fn path_hint(&self) -> Option<String> {
+        match &self.source {
+            Source::Path(path) => Some(path.to_string_lossy().into_owned()),
+            Source::RemoteImage {
+                environment, path, ..
+            } => Some(format!(
+                "{}{}/{}",
+                monocode_core::remote::REMOTE_PATH_PREFIX,
+                environment,
+                path.trim_start_matches('/')
+            )),
+            Source::Url(url) => Some(url.to_string()),
+            Source::Embedded { .. } => None,
+        }
+    }
+
+    fn local_path(&self) -> Option<&std::path::Path> {
+        match &self.source {
+            Source::Path(path) => Some(path.as_path()),
+            _ => None,
+        }
+    }
+
+    fn mark_copied(&mut self, cx: &mut Context<Self>) {
+        self.copied = true;
+        self.copied_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = false;
+                this.copied_timer = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn copy_original(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        let path_hint = self.path_hint();
+        let fallback = (!self.alt.trim().is_empty()).then_some(self.alt.as_ref());
+        if crate::file_editor::media::copy_image_file(
+            path_hint.as_deref(),
+            self.raw_image.as_ref(),
+            fallback,
+            cx,
+        ) {
+            self.mark_copied(cx);
+        }
+        cx.notify();
+    }
+
+    fn copy_image(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        if crate::file_editor::media::copy_image_data(
+            self.raw_image.as_ref(),
+            self.local_path(),
+            cx,
+        ) {
+            self.mark_copied(cx);
+        }
+        cx.notify();
+    }
+
+    fn open_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let items = vec![
+            MenuAction::new("copy-original", "Copy Original File").into(),
+            MenuAction::new("copy-image", "Copy Image").into(),
+        ];
+        let menu = cx.new(|cx| Menu::new("Image actions", items, window, cx));
+        let sub = cx.subscribe(&menu, |this, _, event: &MenuEvent, cx| {
+            if let MenuEvent::Picked(id, _) = event {
+                match id.as_ref() {
+                    "copy-image" => this.copy_image(cx),
+                    _ => this.copy_original(cx),
+                }
+            } else {
+                this.menu = None;
+                cx.notify();
+            }
+        });
+        self.menu = Some((at, menu, sub));
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -342,10 +452,27 @@ impl Render for ImageLightbox {
                 this.set_view(View::IDENTITY, cx);
                 cx.stop_propagation();
             }))
+            .on_action(cx.listener(|this, _: &crate::input::Copy, _, cx| {
+                this.copy_original(cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if this.image.is_some() {
+                        this.open_menu(event.position, window, cx);
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    if this.menu.is_some() {
+                        this.menu = None;
+                        cx.notify();
+                        return;
+                    }
                     if !this
                         .image_bounds(this.displayed_view())
                         .contains(&event.position)
@@ -474,6 +601,65 @@ impl Render for ImageLightbox {
                         .child("Couldn’t load image"),
                 )
             })
+            .when(self.image.is_some(), |d| {
+                let copied = self.copied;
+                d.child(
+                    div()
+                        .id("copy-image-preview")
+                        .group("image-preview-copy")
+                        .debug_selector(|| "copy-image-preview".into())
+                        .role(Role::Button)
+                        .aria_label(if copied {
+                            "Copied"
+                        } else if cfg!(target_os = "macos") {
+                            "Copy original file"
+                        } else {
+                            "Copy image"
+                        })
+                        .absolute()
+                        .top(px(16.))
+                        .right(px(60.))
+                        .size(px(36.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(white(0.15))
+                        .bg(black(0.45))
+                        .text_color(white(0.8))
+                        .shadow_lg()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(black(0.65)).text_color(white(1.)))
+                        .focus_visible(|s| s.border_2().border_color(white(0.8)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_original(cx)))
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                |bounds, _, window, _| {
+                                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                                    window.paint_quad(
+                                        gpui::fill(bounds, gpui::transparent_black())
+                                            .corner_radii(px(18.))
+                                            .border_color(gpui::backdrop_blur_marker(
+                                                12. * window.scale_factor(),
+                                            )),
+                                    );
+                                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                                    let _ = (bounds, window);
+                                },
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .child(
+                            icon(if copied { "check" } else { "copy" }, 16.)
+                                .text_color(white(0.8))
+                                .group_hover("image-preview-copy", |s| s.text_color(white(1.))),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("close-image-preview")
@@ -525,6 +711,11 @@ impl Render for ImageLightbox {
                             .group_hover("image-preview-close", |s| s.text_color(white(1.))),
                     ),
             )
+            .children(self.menu.as_ref().map(|(at, menu, _)| {
+                menu_popover(menu, Anchor::Point(*at), cx)
+                    .gap(0.)
+                    .priority(101)
+            }))
     }
 }
 
@@ -750,5 +941,81 @@ mod tests {
                 assert_eq!(view.view.scale, KEY_ZOOM_STEP)
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn lightbox_copies_local_and_embedded_images_via_copy_action(cx: &mut TestAppContext) {
+        cx.update(bind);
+        let bytes = include_bytes!("../assets/monocode.png").to_vec();
+        let local_path = std::env::temp_dir().join(format!(
+            "monocode-lightbox-copy-test-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&local_path, &bytes).unwrap();
+        let window = cx.update(|cx| {
+            let path = local_path.clone();
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(800.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut preview = ImageLightbox::new(
+                            Open {
+                                source: Source::Path(path),
+                                alt: "Local image".into(),
+                            },
+                            window,
+                            cx,
+                        );
+                        preview.image = Some(
+                            Image::from_bytes(ImageFormat::Png, bytes.clone())
+                                .to_image_data(cx.svg_renderer())
+                                .unwrap(),
+                        );
+                        preview
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let modifier = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        visual.simulate_keystrokes(&format!("{modifier}-c"));
+        let item = visual
+            .read_from_clipboard()
+            .expect("lightbox copy should write clipboard");
+        match item.entries.as_slice() {
+            [gpui::ClipboardEntry::ExternalPaths(ep)] => {
+                assert_eq!(ep.paths(), &[local_path.clone()]);
+            }
+            other => panic!("expected ExternalPaths from lightbox copy, got {:?}", other),
+        }
+        window
+            .update(visual, |view, _, cx| {
+                assert!(view.copied);
+                view.copy_image(cx);
+            })
+            .unwrap();
+        let raw_item = visual
+            .read_from_clipboard()
+            .expect("lightbox copy_image should write clipboard");
+        match raw_item.entries.as_slice() {
+            [gpui::ClipboardEntry::Image(img)] => {
+                assert_eq!(img.format, ImageFormat::Png);
+                assert_eq!(img.bytes, include_bytes!("../assets/monocode.png"));
+            }
+            other => panic!("expected Image from lightbox copy_image, got {:?}", other),
+        }
+        let _ = std::fs::remove_file(&local_path);
     }
 }

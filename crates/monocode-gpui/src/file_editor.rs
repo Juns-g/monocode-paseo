@@ -17,7 +17,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 mod chrome;
 mod diff;
-mod media;
+pub(crate) mod media;
 #[cfg(test)]
 #[path = "file_editor/tests.rs"]
 mod parity_tests;
@@ -52,6 +52,7 @@ pub(crate) fn bind(cx: &mut App) {
         "ctrl"
     };
     cx.bind_keys([
+        KeyBinding::new(&format!("{m}-c"), input::Copy, Some("FileEditor")),
         KeyBinding::new(&format!("{m}-s"), Save, Some("FileEditor")),
         KeyBinding::new(&format!("{m}-f"), Find, Some("FileEditor")),
         KeyBinding::new(&format!("{m}-alt-f"), Replace, Some("FileEditor")),
@@ -1205,6 +1206,15 @@ impl gpui::Render for FileEditor {
                 }
                 if let Some(media) = &this.media {
                     media.update(cx, |m, cx| m.zoom_key(event, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &input::Copy, _, cx| {
+                if let Some(media) = &this.media
+                    && media.read(cx).is_image()
+                {
+                    media.update(cx, |m, cx| m.copy_original(cx));
+                } else {
+                    cx.propagate();
                 }
             }))
             .on_action(cx.listener(|this, _: &Save, _, cx| this.save(cx)))

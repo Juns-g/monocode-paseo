@@ -6,10 +6,309 @@ use gpui::{
     Bounds, ClipboardEntry, ClipboardItem, ExternalPaths, ImageSource, MouseButton, Point,
     RenderImage, ScrollHandle, ScrollWheelEvent, canvas, fill, point, size,
 };
+use std::io::Write as _;
+use std::path::Path;
 
 #[cfg(target_os = "macos")]
 #[path = "video.rs"]
 mod video;
+
+const CLIPBOARD_STAGE_DIR: &str = "monocode-clipboard";
+const CLIPBOARD_STAGE_LIMIT: usize = 24;
+const MAX_LOCAL_CLIPBOARD_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn expand_local_path(raw: &str) -> PathBuf {
+    if (raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\"))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        let suffix = raw
+            .strip_prefix("~/")
+            .or_else(|| raw.strip_prefix("~\\"))
+            .unwrap_or("");
+        return if suffix.is_empty() {
+            PathBuf::from(home)
+        } else {
+            PathBuf::from(home).join(suffix)
+        };
+    }
+    PathBuf::from(raw)
+}
+
+fn canonical_extension(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Ico => "ico",
+        ImageFormat::Tiff => "tiff",
+        ImageFormat::Svg => "svg",
+        ImageFormat::Pnm => "pnm",
+    }
+}
+
+fn extension_matches_format(ext: &str, format: ImageFormat) -> bool {
+    match format {
+        ImageFormat::Png => ext.eq_ignore_ascii_case("png"),
+        ImageFormat::Jpeg => ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"),
+        ImageFormat::Webp => ext.eq_ignore_ascii_case("webp"),
+        ImageFormat::Gif => ext.eq_ignore_ascii_case("gif"),
+        ImageFormat::Bmp => ext.eq_ignore_ascii_case("bmp"),
+        ImageFormat::Ico => ext.eq_ignore_ascii_case("ico"),
+        ImageFormat::Tiff => ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff"),
+        ImageFormat::Svg => ext.eq_ignore_ascii_case("svg"),
+        ImageFormat::Pnm => {
+            ext.eq_ignore_ascii_case("pnm")
+                || ext.eq_ignore_ascii_case("pbm")
+                || ext.eq_ignore_ascii_case("pgm")
+                || ext.eq_ignore_ascii_case("ppm")
+        }
+    }
+}
+
+fn clipboard_filename(hint: Option<&str>, format: ImageFormat) -> String {
+    let ext = canonical_extension(format);
+    let raw = hint
+        .map(|raw| {
+            let trimmed = raw.trim();
+            let without_query = if trimmed.starts_with("http://") || trimmed.starts_with("https://")
+            {
+                trimmed.split(['?', '#']).next().unwrap_or(trimmed)
+            } else {
+                trimmed
+            };
+            without_query
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(without_query)
+        })
+        .unwrap_or("");
+    let cleaned: String = raw
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '\0'))
+        .collect();
+    let cleaned = cleaned.trim().to_owned();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return format!("image.{ext}");
+    }
+    let path = Path::new(&cleaned);
+    if let Some(existing) = path.extension().and_then(|e| e.to_str())
+        && extension_matches_format(existing, format)
+    {
+        return cleaned;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("image");
+    format!("{stem}.{ext}")
+}
+
+fn stage_image_for_clipboard(image: &Image, hint: Option<&str>) -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir().join(CLIPBOARD_STAGE_DIR);
+    create_private_dir(&base)?;
+    let key = format!("{:016x}", image.id());
+    let subdir = base.join(&key);
+    create_private_dir(&subdir)?;
+
+    let filename = clipboard_filename(hint, image.format);
+    let target = subdir.join(filename);
+    let already_valid = std::fs::metadata(&target)
+        .map(|meta| meta.is_file() && meta.len() == image.bytes.len() as u64)
+        .unwrap_or(false);
+    if !already_valid {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = subdir.join(format!(".tmp-{}-{stamp}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        if let Err(err) = file.write_all(&image.bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        drop(file);
+        if let Err(err) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    prune_clipboard_stage_dir(&base, &key);
+    Ok(target)
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn prune_clipboard_stage_dir(base: &Path, keep_key: &str) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            if entry.file_name().to_str() == Some(keep_key) {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_dir() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((modified, entry.path()))
+        })
+        .collect();
+    if dirs.len() < CLIPBOARD_STAGE_LIMIT {
+        return;
+    }
+    dirs.sort_by_key(|(modified, _)| *modified);
+    let excess = dirs.len().saturating_sub(CLIPBOARD_STAGE_LIMIT - 1);
+    for (_, path) in dirs.into_iter().take(excess) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+fn detect_image_format(bytes: &[u8], path: &Path) -> ImageFormat {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ImageFormat::Png
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        ImageFormat::Jpeg
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ImageFormat::Gif
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        ImageFormat::Webp
+    } else if bytes.starts_with(b"BM") {
+        ImageFormat::Bmp
+    } else if bytes.starts_with(b"\x00\x00\x01\x00") {
+        ImageFormat::Ico
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        ImageFormat::Tiff
+    } else {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("jpg" | "jpeg") => ImageFormat::Jpeg,
+            Some("webp") => ImageFormat::Webp,
+            Some("gif") => ImageFormat::Gif,
+            Some("bmp") => ImageFormat::Bmp,
+            Some("ico") => ImageFormat::Ico,
+            Some("tif" | "tiff") => ImageFormat::Tiff,
+            Some("svg") => ImageFormat::Svg,
+            _ => ImageFormat::Png,
+        }
+    }
+}
+
+fn read_local_image(path: &Path) -> Option<Image> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOCAL_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_LOCAL_CLIPBOARD_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_LOCAL_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    let format = detect_image_format(&bytes, path);
+    Some(Image::from_bytes(format, bytes))
+}
+
+/// Copies an image as a file reference on macOS (staging remote/in-memory
+/// images under a temporary directory with their original filename so Finder,
+/// Feishu, and browsers preserve filename and lossless bytes). Falls back to
+/// raw image data when staging fails or on non-macOS platforms.
+pub(crate) fn copy_image_file(
+    path: Option<&str>,
+    image: Option<&Arc<Image>>,
+    fallback_name: Option<&str>,
+    cx: &mut App,
+) -> bool {
+    let local_file = path
+        .filter(|raw| !monocode_core::files::remote::is_remote(Path::new(raw)))
+        .map(expand_local_path)
+        .filter(|local| local.is_file());
+
+    if cfg!(any(target_os = "macos", test)) {
+        if let Some(local) = local_file {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                    vec![local].into(),
+                ))],
+            });
+            return true;
+        }
+        if let Some(image) = image {
+            let hint = path.or(fallback_name);
+            if let Ok(staged) = stage_image_for_clipboard(image, hint) {
+                cx.write_to_clipboard(ClipboardItem {
+                    entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                        vec![staged].into(),
+                    ))],
+                });
+                return true;
+            }
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image((**image).clone())],
+            });
+            return true;
+        }
+        return false;
+    }
+
+    copy_image_data(image, local_file.as_deref(), cx)
+}
+
+/// Copies decoded/encoded image bytes directly to the clipboard (`ClipboardEntry::Image`),
+/// suitable for apps that read raw image data rather than file URLs.
+pub(crate) fn copy_image_data(
+    image: Option<&Arc<Image>>,
+    local_path: Option<&Path>,
+    cx: &mut App,
+) -> bool {
+    if let Some(image) = image {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image((**image).clone())],
+        });
+        return true;
+    }
+    if let Some(local) = local_path.and_then(|p| {
+        let raw = p.to_string_lossy();
+        (!monocode_core::files::remote::is_remote(p)).then(|| expand_local_path(&raw))
+    }) && let Some(loaded) = read_local_image(&local)
+    {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(loaded)],
+        });
+        return true;
+    }
+    false
+}
 
 pub(super) fn prepare_document(doc: Document) -> Result<Document, String> {
     #[cfg(target_os = "macos")]
@@ -59,6 +358,7 @@ pub(super) struct MediaPreview {
     pointer: Option<Point<gpui::Pixels>>,
     visible: bool,
     copied: bool,
+    copied_timer: Option<Task<()>>,
     modified: Option<std::time::SystemTime>,
     duration: Option<f64>,
     failed: bool,
@@ -129,6 +429,7 @@ impl MediaPreview {
             pointer: None,
             visible: true,
             copied: false,
+            copied_timer: None,
             modified: None,
             duration: None,
             failed: false,
@@ -164,6 +465,7 @@ impl MediaPreview {
             pointer: None,
             visible: true,
             copied: false,
+            copied_timer: None,
             modified,
             duration: None,
             failed: false,
@@ -267,43 +569,56 @@ impl MediaPreview {
             cx.notify();
         }
     }
-    fn copy_original(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem {
-            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
-                vec![PathBuf::from(&self.path)].into(),
-            ))],
-        });
-        self.menu = None;
+    pub(super) fn is_image(&self) -> bool {
+        self.image.is_some()
+    }
+    fn mark_copied(&mut self, cx: &mut Context<Self>) {
         self.copied = true;
-        cx.spawn(async move |this, cx| {
+        self.copied_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1500))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.copied = false;
+                this.copied_timer = None;
                 cx.notify();
             });
-        })
-        .detach();
+        }));
+    }
+    pub(super) fn copy_original(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        if copy_image_file(Some(&self.path), self.image.as_ref(), None, cx) {
+            self.mark_copied(cx);
+        }
+        cx.notify();
+    }
+    fn copy_image(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        if copy_image_data(self.image.as_ref(), None, cx) {
+            self.mark_copied(cx);
+        }
         cx.notify();
     }
     fn image_menu(&mut self, at: Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let menu = cx.new(|cx| {
-            Menu::new(
-                "Image actions",
-                vec![MenuAction::new("copy", "Copy Original File").into()],
-                window,
-                cx,
-            )
-        });
+        let mut items = vec![MenuAction::new("copy-original", "Copy Original File").into()];
+        if self.image.is_some() {
+            items.push(MenuAction::new("copy-image", "Copy Image").into());
+        }
+        let menu = cx.new(|cx| Menu::new("Image actions", items, window, cx));
         let sub = cx.subscribe(&menu, |this, _, event: &MenuEvent, cx| {
-            if matches!(event, MenuEvent::Picked(..)) {
-                this.copy_original(cx);
+            if let MenuEvent::Picked(id, _) = event {
+                match id.as_ref() {
+                    "copy-image" => this.copy_image(cx),
+                    _ => this.copy_original(cx),
+                }
+            } else {
+                this.menu = None;
+                cx.notify();
             }
-            this.menu = None;
-            cx.notify();
         });
         self.menu = Some((at, menu, sub));
+        cx.stop_propagation();
+        cx.notify();
     }
     pub(super) fn zoom_key(&mut self, e: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
         if self.image.is_none()
@@ -378,6 +693,12 @@ impl gpui::Render for MediaPreview {
                 .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
                     this.pointer = Some(e.position)
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
+                        this.image_menu(e.position, w, cx)
+                    }),
+                )
                 .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
                     if !e.keystroke.modifiers.platform && !e.keystroke.modifiers.control {
                         return;
@@ -447,12 +768,6 @@ impl gpui::Render for MediaPreview {
                                             Some(e.position),
                                             cx,
                                         );
-                                    }),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
-                                        this.image_menu(e.position, w, cx)
                                     }),
                                 ),
                         ),
@@ -592,21 +907,22 @@ impl gpui::Render for MediaPreview {
             .child(self.format.to_uppercase())
             .child(div().flex_1())
             .when(is_image, |d| {
-                d.when(cfg!(target_os = "macos"), |d| {
-                    d.child(
-                        icon_action(
-                            "copy-original-image",
-                            if self.copied {
-                                "Copied"
-                            } else {
-                                "Copy original file"
-                            },
-                            if self.copied { "check" } else { "copy" },
-                            true,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_original(cx))),
+                d.child(
+                    icon_action(
+                        "copy-original-image",
+                        if self.copied {
+                            "Copied"
+                        } else if cfg!(target_os = "macos") {
+                            "Copy original file"
+                        } else {
+                            "Copy image"
+                        },
+                        if self.copied { "check" } else { "copy" },
+                        true,
                     )
-                })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_original(cx))),
+                )
                 .child(
                     icon_action("image-zoom-out", "Zoom out", "minus", true).on_click(cx.listener(
                         |this, _, _, cx| this.zoom_at(Some(this.scale() / 1.5), None, cx),
@@ -637,6 +953,13 @@ impl gpui::Render for MediaPreview {
             .min_h_0()
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &crate::input::Copy, _, cx| {
+                if this.is_image() {
+                    this.copy_original(cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .child(body)
             .child(footer)
             .children(
@@ -701,5 +1024,181 @@ mod tests {
             .unwrap();
         assert_eq!(file_size(1024), "1.0 KB");
         assert_eq!(file_size(24 * 1024), "24 KB");
+    }
+
+    #[gpui::test]
+    fn copy_original_writes_local_file_path_and_stages_remote_image_with_filename(
+        cx: &mut TestAppContext,
+    ) {
+        let bytes = include_bytes!("../../assets/monocode.png").to_vec();
+        let local_path = std::env::temp_dir().join(format!(
+            "monocode-media-copy-test-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&local_path, &bytes).unwrap();
+        let local_str = local_path.to_string_lossy().into_owned();
+
+        let local_window = cx.update(|cx| {
+            let local_str = local_str.clone();
+            let bytes = bytes.clone();
+            cx.open_window(Default::default(), move |_, cx| {
+                cx.new(|cx| {
+                    MediaPreview::image(
+                        local_str,
+                        Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
+                        64,
+                        64,
+                        1024,
+                        "png",
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        local_window
+            .update(cx, |preview, _, cx| {
+                preview.copy_original(cx);
+                assert!(preview.copied);
+            })
+            .unwrap();
+        let local_item = cx.read_from_clipboard().expect("local copy clipboard item");
+        match local_item.entries.as_slice() {
+            [ClipboardEntry::ExternalPaths(ep)] => {
+                assert_eq!(ep.paths(), &[local_path.clone()]);
+            }
+            other => panic!("expected ExternalPaths for local image, got {:?}", other),
+        }
+
+        // Copy Image writes raw image data entry.
+        local_window
+            .update(cx, |preview, _, cx| preview.copy_image(cx))
+            .unwrap();
+        let raw_item = cx.read_from_clipboard().expect("copy image item");
+        match raw_item.entries.as_slice() {
+            [ClipboardEntry::Image(img)] => {
+                assert_eq!(img.format, ImageFormat::Png);
+                assert_eq!(img.bytes, bytes);
+            }
+            other => panic!("expected Image entry for copy_image, got {:?}", other),
+        }
+        let _ = std::fs::remove_file(&local_path);
+
+        // Remote image stages bytes locally with the original filename.
+        let remote_window = cx.update(|cx| {
+            let bytes = bytes.clone();
+            cx.open_window(Default::default(), move |_, cx| {
+                cx.new(|cx| {
+                    MediaPreview::image(
+                        "remote://srv-devbox/data00/home/dev/codex_v1_patrick.png".into(),
+                        Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
+                        1672,
+                        941,
+                        2400000,
+                        "png",
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        remote_window
+            .update(cx, |preview, _, cx| {
+                preview.copy_original(cx);
+                assert!(preview.copied);
+            })
+            .unwrap();
+        let remote_item = cx.read_from_clipboard().expect("remote copy clipboard item");
+        match remote_item.entries.as_slice() {
+            [ClipboardEntry::ExternalPaths(ep)] => {
+                let staged = &ep.paths()[0];
+                assert_eq!(
+                    staged.file_name().and_then(|n| n.to_str()),
+                    Some("codex_v1_patrick.png")
+                );
+                assert_eq!(std::fs::read(staged).unwrap(), bytes);
+            }
+            other => panic!(
+                "expected staged ExternalPaths for remote image, got {:?}",
+                other
+            ),
+        }
+    }
+
+    #[test]
+    fn clipboard_filename_preserves_matching_extension_and_aligns_mismatches() {
+        assert_eq!(
+            clipboard_filename(
+                Some("remote://srv/work/codex_v1_patrick.png"),
+                ImageFormat::Png
+            ),
+            "codex_v1_patrick.png"
+        );
+        assert_eq!(
+            clipboard_filename(Some("/tmp/photo.jpeg"), ImageFormat::Jpeg),
+            "photo.jpeg"
+        );
+        assert_eq!(
+            clipboard_filename(Some("remote://srv/work/photo.avif"), ImageFormat::Tiff),
+            "photo.tiff"
+        );
+        assert_eq!(
+            clipboard_filename(
+                Some("https://example.com/assets/shot.png?token=abc#v1"),
+                ImageFormat::Png
+            ),
+            "shot.png"
+        );
+        assert_eq!(clipboard_filename(Some(".."), ImageFormat::Png), "image.png");
+    }
+
+    #[gpui::test]
+    fn file_editor_copy_action_copies_open_image(cx: &mut TestAppContext) {
+        cx.update(crate::file_editor::bind);
+        let root = std::env::temp_dir().join(format!(
+            "monocode-file-editor-img-copy-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.png");
+        let bytes = include_bytes!("../../assets/monocode.png");
+        std::fs::write(&path, bytes).unwrap();
+
+        let window = cx.update(|cx| {
+            let root_str = root.to_string_lossy().into_owned();
+            let path_str = path.to_string_lossy().into_owned();
+            cx.open_window(Default::default(), move |_, cx| {
+                let project = cx.new(|cx| ProjectGit::new(root_str, cx));
+                cx.new(|cx| FileEditor::new(path_str, project, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, w, cx| {
+                view.set_visible(true, cx);
+                w.focus(&view.focus, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let modifier = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        visual.simulate_keystrokes(&format!("{modifier}-c"));
+        let item = visual
+            .read_from_clipboard()
+            .expect("Cmd+C in image FileEditor should write clipboard");
+        match item.entries.as_slice() {
+            [ClipboardEntry::ExternalPaths(ep)] => {
+                assert_eq!(ep.paths(), &[path.clone()]);
+            }
+            other => panic!("expected ExternalPaths from FileEditor Cmd+C, got {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

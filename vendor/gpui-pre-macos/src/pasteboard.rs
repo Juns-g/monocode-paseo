@@ -169,7 +169,9 @@ impl Pasteboard {
                 [ClipboardEntry::Image(image)] => {
                     self.write_image(image);
                 }
-                [ClipboardEntry::ExternalPaths(_)] => {}
+                [ClipboardEntry::ExternalPaths(paths)] => {
+                    self.write_external_paths(paths);
+                }
                 _ => {
                     // Agus NB: We're currently only writing string entries to the clipboard when we have more than one.
                     //
@@ -245,6 +247,44 @@ impl Pasteboard {
 
             self.inner
                 .setData_forType(bytes, Into::<UTType>::into(image.format).inner_mut());
+        }
+    }
+
+    unsafe fn write_external_paths(&self, paths: &ExternalPaths) {
+        use objc2::runtime::ProtocolObject;
+        use objc2_app_kit::{NSPasteboard as Objc2NSPasteboard, NSPasteboardWriting};
+        use objc2_foundation::{NSArray as Objc2NSArray, NSURL};
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::ptr::NonNull;
+
+        if (*self.inner).is_null() {
+            return;
+        }
+
+        let urls: Vec<_> = paths
+            .paths()
+            .iter()
+            .filter_map(|path| {
+                let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+                let ptr = NonNull::new(c_path.as_ptr().cast_mut())?;
+                let is_dir = path.is_dir();
+                let url = unsafe {
+                    NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+                        ptr, is_dir, None,
+                    )
+                };
+                Some(ProtocolObject::<dyn NSPasteboardWriting>::from_retained(
+                    url,
+                ))
+            })
+            .collect();
+
+        let pasteboard = unsafe { &*(*self.inner as *const Objc2NSPasteboard) };
+        pasteboard.clearContents();
+        if !urls.is_empty() {
+            let objects = Objc2NSArray::from_retained_slice(&urls);
+            pasteboard.writeObjects(&objects);
         }
     }
 }
@@ -533,6 +573,70 @@ mod tests {
                 assert_eq!(img.bytes, png_bytes);
             }
             other => panic!("expected Image, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_write_and_read_external_paths() {
+        let pasteboard = Pasteboard::unique();
+        let expected = vec![
+            PathBuf::from("/tmp/codex_v1_patrick.png"),
+            PathBuf::from("/tmp/some image 派大星.png"),
+        ];
+        pasteboard.write(ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                expected.clone().into(),
+            ))],
+        });
+
+        let item = pasteboard
+            .read()
+            .expect("should read back written external paths");
+        match item.entries.first() {
+            Some(ClipboardEntry::ExternalPaths(ep)) => {
+                assert_eq!(ep.paths(), expected.as_slice());
+            }
+            other => panic!("expected ExternalPaths, got {:?}", other),
+        }
+
+        // Verify modern public.file-url representation is present for Finder/Feishu/Chromium.
+        let file_url = unsafe {
+            let pb = &*(*pasteboard.inner as *const objc2_app_kit::NSPasteboard);
+            pb.stringForType(objc2_app_kit::NSPasteboardTypeFileURL)
+        };
+        assert!(
+            file_url
+                .as_ref()
+                .is_some_and(|url| url.to_string().starts_with("file:///")),
+            "expected public.file-url on pasteboard, got {:?}",
+            file_url
+        );
+    }
+
+    #[test]
+    fn test_write_and_read_image() {
+        let pasteboard = Pasteboard::unique();
+        let png_bytes = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x62, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xE5, 0x27, 0xDE, 0xFC, 0x00, 0x00,
+            0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        pasteboard.write(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(Image::from_bytes(
+                ImageFormat::Png,
+                png_bytes.clone(),
+            ))],
+        });
+
+        let item = pasteboard.read().expect("should read back written PNG");
+        match item.entries.as_slice() {
+            [ClipboardEntry::Image(img)] => {
+                assert_eq!(img.format, ImageFormat::Png);
+                assert_eq!(img.bytes, png_bytes);
+            }
+            other => panic!("expected single PNG Image entry, got {:?}", other),
         }
     }
 }
