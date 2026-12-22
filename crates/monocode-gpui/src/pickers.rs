@@ -21,17 +21,92 @@ pub(crate) const CLAUDE_MODELS: &[(&str, &str)] = &[
     ("claude-opus-4-5", "Opus 4.5"),
 ];
 
+fn is_provider_prefix(head: &str, tail: &str) -> bool {
+    if head.is_empty() || tail.is_empty() {
+        return false;
+    }
+    Kind::parse(head).is_some()
+        || matches!(
+            head,
+            "claude-code"
+                | "openai-codex"
+                | "codex-relay"
+                | "codex-agent-plan"
+                | "dsh"
+                | "traecli"
+                | "traex"
+                | "agy"
+                | "agy-polish"
+                | "omp-acp"
+                | "scope-agent"
+                | "copilot"
+        )
+        || tail.contains('/')
+        || head.starts_with("codex-")
+        || head.starts_with("claude-")
+        || head.starts_with("omp-")
+        || head.starts_with("agy-")
+}
+
+/// Strip Paseo `<provider>:` and common gateway route namespaces (`agent-plan/`,
+/// `magpie/`, `openai-codex/`, etc.) when falling back to a raw model ID so
+/// truncated labels still reveal the actual model instead of just the prefix.
+fn strip_model_routing_prefixes(raw: &str) -> &str {
+    let mut current = raw.trim();
+    for _ in 0..2 {
+        let Some((head, tail)) = current.split_once(':') else {
+            break;
+        };
+        if is_provider_prefix(head, tail) {
+            current = tail.trim();
+        } else {
+            break;
+        }
+    }
+    for _ in 0..3 {
+        let mut stripped = None;
+        for prefix in [
+            "magpie/",
+            "agent-plan/",
+            "openai-codex/",
+            "codex/",
+            "anthropic/",
+            "openai/",
+            "google/",
+        ] {
+            if let Some(rest) = current.strip_prefix(prefix)
+                && !rest.is_empty()
+            {
+                stripped = Some(rest);
+                break;
+            }
+        }
+        if let Some(rest) = stripped {
+            current = rest;
+        } else {
+            break;
+        }
+    }
+    current
+}
+
 /// The display name for a model id; `None` is the provider's default.
 pub(crate) fn model_name(kind: Kind, model: Option<&str>) -> SharedString {
     if model.is_some_and(contains_account_id) {
         return kind.label().into();
     }
-    match model {
-        None => kind.label().into(),
-        Some("sonnet") => "Sonnet".into(),
-        Some("opus") => "Opus".into(),
-        Some("haiku") => "Haiku".into(),
-        Some(id) => CLAUDE_MODELS
+    let Some(raw) = model else {
+        return kind.label().into();
+    };
+    let id = strip_model_routing_prefixes(raw);
+    if id.is_empty() || id.ends_with(':') {
+        return kind.label().into();
+    }
+    match id {
+        "sonnet" => "Sonnet".into(),
+        "opus" => "Opus".into(),
+        "haiku" => "Haiku".into(),
+        id => CLAUDE_MODELS
             .iter()
             .find(|(model, _)| *model == id)
             .map_or_else(
@@ -172,6 +247,113 @@ mod model_label_tests {
             model_name(Kind::Codex, Some("custom-model")).as_ref(),
             "custom-model"
         );
+    }
+
+    #[test]
+    fn model_name_strips_paseo_provider_and_gateway_prefixes_without_breaking_tags() {
+        assert_eq!(
+            model_name(
+                Kind::Codex,
+                Some("codex-agent-plan:agent-plan/gpt-6-2-sol-261117")
+            )
+            .as_ref(),
+            "GPT-6-2-Sol-261117"
+        );
+        assert_eq!(
+            model_name(
+                Kind::Codex,
+                Some("codex-agent-plan:agent-plan/doubao-seed-code-ultrafast")
+            )
+            .as_ref(),
+            "doubao-seed-code-ultrafast"
+        );
+        assert_eq!(
+            model_name(Kind::Codex, Some("codex:gpt-6.2-sol")).as_ref(),
+            "GPT-6.2-Sol"
+        );
+        assert_eq!(
+            model_name(
+                Kind::Omp,
+                Some("omp:magpie/agent-plan/doubao-seed-code-ultrafast")
+            )
+            .as_ref(),
+            "doubao-seed-code-ultrafast"
+        );
+        assert_eq!(
+            model_name(Kind::Claude, Some("claude:claude-opus-4-6")).as_ref(),
+            "Opus 4.6"
+        );
+        assert_eq!(
+            model_name(Kind::Codex, Some("llama3:8b")).as_ref(),
+            "llama3:8b"
+        );
+        assert_eq!(
+            model_name(Kind::Codex, Some("codex-agent-plan:")).as_ref(),
+            "Codex"
+        );
+    }
+
+    #[gpui::test]
+    fn custom_paseo_provider_catalog_shows_real_labels_and_stays_enabled(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let list = cx.new(|cx| {
+                ModelList::new_for(
+                    Kind::Codex,
+                    Some("codex-agent-plan:agent-plan/gpt-6-2-sol-261117".into()),
+                    "remote://env/home/code",
+                    Default::default(),
+                    cx,
+                )
+                .with_raw_provider("codex-agent-plan")
+                .with_current_effort(Some("High".into()))
+            });
+            list.update(cx, |list, cx| {
+                list.tab = ModelTab::Harness(Kind::Codex);
+                list.apply_remote_catalog(
+                    catalog::RemoteCatalog {
+                        providers: vec![Kind::Claude],
+                        models: Default::default(),
+                        raw_models: [(
+                            "codex-agent-plan".into(),
+                            vec![
+                                Model {
+                                    id: "codex-agent-plan:agent-plan/gpt-6-2-sol-261117".into(),
+                                    name: "AP · GPT-6.2 Sol (7.5x)".into(),
+                                    default: true,
+                                    ..Default::default()
+                                },
+                                Model {
+                                    id: "codex-agent-plan:agent-plan/deepseek-v4-1-flash-1214-261214"
+                                        .into(),
+                                    name: "AP · DS 1214 (0.6x)".into(),
+                                    ..Default::default()
+                                },
+                            ],
+                        )]
+                        .into(),
+                        errors: Default::default(),
+                        raw_errors: Default::default(),
+                    },
+                    cx,
+                );
+                assert!(list.enabled(Kind::Codex));
+                let entries = list.entries(cx);
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[0].name.as_ref(), "AP · GPT-6.2 Sol (7.5x)");
+                assert_eq!(entries[1].name.as_ref(), "AP · DS 1214 (0.6x)");
+                assert_eq!(
+                    list.saved_model_name(
+                        Kind::Codex,
+                        Some("codex-agent-plan:agent-plan/gpt-6-2-sol-261117"),
+                        cx
+                    )
+                    .as_ref(),
+                    "AP · GPT-6.2 Sol (7.5x)"
+                );
+            });
+        });
     }
 
     #[gpui::test]
@@ -387,7 +569,7 @@ mod model_label_tests {
                         catalog::RemoteCatalog {
                             providers: vec![Kind::Codex],
                             models: [(Kind::Codex, models)].into(),
-                            errors: Default::default(),
+                            ..Default::default()
                         },
                         cx,
                     );
@@ -516,11 +698,14 @@ pub(crate) struct MultiModelChanged(pub Vec<FanOutTarget>);
 /// between turns.
 pub(crate) struct ModelList {
     provider: Kind,
+    raw_provider: Option<String>,
     remote_project: Option<String>,
     remote_providers: Option<Vec<Kind>>,
     current: Option<String>,
+    current_effort: Option<SharedString>,
     profiles: std::collections::HashMap<Kind, monocode_core::accounts::Profile>,
     catalogs: Vec<(Kind, Vec<Model>)>,
+    raw_catalogs: std::collections::HashMap<String, Vec<Model>>,
     errors: Vec<(Kind, String)>,
     loading: Vec<Kind>,
     missing: Vec<Kind>,
@@ -563,12 +748,15 @@ impl ModelList {
         });
         let mut list = Self {
             provider,
+            raw_provider: None,
             remote_project: monocode_core::remote::parse_remote_path(project)
                 .map(|_| project.to_owned()),
             remote_providers: None,
             current,
+            current_effort: None,
             profiles,
             catalogs: Vec::new(),
+            raw_catalogs: std::collections::HashMap::new(),
             errors: Vec::new(),
             loading: Vec::new(),
             missing: Vec::new(),
@@ -641,6 +829,15 @@ impl ModelList {
     }
     pub(crate) fn with_presets(mut self, allowed: Option<bool>) -> Self {
         self.presets = allowed;
+        self
+    }
+    pub(crate) fn with_raw_provider(mut self, provider: impl Into<String>) -> Self {
+        let provider = provider.into();
+        self.raw_provider = (!provider.trim().is_empty()).then_some(provider);
+        self
+    }
+    pub(crate) fn with_current_effort(mut self, effort: Option<SharedString>) -> Self {
+        self.current_effort = effort;
         self
     }
     /// The quick composer's inline selector: providers in a row of tabs,
@@ -762,6 +959,7 @@ impl ModelList {
             .collect();
         self.remote_providers = Some(catalog.providers);
         self.catalogs = catalog.models.into_iter().collect();
+        self.raw_catalogs = catalog.raw_models;
         self.errors = catalog.errors.into_iter().collect();
         if let ModelTab::Harness(selected) = self.tab
             && self.missing.contains(&selected)
@@ -934,6 +1132,51 @@ impl ModelList {
             return entries;
         };
         let enabled = self.enabled(kind);
+        if kind == self.provider
+            && let Some(raw_provider) = self.raw_provider.as_deref()
+            && raw_provider != kind.id()
+            && let Some(raw_models) = self.raw_catalogs.get(raw_provider).filter(|m| !m.is_empty())
+        {
+            let mut entries: Vec<_> = raw_models
+                .iter()
+                .map(|model| ModelEntry {
+                    preset: None,
+                    kind,
+                    id: Some(model.id.clone()),
+                    name: model_display_name(kind, &model.id, &model.name),
+                    enabled,
+                    description: String::new(),
+                })
+                .collect();
+            if let Some(id) = &self.current
+                && !entries.iter().any(|entry| entry.id.as_ref() == Some(id))
+            {
+                entries.push(ModelEntry {
+                    preset: None,
+                    kind,
+                    id: Some(id.clone()),
+                    name: model_name(kind, Some(id)),
+                    enabled,
+                    description: String::new(),
+                });
+            }
+            let query = self.query(cx);
+            return entries
+                .into_iter()
+                .filter(|entry| {
+                    query.is_empty()
+                        || format!(
+                            "{} {} {} {}",
+                            entry.name,
+                            entry.id.as_deref().unwrap_or(""),
+                            raw_provider,
+                            kind.label()
+                        )
+                        .to_lowercase()
+                        .contains(&query)
+                })
+                .collect();
+        }
         if let Some(agent) = cx
             .try_global::<crate::settings::Preferences>()
             .and_then(|prefs| prefs.configured_models.get(kind.id()))
@@ -1064,15 +1307,42 @@ impl ModelList {
             .collect()
     }
     fn enabled(&self, kind: Kind) -> bool {
+        let custom_session_provider = kind == self.provider
+            && self.raw_provider.as_deref().is_some_and(|raw| {
+                raw != kind.id()
+                    && self
+                        .raw_catalogs
+                        .get(raw)
+                        .is_some_and(|models| !models.is_empty())
+            });
         (kind == self.provider || self.switch_allowed)
-            && !self.missing.contains(&kind)
-            && (self.remote_project.is_none()
-                || self
-                    .remote_providers
-                    .as_ref()
-                    .is_some_and(|providers| providers.contains(&kind)))
+            && (custom_session_provider
+                || (!self.missing.contains(&kind)
+                    && (self.remote_project.is_none()
+                        || self
+                            .remote_providers
+                            .as_ref()
+                            .is_some_and(|providers| providers.contains(&kind)))))
     }
     fn saved_model_name(&self, kind: Kind, id: Option<&str>, cx: &gpui::App) -> SharedString {
+        if let Some(model_id) = id {
+            if let Some(raw_provider) = self.raw_provider.as_deref()
+                && let Some(model) = self
+                    .raw_catalogs
+                    .get(raw_provider)
+                    .and_then(|models| models.iter().find(|m| m.id == model_id))
+            {
+                return model_display_name(kind, &model.id, &model.name);
+            }
+            if let Some(model) = self
+                .raw_catalogs
+                .values()
+                .flat_map(|models| models.iter())
+                .find(|m| m.id == model_id)
+            {
+                return model_display_name(kind, &model.id, &model.name);
+            }
+        }
         if let Some(name) = cx
             .try_global::<crate::settings::Preferences>()
             .and_then(|prefs| prefs.configured_model_name(kind.id(), id))
@@ -1125,9 +1395,10 @@ impl ModelList {
             .max()
             .unwrap_or(0);
         let rows = self.entries(cx).len().max(max_catalog_rows);
-        let list_height = 64. + rows as f32 * 48.;
+        let banner = if self.current.is_some() { 64. } else { 0. };
+        let list_height = 64. + banner + rows as f32 * 48.;
         let rail_height = self.provider_rail_height();
-        list_height.max(rail_height).clamp(112., 400.)
+        list_height.max(rail_height).clamp(112., 440.)
     }
     fn current_index(&self, cx: &gpui::App) -> usize {
         self.entries(cx)
@@ -1240,6 +1511,76 @@ impl ModelList {
                 .text_size(px(10.))
                 .text_color(content(0.8))
                 .child(order.to_string()),
+        )
+    }
+    fn current_model_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let current_id = self
+            .current
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?;
+        let display_name = self.saved_model_name(self.provider, Some(current_id), cx);
+        let provider_label: SharedString = self
+            .raw_provider
+            .as_deref()
+            .filter(|raw| !raw.is_empty() && *raw != self.provider.id())
+            .map(|raw| raw.to_owned().into())
+            .unwrap_or_else(|| self.provider.label().into());
+        let show_raw = current_id != display_name.as_ref();
+        let target_tab = ModelTab::Harness(self.provider);
+        let on_favorites = matches!(self.tab, ModelTab::Favorites);
+        let effort = self.current_effort.clone();
+        Some(
+            div()
+                .id("model-current-banner")
+                .debug_selector(|| "model-current-banner".into())
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(content(0.07))
+                .bg(content(0.03))
+                .when(on_favorites, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(content(0.06)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_tab(target_tab, window, cx);
+                        }))
+                })
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(10.))
+                        .text_color(content(0.5))
+                        .child(provider_icon(self.provider.id(), 12.))
+                        .child(crate::i18n::t("Current model"))
+                        .child("·")
+                        .child(provider_label)
+                        .when_some(effort, |d, effort| d.child("·").child(effort)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(content(0.95))
+                        .child(display_name),
+                )
+                .when(show_raw, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(14.))
+                            .text_color(content(0.5))
+                            .child(current_id.to_owned()),
+                    )
+                })
+                .into_any_element(),
         )
     }
     fn multi_select_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1551,6 +1892,7 @@ impl Render for ModelList {
                             .child(icon("search", 14.).text_color(content(0.5)))
                             .child(div().flex_1().min_w_0().child(self.search.clone())),
                     )
+                    .children(self.current_model_banner(cx))
                     .child(
                         div()
                             .id("model-list")

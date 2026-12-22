@@ -763,10 +763,23 @@ impl Conversation {
             },
             project_appearance: Default::default(),
             classic_layout: false,
-            catalog: cx
-                .try_global::<crate::settings::Preferences>()
-                .map(|prefs| prefs.named_catalog(&summary.provider, Vec::new()))
-                .unwrap_or_default(),
+            catalog: {
+                let remote_cached =
+                    monocode_core::files::remote::is_remote(Path::new(&summary.cwd))
+                        .then(|| {
+                            monocode_core::catalog::cached_full_remote_catalog(&summary.cwd)
+                                .and_then(|(catalog, _)| {
+                                    catalog
+                                        .models_for_provider(&summary.provider)
+                                        .map(|models| models.to_vec())
+                                })
+                        })
+                        .flatten()
+                        .unwrap_or_default();
+                cx.try_global::<crate::settings::Preferences>()
+                    .map(|prefs| prefs.named_catalog(&summary.provider, remote_cached.clone()))
+                    .unwrap_or(remote_cached)
+            },
             catalog_epoch: 0,
             preset_epoch: 0,
             account_switching: false,
@@ -2521,20 +2534,22 @@ impl Conversation {
         if cfg!(test) {
             return;
         }
-        let kind = Kind::from_id(&self.summary.provider);
+        let raw_provider = self.summary.provider.clone();
+        let kind = Kind::from_id(&raw_provider);
         self.attach_account(cx);
         if self.is_remote()
             && let Some((cached, false)) =
                 monocode_core::catalog::cached_full_remote_catalog(&self.summary.cwd)
-            && cached.providers.contains(&kind)
-            && !cached.errors.contains_key(&kind)
-            && let Some(models) = cached.models.get(&kind).filter(|m| !m.is_empty())
+            && cached.has_provider(&raw_provider)
+            && cached.error_for_provider(&raw_provider).is_none()
+            && let Some(models) = cached.models_for_provider(&raw_provider)
         {
+            let models = models.to_vec();
             self.catalog_epoch += 1;
             self.catalog = cx
                 .try_global::<crate::settings::Preferences>()
-                .map(|prefs| prefs.named_catalog(kind.id(), models.clone()))
-                .unwrap_or_else(|| models.clone());
+                .map(|prefs| prefs.named_catalog(&raw_provider, models.clone()))
+                .unwrap_or(models);
             if self.model.is_none() {
                 self.model = self
                     .catalog
@@ -2551,9 +2566,10 @@ impl Conversation {
         let account = self.settings.account.clone();
         let work = cx.background_executor().spawn({
             let remote_project = self.is_remote().then(|| self.summary.cwd.clone());
+            let raw_provider = raw_provider.clone();
             async move {
                 if let Some(project) = remote_project {
-                    monocode_core::catalog::remote_models(&project, kind.id())
+                    monocode_core::catalog::remote_models(&project, &raw_provider)
                 } else {
                     catalog::models_for(kind, &account)
                 }
@@ -2562,11 +2578,10 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             if let Ok(models) = work.await {
                 let _ = this.update(cx, |this, cx| {
-                    if Kind::from_id(&this.summary.provider) == kind && this.catalog_epoch == epoch
-                    {
+                    if this.summary.provider == raw_provider && this.catalog_epoch == epoch {
                         this.catalog = cx
                             .try_global::<crate::settings::Preferences>()
-                            .map(|prefs| prefs.named_catalog(kind.id(), models.clone()))
+                            .map(|prefs| prefs.named_catalog(&raw_provider, models.clone()))
                             .unwrap_or(models);
                         if this.is_remote() && this.model.is_none() {
                             this.model = this
@@ -2921,6 +2936,33 @@ impl Conversation {
             name
         }
     }
+    fn model_tooltip_text(&self) -> String {
+        let kind = Kind::from_id(&self.summary.provider);
+        let provider_name = if Kind::parse(&self.summary.provider).is_some() {
+            kind.label()
+        } else {
+            self.summary.provider.as_str()
+        };
+        let label = self.model_label();
+        let effort = self
+            .selected_effort()
+            .map(effort_name)
+            .map(|e| format!(" · {e}"))
+            .unwrap_or_default();
+        let header = format!("{provider_name} · {label}{effort}");
+        match self.model.as_deref().or(self.resolved_model.as_deref()) {
+            Some(raw) if !raw.is_empty() && raw != label.as_ref() => format!("{header}\n{raw}"),
+            _ => header,
+        }
+    }
+    fn model_menu_description(&self) -> Option<SharedString> {
+        let custom_provider = Kind::parse(&self.summary.provider).is_none();
+        if custom_provider && !self.summary.provider.trim().is_empty() {
+            Some(self.summary.provider.clone().into())
+        } else {
+            None
+        }
+    }
     /// A different provider is armed for the next submission. The running
     /// provider retains its controls, account and immutable turn identity.
     pub(super) fn apply_model_pick(
@@ -2959,26 +3001,37 @@ impl Conversation {
                 return false;
             }
         }
-        let changed_model = self.summary.provider != picked.0.id() || self.model != picked.1;
+        let same_custom_provider = Kind::parse(&self.summary.provider).is_none()
+            && Kind::from_id(&self.summary.provider) == picked.0
+            && picked
+                .1
+                .as_deref()
+                .is_some_and(|id| id.starts_with(&format!("{}:", self.summary.provider)));
+        let target_provider = if same_custom_provider {
+            self.summary.provider.clone()
+        } else {
+            picked.0.id().to_owned()
+        };
+        let changed_model = self.summary.provider != target_provider || self.model != picked.1;
         if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
             eprintln!(
                 "native model session={} provider={} model={:?}",
                 self.summary.id,
-                picked.0.id(),
+                target_provider,
                 picked.1
             );
         }
-        if self.summary.provider != picked.0.id() {
+        if self.summary.provider != target_provider {
             let reverting = self
                 .settings
                 .pending_provider_switch
                 .as_ref()
-                .is_some_and(|pending| pending.from == picked.0.id());
+                .is_some_and(|pending| pending.from == target_provider);
             let restored = reverting
                 .then(|| self.settings.pending_provider_switch.clone())
                 .flatten();
             let changed = locked(&self.store).and_then(|store| {
-                store.change_provider(self.summary.id, picked.0.id())?;
+                store.change_provider(self.summary.id, &target_provider)?;
                 if let Some(id) = restored
                     .as_ref()
                     .and_then(|pending| pending.provider_id.as_deref())
@@ -3391,6 +3444,12 @@ impl Conversation {
                         self.settings.account.clone(),
                         cx,
                     )
+                    .with_raw_provider(self.summary.provider.clone())
+                    .with_current_effort(
+                        self.selected_effort()
+                            .map(effort_name)
+                            .map(SharedString::from),
+                    )
                     .hide_providers(hidden)
                     .allow_provider_switch(true)
                     .allow_multi_select(multi_select, self.fan_out.targets.clone())
@@ -3443,27 +3502,28 @@ impl Conversation {
                     Vec::new()
                 };
                 let mut presets = self.agent_preset_items(cx);
-                let width = if presets.is_empty() { 250. } else { 360. };
+                let width = if presets.is_empty() { 320. } else { 360. };
                 if !presets.is_empty() {
                     presets.push(MenuItem::Header("Agent / model and settings".into()));
                     presets.append(&mut items);
                     items = presets;
                 }
-                items.push(
-                    MenuAction::new("model", crate::i18n::t("Model"))
-                        .value_image(provider.id())
-                        .value(self.model_label())
-                        .flyout(Flyout {
-                            view,
-                            width: 310.,
-                            padding: 0.,
-                            height: (!self.paseo_controls()).then_some(442.),
-                            max_height: self.paseo_controls().then_some(400.),
-                            focus: Some(focus),
-                            surface: None,
-                        })
-                        .into(),
-                );
+                let mut model_action = MenuAction::new("model", crate::i18n::t("Model"))
+                    .value_image(provider.id())
+                    .value(self.model_label())
+                    .flyout(Flyout {
+                        view,
+                        width: 340.,
+                        padding: 0.,
+                        height: (!self.paseo_controls()).then_some(442.),
+                        max_height: self.paseo_controls().then_some(440.),
+                        focus: Some(focus),
+                        surface: None,
+                    });
+                if let Some(desc) = self.model_menu_description() {
+                    model_action = model_action.description(desc);
+                }
+                items.push(model_action.into());
                 ("Model and settings", items, width, MenuStyle::Settings)
             }
             ComposerMenu::Recent => (
@@ -3875,49 +3935,64 @@ impl Conversation {
                                     .when(has_fan_out, |d| {
                                         d.child(self.fan_out_trigger(cx)).child(self.fan_out_toggle(cx))
                                     })
-                                    .when(!has_fan_out, |d| d.child(
-                                        tool_pill("composer-model", "Model")
-                                            .min_w_0()
-                                            .max_w(px(220.))
-                                            .flex_shrink(1.)
-                                            .aria_label(format!(
-                                                "{}, {}{}",
-                                                kind.label(),
-                                                self.model_label(),
-                                                trigger_effort
-                                                    .as_ref()
-                                                    .map(|effort| format!(", effort {effort}"))
-                                                    .unwrap_or_default()
-                                            ))
-                                            .child(self.model_anchor.probe())
-                                            .aria_expanded(self.menu_is(ComposerMenu::Model) || self.menu_is(ComposerMenu::Recent) || self.mono_ui.models.is_some())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.toggle_menu(ComposerMenu::Model, window, cx)
-                                            }))
-                                            .on_mouse_down(
-                                                MouseButton::Right,
-                                                cx.listener(|this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_recent_models(window, cx)
-                                                }),
-                                            )
-                                            .child(provider_icon(&self.summary.provider, 16.))
-                                            .child(pill_label(self.model_label()))
-                                            .when_some(trigger_effort, |d, effort| {
-                                                d.child(
-                                                    div()
-                                                        .debug_selector(|| "composer-model-effort".into())
-                                                        .flex_shrink_0()
-                                                        .text_size(px(11.))
-                                                        .text_color(content(0.5))
-                                                        .child(effort),
+                                    .when(!has_fan_out, |d| {
+                                        let model_tooltip = self.model_tooltip_text();
+                                        d.child(
+                                            tool_pill("composer-model", "Model")
+                                                .min_w_0()
+                                                .max_w(px(280.))
+                                                .flex_shrink(1.)
+                                                .tooltip(move |_, cx| {
+                                                    cx.new(|_| ModelTooltip(model_tooltip.clone()))
+                                                        .into()
+                                                })
+                                                .aria_label(format!(
+                                                    "{}, {}{}",
+                                                    kind.label(),
+                                                    self.model_label(),
+                                                    trigger_effort
+                                                        .as_ref()
+                                                        .map(|effort| format!(", effort {effort}"))
+                                                        .unwrap_or_default()
+                                                ))
+                                                .child(self.model_anchor.probe())
+                                                .aria_expanded(
+                                                    self.menu_is(ComposerMenu::Model)
+                                                        || self.menu_is(ComposerMenu::Recent)
+                                                        || self.mono_ui.models.is_some(),
                                                 )
-                                            })
-                                            .when(trigger_fast, |d| {
-                                                d.child(fast_bolt())
-                                            })
-                                            .child(icon("chevron-down", 12.)),
-                                    ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_menu(
+                                                        ComposerMenu::Model,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }))
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_recent_models(window, cx)
+                                                    }),
+                                                )
+                                                .child(provider_icon(&self.summary.provider, 16.))
+                                                .child(pill_label(self.model_label()))
+                                                .when_some(trigger_effort, |d, effort| {
+                                                    d.child(
+                                                        div()
+                                                            .debug_selector(|| {
+                                                                "composer-model-effort".into()
+                                                            })
+                                                            .flex_shrink_0()
+                                                            .text_size(px(11.))
+                                                            .text_color(content(0.5))
+                                                            .child(effort),
+                                                    )
+                                                })
+                                                .when(trigger_fast, |d| d.child(fast_bolt()))
+                                                .child(icon("chevron-down", 12.)),
+                                        )
+                                    })
                                     .children(controls)
                                     .when(!self.paseo_controls(), |d| d.child(
                                         tool_pill("composer-access", "Access")
@@ -5251,6 +5326,42 @@ fn pill_label(label: impl Into<SharedString>) -> impl IntoElement {
         .truncate()
         .text_size(px(11.))
         .child(label.into())
+}
+
+struct ModelTooltip(String);
+impl gpui::Render for ModelTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut lines = self.0.lines();
+        let primary = lines.next().unwrap_or_default().to_owned();
+        let secondary = lines.next().map(str::to_owned);
+        div()
+            .max_w(px(360.))
+            .px_2p5()
+            .py_1p5()
+            .rounded_md()
+            .bg(pane_fill())
+            .border_1()
+            .border_color(content(0.15))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(content(1.))
+                    .child(primary),
+            )
+            .when_some(secondary, |d, raw| {
+                d.child(
+                    div()
+                        .text_size(px(10.))
+                        .line_height(px(14.))
+                        .text_color(content(0.55))
+                        .child(raw),
+                )
+            })
+    }
 }
 
 /// The checked-out branch (or short detached commit) for `cwd`, read from the
