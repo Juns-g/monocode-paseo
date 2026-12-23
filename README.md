@@ -4,6 +4,8 @@
 
 A fork of the native GPUI client of [MonoCode](https://github.com/hardbeat920/monocode) (synced to `main` (`3229d3c0`, 2026-12-23)) that uses a local [Paseo](https://github.com/getpaseo/paseo) daemon as its backend. The UI is the original MonoCode native shell; conversations, execution and history stay in Paseo, so the Paseo apps and this client see the same conversations and can continue each other's work.
 
+**The next package is 0.2.14 (build 61).** Two separate revisions used build 60. This source tree combines the custom provider model lists and picker fixes from `6513be32` with the Paseo 0.22.4 SDK and per-host device key selection from `735192b7`.
+
 > ⚠️ **Personal experiment.** Only used on the author's own macOS (Apple Silicon) machine with Paseo 0.22.0 / 0.22.4. No guarantees on behavior, compatibility or stability, and no support. For the real thing, use upstream MonoCode. The upstream README is kept as [README.upstream.md](README.upstream.md).
 <img width="2600" height="1784" alt="image" src="https://github.com/user-attachments/assets/af4ad010-1e00-481f-b3a8-eaf71ecc07fd" />
 

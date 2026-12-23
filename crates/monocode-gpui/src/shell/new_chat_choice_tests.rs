@@ -300,7 +300,7 @@ fn host_catalog(cwd: &str, providers: &[Kind], hermes: &[&str]) {
         &RemoteCatalog {
             providers: providers.to_vec(),
             models: [(Kind::Hermes, hermes.iter().map(|id| model(id)).collect())].into(),
-            errors: Default::default(),
+            ..Default::default()
         },
     );
 }

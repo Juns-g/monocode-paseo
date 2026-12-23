@@ -1389,9 +1389,9 @@ impl Menu {
                     MenuStyle::Settings => div()
                         .flex_shrink_0()
                         .max_w(px(if action.value_image.is_some() {
-                            144.
+                            196.
                         } else {
-                            112.
+                            120.
                         }))
                         .flex()
                         .items_center()

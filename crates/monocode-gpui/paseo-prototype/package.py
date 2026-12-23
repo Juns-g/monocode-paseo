@@ -17,7 +17,7 @@ for source,name in [(root/'LICENSE','Monocode-LICENSE'),(root/'NOTICE','Monocode
     if source.exists():shutil.copy2(source,resources/name)
 metadata={'CFBundleExecutable':'monocode-gpui','CFBundleIdentifier':'dev.usemono.paseo-prototype',
  'CFBundleName':'Monocode Paseo Prototype','CFBundleDisplayName':'Monocode Paseo Prototype',
- 'CFBundlePackageType':'APPL','CFBundleShortVersionString':'0.2.14','CFBundleVersion':'60',
+ 'CFBundlePackageType':'APPL','CFBundleShortVersionString':'0.2.14','CFBundleVersion':'61',
  'MonocodeUpstreamBase':'main','MonocodeUpstreamCommit':'3229d3c01af6a5a52f21292c87719edf8e869c25',
  'CFBundleIconFile':'monocode.icns','NSHighResolutionCapable':True,'NSPrincipalClass':'NSApplication',
  'PaseoPrototype':True,'MonocodeDataMode':'paseo-prototype'}

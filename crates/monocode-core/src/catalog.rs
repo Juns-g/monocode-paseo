@@ -19,11 +19,50 @@ const REMOTE_CATALOG_TTL: Duration = Duration::from_secs(300);
 
 /// Installed providers and their project-specific catalogs on a remote host.
 /// The host owns discovery, credentials, catalog caching, and model defaults.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct RemoteCatalog {
     pub providers: Vec<Kind>,
     pub models: std::collections::HashMap<Kind, Vec<Model>>,
+    /// All host-advertised provider catalogs keyed by raw provider ID,
+    /// including custom Paseo providers outside `Kind::ALL` (e.g. `codex-agent-plan`).
+    pub raw_models: std::collections::HashMap<String, Vec<Model>>,
     pub errors: std::collections::HashMap<Kind, String>,
+    pub raw_errors: std::collections::HashMap<String, String>,
+}
+impl RemoteCatalog {
+    pub fn models_for_provider(&self, provider: &str) -> Option<&[Model]> {
+        if let Some(models) = self.raw_models.get(provider).filter(|m| !m.is_empty()) {
+            return Some(models.as_slice());
+        }
+        Kind::parse(provider)
+            .and_then(|kind| self.models.get(&kind))
+            .filter(|m| !m.is_empty())
+            .map(Vec::as_slice)
+    }
+
+    pub fn error_for_provider(&self, provider: &str) -> Option<&str> {
+        self.raw_errors.get(provider).map(String::as_str).or_else(|| {
+            Kind::parse(provider)
+                .and_then(|kind| self.errors.get(&kind))
+                .map(String::as_str)
+        })
+    }
+
+    pub fn has_provider(&self, provider: &str) -> bool {
+        self.raw_models.contains_key(provider)
+            || self.raw_errors.contains_key(provider)
+            || Kind::parse(provider).is_some_and(|kind| self.providers.contains(&kind))
+    }
+
+    /// Look up any model by its exact host-prefixed ID across all providers
+    /// (both built-in `Kind`s and custom Paseo providers).
+    pub fn find_model(&self, model_id: &str) -> Option<&Model> {
+        self.raw_models
+            .values()
+            .chain(self.models.values())
+            .flat_map(|rows| rows.iter())
+            .find(|m| m.id == model_id)
+    }
 }
 
 type InflightCatalog = Arc<(Mutex<Option<Result<RemoteCatalog, String>>>, Condvar)>;
@@ -215,109 +254,132 @@ pub fn cached_full_remote_catalog(cwd: &str) -> Option<(RemoteCatalog, bool)> {
         .map(|(catalog, _)| (catalog.clone(), true))
 }
 
+#[cfg(test)]
 fn remote_provider_cached_ok(catalog: &RemoteCatalog, kind: Kind) -> bool {
-    !catalog.errors.contains_key(&kind)
-        && (!catalog.providers.contains(&kind)
-            || catalog
-                .models
-                .get(&kind)
-                .is_some_and(|models| !models.is_empty()))
+    remote_provider_id_cached_ok(catalog, kind.id())
+}
+
+fn remote_provider_id_cached_ok(catalog: &RemoteCatalog, provider: &str) -> bool {
+    catalog.error_for_provider(provider).is_none()
+        && (!catalog.has_provider(provider) || catalog.models_for_provider(provider).is_some())
 }
 
 pub fn remote_models(cwd: &str, provider: &str) -> Result<Vec<Model>, String> {
-    let kind = Kind::parse(provider).ok_or("Unknown remote provider")?;
-    let mut catalog = match cached_full_remote_catalog(cwd) {
-        Some((cached, false)) if remote_provider_cached_ok(&cached, kind) => cached,
+    let catalog = match cached_full_remote_catalog(cwd) {
+        Some((cached, false)) if remote_provider_id_cached_ok(&cached, provider) => cached,
         _ => remote_catalog(cwd)?,
     };
-    if !catalog.providers.contains(&kind) {
-        return Err(format!(
-            "{} CLI is not installed on this machine",
-            kind.label()
-        ));
+    if !catalog.has_provider(provider) {
+        return Err(match Kind::parse(provider) {
+            Some(kind) => format!("{} CLI is not installed on this machine", kind.label()),
+            None => format!("Provider `{provider}` is not available on this machine"),
+        });
     }
-    if let Some(error) = catalog.errors.remove(&kind) {
-        return Err(error);
+    if let Some(error) = catalog.error_for_provider(provider) {
+        return Err(error.to_owned());
     }
     catalog
-        .models
-        .remove(&kind)
-        .filter(|models| !models.is_empty())
-        .ok_or_else(|| format!("{} returned an empty model catalog", kind.label()))
+        .models_for_provider(provider)
+        .map(|models| models.to_vec())
+        .ok_or_else(|| {
+            let label = Kind::parse(provider)
+                .map(|kind| kind.label())
+                .unwrap_or(provider);
+            format!("{label} returned an empty model catalog")
+        })
+}
+
+fn parse_remote_model_rows(rows: &[Value]) -> Vec<Model> {
+    let mut seen = std::collections::HashSet::new();
+    rows.iter()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?;
+            if row["hidden"] == true || !seen.insert(id) {
+                return None;
+            }
+            let mut model = model(id, row["name"].as_str().unwrap_or(id));
+            model.default = row["isDefault"] == true || rows.first() == Some(row);
+            for setting in row["settings"].as_array().into_iter().flatten() {
+                let Some(id) = setting["id"].as_str() else {
+                    continue;
+                };
+                let choices: Vec<(String, String)> = setting["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|choice| {
+                        let value = choice["value"].as_str()?;
+                        Some((
+                            value.into(),
+                            choice["label"].as_str().unwrap_or(value).into(),
+                        ))
+                    })
+                    .collect();
+                let current = setting["value"].as_str().unwrap_or("");
+                match id {
+                    "effort" | "reasoningEffort" => {
+                        model.efforts = choices.iter().map(|(value, _)| value.clone()).collect();
+                        model.default_effort = (!current.is_empty()).then(|| current.into());
+                    }
+                    "serviceTier" => {
+                        model.tiers = choices
+                            .into_iter()
+                            .filter(|(value, _)| value != "default")
+                            .collect()
+                    }
+                    "fast" => model.fast = true,
+                    "thinking" if setting["kind"] == "toggle" => model.thinking = true,
+                    _ if !choices.is_empty() => model.controls.push(ModelControl {
+                        id: id.into(),
+                        name: setting["label"].as_str().unwrap_or(id).into(),
+                        current: current.into(),
+                        choices,
+                    }),
+                    _ => {}
+                }
+            }
+            Some(model)
+        })
+        .collect()
 }
 
 fn remote_catalog_response(value: &Value, providers: Vec<Kind>) -> Result<RemoteCatalog, String> {
-    if !value["models"].is_object() || !value["errors"].is_object() {
+    let Some(models_obj) = value["models"].as_object() else {
         return Err("Invalid remote model catalog".into());
-    }
+    };
+    let Some(errors_obj) = value["errors"].as_object() else {
+        return Err("Invalid remote model catalog".into());
+    };
     let mut models = std::collections::HashMap::new();
+    let mut raw_models = std::collections::HashMap::new();
     let mut errors = std::collections::HashMap::new();
-    for kind in &providers {
-        if let Some(error) = value["errors"][kind.id()].as_str() {
-            errors.insert(*kind, error.into());
+    let mut raw_errors = std::collections::HashMap::new();
+
+    for (provider_id, row_value) in models_obj {
+        if let Some(rows) = row_value.as_array() {
+            let entries = parse_remote_model_rows(rows);
+            raw_models.insert(provider_id.clone(), entries);
         }
-        if let Some(rows) = value["models"][kind.id()].as_array() {
-            let mut seen = std::collections::HashSet::new();
-            let entries = rows
-                .iter()
-                .filter_map(|row| {
-                    let id = row["id"].as_str()?;
-                    if row["hidden"] == true || !seen.insert(id) {
-                        return None;
-                    }
-                    let mut model = model(id, row["name"].as_str().unwrap_or(id));
-                    model.default = row["isDefault"] == true || rows.first() == Some(row);
-                    for setting in row["settings"].as_array().into_iter().flatten() {
-                        let Some(id) = setting["id"].as_str() else {
-                            continue;
-                        };
-                        let choices: Vec<(String, String)> = setting["options"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|choice| {
-                                let value = choice["value"].as_str()?;
-                                Some((
-                                    value.into(),
-                                    choice["label"].as_str().unwrap_or(value).into(),
-                                ))
-                            })
-                            .collect();
-                        let current = setting["value"].as_str().unwrap_or("");
-                        match id {
-                            "effort" | "reasoningEffort" => {
-                                model.efforts =
-                                    choices.iter().map(|(value, _)| value.clone()).collect();
-                                model.default_effort =
-                                    (!current.is_empty()).then(|| current.into());
-                            }
-                            "serviceTier" => {
-                                model.tiers = choices
-                                    .into_iter()
-                                    .filter(|(value, _)| value != "default")
-                                    .collect()
-                            }
-                            "fast" => model.fast = true,
-                            "thinking" if setting["kind"] == "toggle" => model.thinking = true,
-                            _ if !choices.is_empty() => model.controls.push(ModelControl {
-                                id: id.into(),
-                                name: setting["label"].as_str().unwrap_or(id).into(),
-                                current: current.into(),
-                                choices,
-                            }),
-                            _ => {}
-                        }
-                    }
-                    Some(model)
-                })
-                .collect();
-            models.insert(*kind, entries);
+    }
+    for (provider_id, err_value) in errors_obj {
+        if let Some(error) = err_value.as_str() {
+            raw_errors.insert(provider_id.clone(), error.to_owned());
+        }
+    }
+    for kind in &providers {
+        if let Some(error) = raw_errors.get(kind.id()) {
+            errors.insert(*kind, error.clone());
+        }
+        if let Some(entries) = raw_models.get(kind.id()) {
+            models.insert(*kind, entries.clone());
         }
     }
     Ok(RemoteCatalog {
         providers,
         models,
+        raw_models,
         errors,
+        raw_errors,
     })
 }
 
@@ -1088,7 +1150,7 @@ mod tests {
         let catalog = RemoteCatalog {
             providers: vec![Kind::Hermes],
             models: std::collections::HashMap::from([(Kind::Hermes, vec![model("hermes:a", "A")])]),
-            errors: Default::default(),
+            ..Default::default()
         };
         remember_remote_catalog(cwd, &catalog);
         let (providers, models) = cached_remote_catalog(cwd).unwrap();
@@ -1113,11 +1175,51 @@ mod tests {
                 (Kind::Devin, vec![]),
             ]),
             errors: std::collections::HashMap::from([(Kind::Claude, "Sign in on the host".into())]),
+            ..Default::default()
         };
         assert!(remote_provider_cached_ok(&catalog, Kind::Codex));
         assert!(!remote_provider_cached_ok(&catalog, Kind::Claude));
         assert!(!remote_provider_cached_ok(&catalog, Kind::Devin));
         assert!(remote_provider_cached_ok(&catalog, Kind::Cursor));
+    }
+    #[test]
+    fn remote_catalog_preserves_custom_paseo_providers_outside_builtin_kinds() {
+        let catalog = remote_catalog_response(
+            &json!({
+                "models": {
+                    "codex": [{"id": "codex:gpt-6.2-sol", "name": "GPT-6.2 Sol"}],
+                    "codex-agent-plan": [{
+                        "id": "codex-agent-plan:agent-plan/gpt-6-2-sol-261117",
+                        "name": "AP · GPT-6.2 Sol (7.5x)",
+                        "isDefault": true,
+                        "settings": [{
+                            "id": "effort",
+                            "kind": "select",
+                            "value": "xhigh",
+                            "options": [
+                                {"value": "high", "label": "high"},
+                                {"value": "xhigh", "label": "xhigh"}
+                            ]
+                        }]
+                    }]
+                },
+                "errors": {}
+            }),
+            vec![Kind::Codex],
+        )
+        .unwrap();
+        assert!(catalog.has_provider("codex-agent-plan"));
+        let ap = catalog.models_for_provider("codex-agent-plan").unwrap();
+        assert_eq!(ap.len(), 1);
+        assert_eq!(ap[0].name, "AP · GPT-6.2 Sol (7.5x)");
+        assert_eq!(ap[0].default_effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            catalog
+                .find_model("codex-agent-plan:agent-plan/gpt-6-2-sol-261117")
+                .map(|m| m.name.as_str()),
+            Some("AP · GPT-6.2 Sol (7.5x)")
+        );
+        assert!(remote_provider_id_cached_ok(&catalog, "codex-agent-plan"));
     }
     #[test]
     fn acp_catalogs_accept_grouped_options_and_legacy_models() {

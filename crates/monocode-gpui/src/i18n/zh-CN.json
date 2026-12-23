@@ -480,6 +480,7 @@
   "Current branch: {branch}": "当前分支：{branch}",
   "Current checkout": "当前检出",
   "Current commit{ref}": "当前提交{ref}",
+  "Current model": "当前模型",
   "Current project": "当前项目",
   "Cursor model discovery timed out": "Cursor 模型发现超时",
   "Custom color": "自定义颜色",
