@@ -58,11 +58,13 @@ export function proxyAgentFor(address){
   return new HttpsProxyAgent(proxy.includes('://')?proxy:`http://${proxy}`);
 }
 // Direct remote host link (relay offer / ws / ssh target) owned by this sidecar; reconnects with backoff on its own.
-export function createDirectHostClient({connection}){
+export function createDirectHostClient({connection,serverId}){
   return createHostClient(connection,{
     clientId:`monocode-paseo-direct-${randomUUID()}`,clientType:'cli',appVersion:'0.2.14',
     reconnect:{enabled:true,baseDelayMs:1000,maxDelayMs:30000},connectTimeoutMs:15000,
     capabilities:PASEO_CLIENT_CAPABILITIES,
+    // Select the registered host’s device key before the first hello, even for plain WS/SSH targets.
+    serverId,
     deviceKeyStore:createFileDeviceKeyStore({paseoHome:paseoHome()}),
     logger:SILENT_LOGGER,webSocketAgent:proxyAgentFor,
   });

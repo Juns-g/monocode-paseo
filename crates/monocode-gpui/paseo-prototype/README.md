@@ -6,6 +6,7 @@ Build with Rust stable and Node (tested with24.22.0; other runtime versions not 
 
 ```sh
 RUSTUP_TOOLCHAIN=stable CARGO_BUILD_JOBS=2 cargo build --locked --manifest-path crates/monocode-gpui/Cargo.toml -p monocode-gpui --release
+(cd /absolute/path/to/paseo && npm run generate:validators --workspace=@getpaseo/protocol)
 PASEO_SOURCE=/absolute/path/to/paseo node crates/monocode-gpui/paseo-prototype/bundle.mjs /tmp/native-paseo-resources
 PASEO_SOURCE=/absolute/path/to/paseo python3 crates/monocode-gpui/paseo-prototype/package.py /tmp/native-paseo-candidate
 ```

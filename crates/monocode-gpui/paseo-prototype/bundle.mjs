@@ -13,7 +13,6 @@ const plugins=[{name:'native-only-catalog-imports',setup(build){
  build.onResolve({filter:/^react$/},args=>({path:args.path,namespace:'native-only'}));
  build.onLoad({filter:/.*/,namespace:'native-only'},()=>({contents:'const unavailable=()=>{throw Error("Provider settings are managed by Paseo");}; export const invoke=unavailable,listen=unavailable,open=unavailable,useEffect=unavailable,useState=unavailable;'}));
 }},{name:'current-paseo-source',setup(build){
-build.onResolve({filter:/^@getpaseo\/protocol\/validation\/ws-outbound$/},()=>({path:join(here,'validate.mjs')}));
   // Relay E2EE transport is bundled for direct remote host links (remoteHostTransport auto/direct).
   // Real @noble when the Paseo checkout has it installed; otherwise the node:crypto stand-in (same API subset).
   const relayRequire=createRequire(join(paseo,'packages','relay','package.json'));

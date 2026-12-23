@@ -2,9 +2,9 @@
 
 [English](README.md) | **简体中文**
 
-基于 [MonoCode](https://github.com/hardbeat920/monocode) 的原生 GPUI 客户端（同步到 `main` (`09d04436`, 2026-11-12)），把后端换成本机的 [Paseo](https://github.com/getpaseo/paseo) daemon。界面沿用原版 MonoCode 原生 Shell；对话、执行和历史都留在 Paseo 里，Paseo 各端和本客户端看到的是同一批对话，可以互相接着聊。
+基于 [MonoCode](https://github.com/hardbeat920/monocode) 的原生 GPUI 客户端（同步到 `main` (`3229d3c0`, 2026-12-23)），把后端换成本机的 [Paseo](https://github.com/getpaseo/paseo) daemon。界面沿用原版 MonoCode 原生 Shell；对话、执行和历史都留在 Paseo 里，Paseo 各端和本客户端看到的是同一批对话，可以互相接着聊。
 
-> ⚠️ **个人实验版本**：只在作者自己的 macOS（Apple Silicon）+ Paseo 0.17.4 上用过，不保证效果、兼容性或稳定性，不提供支持。需要正式体验请用原版 MonoCode。原版说明见 [README.upstream.md](README.upstream.md)。
+> ⚠️ **个人实验版本**：只在作者自己的 macOS（Apple Silicon）+ Paseo 0.22.0 / 0.22.4 上用过，不保证效果、兼容性或稳定性，不提供支持。需要正式体验请用原版 MonoCode。原版说明见 [README.upstream.md](README.upstream.md)。
 <img width="2600" height="1784" alt="image" src="https://github.com/user-attachments/assets/d7802cf2-7a4e-42cf-bf43-23f9fbcb4a16" />
 
 ## 为什么做这个组合（架构取舍）
@@ -25,6 +25,7 @@
 
 ```sh
 RUSTUP_TOOLCHAIN=stable cargo build --locked --manifest-path crates/monocode-gpui/Cargo.toml -p monocode-gpui --release
+(cd /path/to/paseo && npm run generate:validators --workspace=@getpaseo/protocol)
 PASEO_SOURCE=/path/to/paseo python3 crates/monocode-gpui/paseo-prototype/package.py /tmp/monocode-paseo
 open "/tmp/monocode-paseo/Monocode Paseo Prototype.app"
 ```
