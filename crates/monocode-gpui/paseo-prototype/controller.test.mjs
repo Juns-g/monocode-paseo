@@ -47,6 +47,19 @@ test('offered permission forwards exact agent, request, action and behavior',asy
  assert.deepEqual(replies,[['a','request-a',{behavior:'deny',selectedActionId:'deny-once'}]]);
  f.c.close();assert.equal(f.cancels(),0);
 });
+test('actionless tool permission forwards binary behavior without selectedActionId and rejects invalid inputs',async()=>{
+ const f=fixture();const replies=[];
+ f.setAgent({id:'a',status:'awaiting_permission',pendingPermissions:[{id:'bash-1',kind:'tool',name:'CodexBash'}]});
+ f.client.respondToPermissionAndWait=async(...args)=>replies.push(args);
+ await assert.rejects(f.c.dispatch({op:'permission',serverId:'s',agentId:'a',requestId:'bash-1',actionId:'stale'}));
+ await assert.rejects(f.c.dispatch({op:'permission',serverId:'s',agentId:'a',requestId:'bash-1',behavior:'other'}));
+ await f.c.dispatch({op:'permission',serverId:'s',agentId:'a',requestId:'bash-1',behavior:'allow'});
+ await f.c.dispatch({op:'permission',serverId:'s',agentId:'a',requestId:'bash-1',behavior:'deny'});
+ assert.deepEqual(replies,[['a','bash-1',{behavior:'allow'}],['a','bash-1',{behavior:'deny'}]]);
+ f.setAgent({id:'a',status:'awaiting_permission',pendingPermissions:[{id:'q-1',kind:'question',name:'Ask'}]});
+ await assert.rejects(f.c.dispatch({op:'permission',serverId:'s',agentId:'a',requestId:'q-1',behavior:'allow'}));
+ f.c.close();assert.equal(f.cancels(),0);
+});
 test('older pagination and live latest remain distinct; replacement removes stale older window',async()=>{
  const f=fixture();const entry=n=>({seqStart:n,seqEnd:n,item:{type:'assistant_message',text:String(n)}});
  f.c.epoch='e';f.c.tail=[entry(100)];f.c.startCursor={epoch:'e',seq:100};

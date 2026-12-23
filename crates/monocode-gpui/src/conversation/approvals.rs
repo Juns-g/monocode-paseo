@@ -6,6 +6,7 @@ use std::cell::RefCell;
 pub(super) struct State {
     current: RefCell<Option<String>>,
     motion: composer_shelf::Motion,
+    scroll: gpui::ScrollHandle,
 }
 
 impl State {
@@ -13,12 +14,84 @@ impl State {
         let mut current = self.current.borrow_mut();
         if current.as_deref() != id {
             *current = id.map(str::to_owned);
+            self.scroll.set_offset(gpui::point(px(0.), px(0.)));
             if let Some(id) = id {
                 self.motion.insert(id, true, animate);
             }
         }
         self.motion.retain(id.into_iter(), animate);
     }
+}
+
+const HEADER_TITLE_MAX_CHARS: usize = 120;
+const HEADER_SUMMARY_MAX_CHARS: usize = 160;
+
+fn first_non_empty_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_else(|| text.trim())
+}
+
+fn single_line_preview(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            if chars + 1 >= max_chars {
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        if chars >= max_chars {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+        chars += 1;
+    }
+    out
+}
+
+/// Keep the approval header row single-line and bounded so action buttons
+/// never get pushed out of view by multiline commands; move full text into
+/// the scrollable detail body.
+pub(super) fn split_approval_text(approval: &Approval) -> (String, Option<String>) {
+    let raw_title = approval.title.trim();
+    let raw_detail = approval.detail.trim();
+    let title_oversized = raw_title.contains(['\n', '\r'])
+        || raw_title.chars().count() > HEADER_TITLE_MAX_CHARS;
+    if !title_oversized {
+        return (
+            approval.title.clone(),
+            (!approval.detail.is_empty()).then(|| approval.detail.clone()),
+        );
+    }
+    if !raw_detail.is_empty()
+        && !raw_detail.contains(['\n', '\r'])
+        && raw_detail.chars().count() <= HEADER_SUMMARY_MAX_CHARS
+    {
+        return (raw_detail.to_owned(), Some(raw_title.to_owned()));
+    }
+    let header = single_line_preview(first_non_empty_line(raw_title), HEADER_SUMMARY_MAX_CHARS);
+    let body = if raw_detail.is_empty() {
+        raw_title.to_owned()
+    } else {
+        format!("{raw_detail}\n\n{raw_title}")
+    };
+    (header, Some(body))
+}
+
+pub(super) fn notification_label(approval: &Approval) -> String {
+    split_approval_text(approval).0
 }
 
 impl Conversation {
@@ -30,6 +103,13 @@ impl Conversation {
         );
         let Some(approval) = self.approvals.front() else {
             return div().into_any_element();
+        };
+        let (header_title, detail_body) = split_approval_text(approval);
+        let viewport_height = window.viewport_size().height;
+        let detail_max_h = if viewport_height > px(0.) {
+            (viewport_height * 0.35).clamp(px(96.), px(240.))
+        } else {
+            px(180.)
         };
         let mut ink = shell_fill();
         ink.a = 1.;
@@ -72,7 +152,7 @@ impl Conversation {
         // The question and its answers share one row; any detail follows below.
         let card = composer_shelf::card("approval-request", self.classic_layout)
             .role(Role::Group)
-            .aria_label(approval.title.clone())
+            .aria_label(header_title.clone())
             .child(
                 div()
                     .debug_selector(|| "approval-header".into())
@@ -80,33 +160,45 @@ impl Conversation {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(icon("square-lock", 14.).text_color(gpui::rgb(0xfbbf24)))
+                    .child(
+                        icon("square-lock", 14.)
+                            .flex_shrink_0()
+                            .text_color(gpui::rgb(0xfbbf24)),
+                    )
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .py_1()
+                            .max_h(px(40.))
+                            .line_clamp(2)
+                            .text_ellipsis()
                             .text_color(content(0.75))
-                            .child(approval.title.clone()),
+                            .child(header_title),
                     )
                     .child(actions),
             )
-            .when(!approval.detail.is_empty(), |card| {
+            .when_some(detail_body, |card, detail| {
                 card.child(
                     div()
                         .id("approval-detail")
+                        .debug_selector(|| "approval-detail".into())
                         .role(Role::Label)
-                        .aria_label(approval.detail.clone())
+                        .aria_label(detail.clone())
+                        .w_full()
+                        .min_w_0()
                         .border_t_1()
                         .border_color(content(0.05))
                         .py_1()
-                        .max_h(px(180.))
+                        .max_h(detail_max_h)
+                        .overflow_hidden()
                         .overflow_y_scroll()
+                        .track_scroll(&self.approval_ui.scroll)
                         .font_family(crate::fonts::mono())
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .text_color(content(0.75))
-                        .child(approval.detail.clone()),
+                        .child(detail),
                 )
             });
         let card_width = (width.unwrap_or_default() - px(16.)).max(px(0.));
@@ -299,5 +391,81 @@ mod tests {
         window
             .read_with(visual, |view, _| assert!(view.approvals.is_empty()))
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn long_multiline_approval_keeps_actions_visible_and_detail_scrollable(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (send, receive) = std::sync::mpsc::channel();
+        let huge_command = (0..280)
+            .map(|i| format!("line_{i:03} = 'python3 script body content {i}'"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let title = format!("Run command: /bin/bash -c \"python3 <<'PY'\n{huge_command}\nPY\"");
+        window
+            .update(cx, |view, _, cx| {
+                view.controls = Some(send);
+                view.approvals.push_back(Approval {
+                    id: "huge-1".into(),
+                    title: title.clone(),
+                    detail: "是否允许执行这段脚本？".into(),
+                    can_remember: false,
+                });
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        let viewport = visual.update(|window, _| window.viewport_size());
+        let composer = visual.debug_bounds("composer-box").unwrap();
+        let shelf = visual.debug_bounds("approval-shelf").unwrap();
+        let header = visual.debug_bounds("approval-header").unwrap();
+        let detail = visual.debug_bounds("approval-detail").unwrap();
+        let allow = visual.debug_bounds("approval-allow").unwrap();
+        let deny = visual.debug_bounds("approval-deny").unwrap();
+
+        assert!(composer.bottom() <= viewport.height + px(1.), "composer stays inside viewport");
+        assert!(shelf.top() >= px(0.) && shelf.bottom() <= composer.top() + px(1.));
+        assert!(header.size.height <= px(56.), "header stays compact: {:?}", header.size);
+        assert!(detail.size.height <= px(242.), "detail stays height-capped: {:?}", detail.size);
+        assert!(allow.top() >= px(0.) && allow.bottom() <= viewport.height);
+        assert!(deny.top() >= px(0.) && deny.bottom() <= viewport.height);
+
+        // Verify the detail body actually overflows and scrolls on wheel input.
+        window
+            .read_with(visual, |view, _| {
+                assert!(
+                    view.approval_ui.scroll.max_offset().y > px(100.),
+                    "expected scrollable overflow, got {:?}",
+                    view.approval_ui.scroll.max_offset()
+                );
+            })
+            .unwrap();
+        visual.simulate_event(gpui::ScrollWheelEvent {
+            position: detail.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-120.))),
+            ..Default::default()
+        });
+        visual.refresh().unwrap();
+        window
+            .read_with(visual, |view, _| {
+                assert!(
+                    view.approval_ui.scroll.offset().y < px(0.),
+                    "detail should scroll down on wheel input, got {:?}",
+                    view.approval_ui.scroll.offset()
+                );
+            })
+            .unwrap();
+
+        // Clicking Allow still resolves the approval cleanly.
+        visual.simulate_click(allow.center(), Default::default());
+        visual.refresh().unwrap();
+        let control = receive.try_recv().unwrap();
+        assert_eq!(control.id, "huge-1");
+        assert!(matches!(control.decision, Decision::Allow));
     }
 }

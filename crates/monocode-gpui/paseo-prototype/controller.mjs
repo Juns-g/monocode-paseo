@@ -190,9 +190,17 @@ export class Controller {
     if(c.op==='permission') {
       const found=await this.client.fetchAgent(c.agentId);this.target(c);
       const request=found?.agent.pendingPermissions.find(p=>p.id===c.requestId);
-      const action=request?.actions?.find(a=>a.id===c.actionId);
-      if(!action || request.kind==='question')throw Error('Unsupported or expired permission. Resolve it in Paseo.');
-      await this.client.respondToPermissionAndWait(c.agentId,c.requestId,{behavior:action.behavior,selectedActionId:action.id});
+      if(!request || request.kind==='question')throw Error('Unsupported or expired permission. Resolve it in Paseo.');
+      let response;
+      if(request.actions?.length){
+        const action=request.actions.find(a=>a.id===c.actionId);
+        if(!action)throw Error('Unsupported or expired permission. Resolve it in Paseo.');
+        response={behavior:action.behavior,selectedActionId:action.id};
+      }else{
+        if(c.actionId!=null || !['allow','deny'].includes(c.behavior))throw Error('Unsupported or expired permission. Resolve it in Paseo.');
+        response={behavior:c.behavior};
+      }
+      await this.client.respondToPermissionAndWait(c.agentId,c.requestId,response);
       this.invalidate();return {};
     }
     throw Error('Unsupported operation');

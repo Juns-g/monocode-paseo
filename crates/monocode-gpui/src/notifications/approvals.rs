@@ -158,6 +158,36 @@ impl ApprovalNotices {
         self.notices.is_empty()
     }
 }
+const TOAST_LABEL_MAX_CHARS: usize = 240;
+
+fn compact_toast_label(label: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    for ch in label.trim().chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            if chars + 1 >= TOAST_LABEL_MAX_CHARS {
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        if chars >= TOAST_LABEL_MAX_CHARS {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+        chars += 1;
+    }
+    out
+}
+
 impl Render for ApprovalNotices {
     fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -177,6 +207,7 @@ impl Render for ApprovalNotices {
                         let deny_request = input.request_id.clone();
                         super::surface::toast_frame()
                             .id(("approval-toast", ix))
+                            .debug_selector(move || format!("approval-toast-{ix}"))
                             .role(Role::Status)
                             .child(
                                 div()
@@ -229,11 +260,15 @@ impl Render for ApprovalNotices {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .w_full()
+                                            .max_h(px(60.))
                                             .text_size(px(12.))
                                             .line_height(px(19.5))
                                             .line_clamp(3)
+                                            .text_ellipsis()
                                             .text_color(content(0.7))
-                                            .child(input.label.clone()),
+                                            .child(compact_toast_label(&input.label)),
                                     )
                                     .child(
                                         div()
@@ -254,6 +289,9 @@ impl Render for ApprovalNotices {
                                         .child(
                                             div()
                                                 .id(("approval-toast-allow", ix))
+                                                .debug_selector(move || {
+                                                    format!("approval-toast-allow-{ix}")
+                                                })
                                                 .role(Role::Button)
                                                 .aria_label("Allow")
                                                 .cursor_pointer()
@@ -282,6 +320,9 @@ impl Render for ApprovalNotices {
                                         .child(
                                             div()
                                                 .id(("approval-toast-deny", ix))
+                                                .debug_selector(move || {
+                                                    format!("approval-toast-deny-{ix}")
+                                                })
                                                 .role(Role::Button)
                                                 .aria_label("Deny")
                                                 .cursor_pointer()
@@ -307,5 +348,95 @@ impl Render for ApprovalNotices {
                             })
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Bounds, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, size};
+    use std::sync::{Arc, Mutex};
+
+    #[gpui::test]
+    fn multiline_approval_toast_stays_compact_with_clickable_actions(cx: &mut TestAppContext) {
+        let decisions = Arc::new(Mutex::new(Vec::<(String, String, Decision)>::new()));
+        let recorded = decisions.clone();
+        let huge_label = (0..280)
+            .map(|i| format!("Run command line {i}: python3 -c 'print({i})'"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(400.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    let notices = cx.new(|_| ApprovalNotices::default());
+                    cx.subscribe(&notices, move |_, event, _| {
+                        if let Action::Decide {
+                            session_id,
+                            request_id,
+                            decision,
+                        } = event
+                        {
+                            recorded.lock().unwrap().push((
+                                session_id.clone(),
+                                request_id.clone(),
+                                decision.clone(),
+                            ));
+                        }
+                    })
+                    .detach();
+                    notices.update(cx, |notices, cx| {
+                        notices.sync(
+                            &[SessionInputs {
+                                session_id: "sess-1".into(),
+                                title: "DM26-1224-ai-S".into(),
+                                provider: "codex".into(),
+                                harness: "codex".into(),
+                                pending: vec![PendingInput {
+                                    request_id: "4".into(),
+                                    kind: InputKind::Approval,
+                                    label: huge_label.clone(),
+                                }],
+                                inbox_ask: false,
+                                orchestration_worker: false,
+                                conversation_focused: false,
+                            }],
+                            |_, _| true,
+                            cx,
+                        );
+                    });
+                    notices
+                },
+            )
+            .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        let viewport = visual.update(|window, _| window.viewport_size());
+        let toast = visual.debug_bounds("approval-toast-0").unwrap();
+        let allow = visual.debug_bounds("approval-toast-allow-0").unwrap();
+        let deny = visual.debug_bounds("approval-toast-deny-0").unwrap();
+
+        assert!(
+            toast.size.height <= px(220.),
+            "toast height must stay compact, got {:?}",
+            toast.size
+        );
+        assert!(allow.bottom() <= viewport.height && deny.bottom() <= viewport.height);
+
+        visual.simulate_click(allow.center(), Default::default());
+        visual.refresh().unwrap();
+        let got = decisions.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "sess-1");
+        assert_eq!(got[0].1, "4");
+        assert!(matches!(got[0].2, Decision::Allow));
     }
 }

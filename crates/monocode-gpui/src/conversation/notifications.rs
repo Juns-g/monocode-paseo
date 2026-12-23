@@ -13,7 +13,7 @@ impl Conversation {
             .map(|approval| PendingInput {
                 request_id: approval.id.clone(),
                 kind: InputKind::Approval,
-                label: approval.title.clone(),
+                label: approvals::notification_label(approval),
             })
             .chain(self.questions.iter().map(|(card, _)| {
                 let question = card.read(cx);

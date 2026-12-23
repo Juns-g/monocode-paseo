@@ -170,6 +170,22 @@ test('send busy/identity, exact cancel and permission mapping; unknown sends nev
   await f.host.history('a');const number=f.host.number('a','opaque-request');
   await f.host.command({type:'approve',sessionId:'a',commandId:'approve',runId:'t',requestId:number,decision:'deny'});
   assert.deepEqual(f.events.writes,[['a','opaque-request',{behavior:'deny',selectedActionId:'only-deny'}]]);
+  // Standard actionless tool permissions (e.g. CodexBash) approve directly with binary behavior
+  // and move multiline command titles into scrollable detail while keeping a single-line header.
+  const longCmd='Run command: /bin/bash -c "python3 <<\'PY\'\n'+'print(1)\n'.repeat(120)+'PY"';
+  f.a.pendingPermissions=[{id:'bash-req',kind:'tool',name:'CodexBash',title:longCmd,description:'是否允许执行备份脚本？'}];
+  const shaped=await f.host.history('a');
+  const permBlock=shaped.snapshot.session.blocks.find(b=>b.id==='permission:bash-req');
+  assert.equal(permBlock.tool.title,'是否允许执行备份脚本？');
+  assert.equal(permBlock.text,'是否允许执行备份脚本？');
+  assert.equal(permBlock.tool.detail,longCmd);
+  const bashNum=f.host.number('a','bash-req');
+  await f.host.command({type:'approve',sessionId:'a',commandId:'approve-bash',runId:'t',requestId:bashNum,decision:'allow'});
+  assert.deepEqual(f.events.writes.at(-1),['a','bash-req',{behavior:'allow'}]);
+  // Multiple actions with the same behavior remain rejected rather than guessing.
+  f.a.pendingPermissions=[{id:'multi-req',kind:'plan',name:'Plan',actions:[{id:'a1',behavior:'allow'},{id:'a2',behavior:'allow'}]}];
+  await f.host.history('a');const multiNum=f.host.number('a','multi-req');
+  await assert.rejects(f.host.command({type:'approve',sessionId:'a',commandId:'approve-multi',runId:'t',requestId:multiNum,decision:'allow'}),/多个操作/);
   f.a.activeTurn=null;f.a.pendingPermissions=[];f.client.sendAgentMessage=async()=>{f.events.sends++;throw Error('lost ack');};
   const command={type:'send',sessionId:'a',commandId:'lost',text:'synthetic'};
   await assert.rejects(f.host.command(command),/unknown/);

@@ -181,6 +181,19 @@ export function nextInputToken(entries,agentId) {
 function projectMetrics(metrics){
   return metrics.map(({label,value,tone})=>({label,value,...(tone?{tone}:{})}));
 }
+const PERMISSION_TITLE_MAX_CHARS=160;
+function formatPermissionBlock(request){
+  const rawTitle=String(request.title||request.name||'Approval required').trim();
+  const rawDetail=String(request.description||'').trim();
+  const oversized=/[\r\n]/.test(rawTitle)||rawTitle.length>PERMISSION_TITLE_MAX_CHARS;
+  if(!oversized)return {title:rawTitle,detail:rawDetail};
+  if(rawDetail&&!/[\r\n]/.test(rawDetail)&&rawDetail.length<=PERMISSION_TITLE_MAX_CHARS){
+    return {title:rawDetail,detail:rawTitle};
+  }
+  const firstLine=rawTitle.split(/\r?\n/).map(line=>line.trim()).find(Boolean)||String(request.name||'Approval required').trim();
+  const title=firstLine.length>PERMISSION_TITLE_MAX_CHARS?`${firstLine.slice(0,PERMISSION_TITLE_MAX_CHARS-1)}…`:firstLine;
+  return {title,detail:rawDetail?`${rawDetail}\n\n${rawTitle}`:rawTitle};
+}
 export function projectBlocks(page,entries=page.displayEntries??page.entries,requestNumber=()=>null,attachmentsFor=()=>null) {
   const blocks=[];let prompt,last=0;
   for(const entry of boundedEntries(entries)) {
@@ -223,8 +236,9 @@ export function projectBlocks(page,entries=page.displayEntries??page.entries,req
   if(prompt && !page.partial && !page.agent?.activeTurn && page.agent?.status!=='running' && last>=prompt.startedAt)prompt.durationMs=last-prompt.startedAt;
   for(const request of page.agent?.pendingPermissions??[]) {
     if(request.kind==='question')continue;
-    blocks.push({id:`permission:${request.id}`,role:'tool',text:request.title||request.name,
-      tool:{title:request.title||request.name,status:'running',detail:request.description||''},
+    const formatted=formatPermissionBlock(request);
+    blocks.push({id:`permission:${request.id}`,role:'tool',text:formatted.title,
+      tool:{title:formatted.title,status:'running',detail:formatted.detail},
       approval:{requestId:requestNumber(request.id)}});
   }
   return blocks;
@@ -1169,9 +1183,14 @@ export class PaseoHost {
       }else if(c.type==='approve'){
         if((c.runId??null)!==(agent.activeTurn?.turnId??null))throw Error('Permission turn changed');
         const request=agent.pendingPermissions.find(p=>this.number(agent.id,p.id)===c.requestId);
-        const actions=request?.actions?.filter(a=>a.behavior===c.decision)??[];
-        if(actions.length!==1)throw Error('此审批有多个操作或已过期，请在 Paseo 处理。');
-        await control.dispatch({...base,op:'permission',requestId:request.id,actionId:actions[0].id});
+        if(!request||request.kind==='question'||!['allow','deny'].includes(c.decision))throw Error('此审批有多个操作或已过期，请在 Paseo 处理。');
+        if(request.actions?.length){
+          const actions=request.actions.filter(a=>a.behavior===c.decision);
+          if(actions.length!==1)throw Error('此审批有多个操作或已过期，请在 Paseo 处理。');
+          await control.dispatch({...base,op:'permission',requestId:request.id,actionId:actions[0].id});
+        }else{
+          await control.dispatch({...base,op:'permission',requestId:request.id,behavior:c.decision});
+        }
       }else if(c.type==='answer'){
         if((c.runId??null)!==(agent.activeTurn?.turnId??null))throw Error('Question turn changed');
         const request=agent.pendingPermissions.find(p=>p.kind==='question'&&this.number(agent.id,p.id)===c.requestId);
