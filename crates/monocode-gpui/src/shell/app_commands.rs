@@ -109,7 +109,9 @@ impl Shell {
                             this.app_place_launch(id, placement, reveal, window, cx);
                         }
                         Effect::Groups(project, groups) => {
-                            this.groups.insert(project, groups);
+                            let before = this.groups.get(&project).cloned().unwrap_or_default();
+                            this.groups.insert(project, groups.clone());
+                            this.sync_local_group_changes(&before, &groups, cx);
                         }
                         Effect::Archive(id) => {
                             if let Some(summary) = this.session_summaries.get_mut(&id) {

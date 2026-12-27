@@ -472,6 +472,7 @@ fn supported_remote_method(method: &str) -> bool {
             | "paseo.descendants"
             | "paseo.hosts.list"
             | "paseo.hosts.connect"
+            | "paseo.setAgentFolders"
             | "sessions.list"
             | "sessions.update"
             | "sessions.delete"
@@ -986,6 +987,7 @@ mod tests {
             "paseo.descendants",
             "paseo.hosts.list",
             "paseo.hosts.connect",
+            "paseo.setAgentFolders",
         ] {
             assert!(supported_remote_method(method), "{method}");
         }

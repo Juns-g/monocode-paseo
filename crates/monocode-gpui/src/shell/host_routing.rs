@@ -615,6 +615,8 @@ impl Shell {
             })
             .collect();
         self.paseo_imported_hosts.insert(connected.server_id.clone());
+        self.unsupported_folder_sync_hosts
+            .remove(&connected.server_id);
         let current_selection = crate::paseo_host::ProjectSelection::read(
             self.workspace
                 .preferences
@@ -684,11 +686,23 @@ impl Shell {
                 .into_iter()
                 .filter(|(id, _)| summary_ids.contains(id)),
         );
+        let mut fresh_remote_folders: HashMap<
+            String,
+            HashMap<i64, (String, u64, Option<monocode_core::session_groups::RemoteFolder>)>,
+        > = HashMap::new();
+        let mut connected_remote_folders = connected.remote_folders;
         for (summary, running, waiting, draft) in connected.summaries {
             if !fresh_projects.contains(summary.cwd.as_str()) {
                 continue;
             }
             let id = summary.id;
+            let summary_cwd = summary.cwd.clone();
+            if let Some(folder_entry) = connected_remote_folders.remove(&id) {
+                fresh_remote_folders
+                    .entry(summary_cwd)
+                    .or_default()
+                    .insert(id, folder_entry);
+            }
             self.started_by.remove(&id);
             if let Some(parent) = connected.started_by.get(&id) {
                 self.started_by.insert(id, *parent);
@@ -728,6 +742,9 @@ impl Shell {
                 }
             }
             self.add_paseo_project(p, cx);
+        }
+        for (project_key, folders) in fresh_remote_folders {
+            self.reconcile_remote_folders_for_project(&project_key, folders, cx);
         }
         cx.set_global(self.workspace.preferences.clone());
         (
@@ -1374,9 +1391,9 @@ mod tests {
                 can_retry_direct: false,
             },
             RemoteHostInfo {
-                registration_id: "devbox-ai".into(),
-                server_id: Some("srv-devbox".into()),
-                label: "devbox-ai".into(),
+                registration_id: "demo-host-b".into(),
+                server_id: Some("srv-demo".into()),
+                label: "demo-host-b".into(),
                 enabled: true,
                 status: "online".into(),
                 target_description: "10.0.0.2".into(),
@@ -1391,9 +1408,9 @@ mod tests {
     #[gpui::test]
     fn default_new_chat_host_routes_new_chat_to_matching_repo(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = crate::shell::tests::window(cx);
-        let mac_project = "remote://srv-mac/Users/demo/work/code/ai_scope";
-        let devbox_other = "remote://srv-devbox/data00/demo/work/other";
-        let devbox_scope = "remote://srv-devbox/data00/demo/work/code/ai_scope";
+        let mac_project = "remote://srv-mac/Users/demo/work/code/demo-project";
+        let devbox_other = "remote://srv-demo/workspace/demo/work/other";
+        let devbox_scope = "remote://srv-demo/workspace/demo/work/code/demo-project";
         window
             .update(cx, |shell, _, cx| {
                 cx.set_reduce_motion(true);
@@ -1421,23 +1438,23 @@ mod tests {
                 shell.workspace.project = mac_project.into();
 
                 let resolved = shell.resolve_project_on_host(
-                    "srv-devbox",
+                    "srv-demo",
                     Some(mac_project),
                     &[],
                     &[],
                 );
                 assert_eq!(resolved.as_deref(), Some(devbox_scope));
 
-                shell.set_default_new_chat_host(Some("srv-devbox".into()), cx);
+                shell.set_default_new_chat_host(Some("srv-demo".into()), cx);
                 assert_eq!(
                     shell.effective_new_chat_host().as_deref(),
-                    Some("srv-devbox")
+                    Some("srv-demo")
                 );
                 assert_eq!(
                     cx.global::<crate::settings::Preferences>()
                         .default_new_chat_host
                         .as_deref(),
-                    Some("srv-devbox")
+                    Some("srv-demo")
                 );
 
                 // Disconnected remote host is NOT treated as ready locally.
@@ -1447,7 +1464,7 @@ mod tests {
                     crate::paseo_host::PASEO_HOSTS.into(),
                     serde_json::to_value(disconnected).unwrap(),
                 );
-                assert!(!shell.host_is_ready_locally("srv-devbox"));
+                assert!(!shell.host_is_ready_locally("srv-demo"));
 
                 // Clear default -> falls back to following current project.
                 shell.set_default_new_chat_host(None, cx);
@@ -1472,8 +1489,8 @@ mod tests {
                         .unwrap();
                     let devbox = store
                         .remember_remote_project(
-                            "srv-devbox",
-                            &serde_json::json!({"id": "p-devbox", "cwd": "/data00/demo/work/repo-b"}),
+                            "srv-demo",
+                            &serde_json::json!({"id": "p-devbox", "cwd": "/workspace/demo/work/repo-b"}),
                         )
                         .unwrap();
                     (mac.key, devbox.key)
@@ -1507,7 +1524,7 @@ mod tests {
 
                 let resolved = shell.resolve_draft_target_cwd(
                     draft_id,
-                    "srv-devbox",
+                    "srv-demo",
                     &mac_only,
                     &[],
                     &[],
@@ -1524,7 +1541,7 @@ mod tests {
                 });
                 let resolved_empty = shell.resolve_draft_target_cwd(
                     draft_id,
-                    "srv-devbox",
+                    "srv-demo",
                     &mac_only,
                     &[],
                     &[],
@@ -1533,7 +1550,7 @@ mod tests {
                 assert_eq!(resolved_empty, Some((devbox_other.clone(), false)));
 
                 // Repeat switch click while already connecting must NOT bump route revision.
-                shell.paseo_connecting_host = Some("srv-devbox".into());
+                shell.paseo_connecting_host = Some("srv-demo".into());
                 let before_rev = (shell.navigation_revision, shell.host_route_revision);
                 let mut disconnected = sample_hosts();
                 disconnected[1].connected = false;
@@ -1544,7 +1561,7 @@ mod tests {
                 shell.switch_draft_host(
                     SwitchDraftHost {
                         source_id: draft_id,
-                        server_id: "srv-devbox".into(),
+                        server_id: "srv-demo".into(),
                     },
                     cx,
                 );
@@ -1559,8 +1576,8 @@ mod tests {
     #[gpui::test]
     fn target_host_choice_does_not_leak_source_project_model(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = crate::shell::tests::window(cx);
-        let mac_project = "remote://srv-mac/Users/demo/work/ai_scope";
-        let devbox_project = "remote://srv-devbox/data00/demo/work/ai_scope";
+        let mac_project = "remote://srv-mac/Users/demo/work/demo-project";
+        let devbox_project = "remote://srv-demo/workspace/demo/work/demo-project";
         window
             .update(cx, |shell, _, cx| {
                 shell.workspace.preferences.extra.insert(
@@ -1612,13 +1629,13 @@ mod tests {
                     let mac = store
                         .remember_remote_project(
                             "srv-mac",
-                            &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/ai_scope"}),
+                            &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/demo-project"}),
                         )
                         .unwrap();
                     let devbox = store
                         .remember_remote_project(
-                            "srv-devbox",
-                            &serde_json::json!({"id": "p-devbox", "cwd": "/data00/demo/work/ai_scope"}),
+                            "srv-demo",
+                            &serde_json::json!({"id": "p-devbox", "cwd": "/workspace/demo/work/demo-project"}),
                         )
                         .unwrap();
                     (mac.key, devbox.key)
@@ -1660,7 +1677,7 @@ mod tests {
                 let revision = (shell.navigation_revision, shell.host_route_revision);
                 shell.finish_switch_draft_host(
                     draft_id,
-                    "srv-devbox".into(),
+                    "srv-demo".into(),
                     mac_project.clone(),
                     devbox_project.clone(),
                     true,
@@ -1710,13 +1727,13 @@ mod tests {
                     let mac = store
                         .remember_remote_project(
                             "srv-mac",
-                            &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/ai_scope"}),
+                            &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/demo-project"}),
                         )
                         .unwrap();
                     let devbox = store
                         .remember_remote_project(
-                            "srv-devbox",
-                            &serde_json::json!({"id": "p-devbox", "cwd": "/data00/demo/work/ai_scope"}),
+                            "srv-demo",
+                            &serde_json::json!({"id": "p-devbox", "cwd": "/workspace/demo/work/demo-project"}),
                         )
                         .unwrap();
                     (mac.key, devbox.key)
@@ -1807,46 +1824,46 @@ mod tests {
         let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, window, cx| {
-                let mac_ai = "remote://srv-mac/Users/demo/work/ai_scope".to_owned();
-                let mac_canal = "remote://srv-mac/Users/demo/work/industry-canal-mono".to_owned();
-                let boe_wt = "remote://srv-boe/data00/worktrees/vacation-list-v2".to_owned();
-                let boe_ai = "remote://srv-boe/data00/code/ai_scope".to_owned();
+                let mac_ai = "remote://srv-mac/Users/demo/work/demo-project".to_owned();
+                let mac_canal = "remote://srv-mac/Users/demo/work/demo-repo-c".to_owned();
+                let demo_a_wt = "remote://srv-demo-a/workspace/demo/worktrees/demo-feature".to_owned();
+                let demo_a_ai = "remote://srv-demo-a/workspace/demo/code/demo-project".to_owned();
                 shell.workspace.preferences.extra.insert(
                     crate::paseo_host::PROJECT_SELECTION.into(),
                     serde_json::json!({
                         "defaultNames": [],
-                        "added": [mac_ai, mac_canal, boe_wt]
+                        "added": [mac_ai, mac_canal, demo_a_wt]
                     }),
                 );
                 shell.workspace.preferences.extra.insert(
                     "paseo_environment".into(),
                     serde_json::json!("srv-mac"),
                 );
-                shell.workspace.projects = vec![mac_ai.clone(), mac_canal.clone(), boe_wt.clone()];
+                shell.workspace.projects = vec![mac_ai.clone(), mac_canal.clone(), demo_a_wt.clone()];
                 shell.workspace.project = mac_ai.clone();
 
                 let selection = shell.paseo_remote_project_selection();
                 // Mirrors local visible repos only (not unrelated remote worktrees).
-                assert!(selection.mirror_repos.iter().any(|r| r == "ai_scope"));
-                assert!(selection.mirror_repos.iter().any(|r| r == "industry-canal-mono"));
-                assert!(!selection.mirror_repos.iter().any(|r| r == "vacation-list-v2"));
+                assert!(selection.mirror_repos.iter().any(|r| r == "demo-project"));
+                assert!(selection.mirror_repos.iter().any(|r| r == "demo-repo-c"));
+                assert!(!selection.mirror_repos.iter().any(|r| r == "demo-feature"));
                 assert_eq!(
-                    selection.matches_mirrored_repo(&boe_ai, true),
-                    Some("ai_scope".into())
+                    selection.matches_mirrored_repo(&demo_a_ai, true),
+                    Some("demo-project".into())
                 );
 
                 // Removing a remote project records it in `removed` so auto-mirroring respects it.
-                shell.add_paseo_project(&boe_ai, cx);
-                shell.archive_project(&boe_ai, window, cx);
+                shell.add_paseo_project(&demo_a_ai, cx);
+                shell.archive_project(&demo_a_ai, window, cx);
                 let after_remove = shell.paseo_remote_project_selection();
-                assert!(after_remove.is_removed(&boe_ai));
-                assert_eq!(after_remove.matches_mirrored_repo(&boe_ai, true), None);
+                assert!(after_remove.is_removed(&demo_a_ai));
+                assert_eq!(after_remove.matches_mirrored_repo(&demo_a_ai, true), None);
 
                 // Explicitly re-adding clears `removed`.
-                shell.add_paseo_project(&boe_ai, cx);
+                shell.add_paseo_project(&demo_a_ai, cx);
                 let after_readd = shell.paseo_remote_project_selection();
-                assert!(!after_readd.is_removed(&boe_ai));
-                assert!(after_readd.includes(&boe_ai, "ai_scope", true));
+                assert!(!after_readd.is_removed(&demo_a_ai));
+                assert!(after_readd.includes(&demo_a_ai, "demo-project", true));
             })
             .unwrap();
     }
@@ -1858,37 +1875,37 @@ mod tests {
         let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, window, cx| {
-                let (mac_ai, mac_same_leaf, boe_ai, boe_other) = {
+                let (mac_ai, mac_same_leaf, demo_a_ai, demo_a_other) = {
                     let store = locked(&shell.store).unwrap();
                     let mac_ai = store
                         .remember_remote_project(
                             "srv-mac",
-                            &serde_json::json!({"id": "p-mac-ai", "cwd": "/Users/demo/work/ai_scope"}),
+                            &serde_json::json!({"id": "p-mac-ai", "cwd": "/Users/demo/work/demo-project"}),
                         )
                         .unwrap()
                         .key;
                     let mac_same_leaf = store
                         .remember_remote_project(
                             "srv-mac",
-                            &serde_json::json!({"id": "p-mac-tmp", "cwd": "/Users/demo/tmp/ai_scope"}),
+                            &serde_json::json!({"id": "p-mac-tmp", "cwd": "/Users/demo/tmp/demo-project"}),
                         )
                         .unwrap()
                         .key;
-                    let boe_ai = store
+                    let demo_a_ai = store
                         .remember_remote_project(
-                            "srv-devbox",
-                            &serde_json::json!({"id": "p-boe-ai", "cwd": "/data00/code/ai_scope"}),
+                            "srv-demo",
+                            &serde_json::json!({"id": "p-demo_a-ai", "cwd": "/workspace/demo/code/demo-project"}),
                         )
                         .unwrap()
                         .key;
-                    let boe_other = store
+                    let demo_a_other = store
                         .remember_remote_project(
-                            "srv-devbox",
-                            &serde_json::json!({"id": "p-boe-other", "cwd": "/data00/code/other_repo"}),
+                            "srv-demo",
+                            &serde_json::json!({"id": "p-demo_a-other", "cwd": "/workspace/demo/code/other_repo"}),
                         )
                         .unwrap()
                         .key;
-                    (mac_ai, mac_same_leaf, boe_ai, boe_other)
+                    (mac_ai, mac_same_leaf, demo_a_ai, demo_a_other)
                 };
 
                 shell.workspace.preferences.extra.insert(
@@ -1906,8 +1923,8 @@ mod tests {
                 shell.workspace.projects = vec![
                     mac_ai.clone(),
                     mac_same_leaf.clone(),
-                    boe_ai.clone(),
-                    boe_other.clone(),
+                    demo_a_ai.clone(),
+                    demo_a_other.clone(),
                 ];
                 shell.workspace.project = mac_ai.clone();
                 cx.set_global(shell.workspace.preferences.clone());
@@ -1918,11 +1935,11 @@ mod tests {
                     s1.title = "Mac main".into();
                     s1.has_messages = true;
                     s1.updated_at = 1000;
-                    let mut s2 = store.create("claude", &boe_ai).unwrap();
-                    s2.title = "飞书 /agy · 新任务".into();
+                    let mut s2 = store.create("claude", &demo_a_ai).unwrap();
+                    s2.title = "Chat /agy · 新任务".into();
                     s2.has_messages = true;
                     s2.updated_at = 2000;
-                    let mut s3 = store.create("codex", &boe_ai).unwrap();
+                    let mut s3 = store.create("codex", &demo_a_ai).unwrap();
                     s3.title = "Cross-host subagent".into();
                     s3.has_messages = true;
                     s3.updated_at = 1500;
@@ -1930,13 +1947,13 @@ mod tests {
                     s4.title = "Same host duplicate leaf".into();
                     s4.has_messages = true;
                     s4.updated_at = 1200;
-                    let mut s5 = store.create("codex", &boe_other).unwrap();
+                    let mut s5 = store.create("codex", &demo_a_other).unwrap();
                     s5.title = "Other repo".into();
                     s5.has_messages = true;
                     s5.updated_at = 1300;
                     [s1, s2, s3, s4, s5]
                 };
-                let [mac_id, boe_ai_id, boe_sub_id, mac_dup_id, boe_other_id] = [
+                let [mac_id, demo_a_ai_id, demo_a_sub_id, mac_dup_id, demo_a_other_id] = [
                     sessions[0].id,
                     sessions[1].id,
                     sessions[2].id,
@@ -1952,20 +1969,20 @@ mod tests {
                     serde_json::json!({"paseoAgentId": "ag-mac-main", "bucket": "done"}),
                 );
                 shell.remote_details.insert(
-                    boe_ai_id,
-                    serde_json::json!({"paseoAgentId": "ag-boe-lark", "bucket": "attention"}),
+                    demo_a_ai_id,
+                    serde_json::json!({"paseoAgentId": "ag-demo_a-chat", "bucket": "attention"}),
                 );
                 shell.remote_details.insert(
-                    boe_sub_id,
+                    demo_a_sub_id,
                     serde_json::json!({
-                        "paseoAgentId": "ag-boe-sub",
+                        "paseoAgentId": "ag-demo_a-sub",
                         "paseoSubagentParentId": "ag-mac-main",
                         "paseoSubagentParentServerId": "srv-mac",
                         "bucket": "running"
                     }),
                 );
 
-                // Save a folder on Mac ai_scope.
+                // Save a folder on Mac demo-project.
                 shell.update_groups(cx, |groups| {
                     groups.folders.push(monocode_core::session_groups::Folder {
                         id: "f-mac".into(),
@@ -1977,52 +1994,52 @@ mod tests {
                     });
                 });
 
-                // Default ON: aggregates Mac ai_scope + Devbox ai_scope (excluding same-host leaf & other repo).
+                // Default ON: aggregates Mac demo-project + Devbox demo-project (excluding same-host leaf & other repo).
                 assert!(shell.sidebar_aggregate_hosts_enabled());
                 let ids = shell.sidebar_session_ids(cx);
                 assert!(ids.contains(&mac_id));
-                assert!(ids.contains(&boe_ai_id));
-                assert!(ids.contains(&boe_sub_id));
+                assert!(ids.contains(&demo_a_ai_id));
+                assert!(ids.contains(&demo_a_sub_id));
                 assert!(!ids.contains(&mac_dup_id));
-                assert!(!ids.contains(&boe_other_id));
+                assert!(!ids.contains(&demo_a_other_id));
 
                 // Cross-host subagent nests under its Mac parent instead of showing top-level.
                 let (started, children) = shell.started_groups(&mac_ai, &ids, cx);
-                assert!(children.contains(&boe_sub_id));
-                assert_eq!(started.get(&mac_id), Some(&vec![boe_sub_id]));
+                assert!(children.contains(&demo_a_sub_id));
+                assert_eq!(started.get(&mac_id), Some(&vec![demo_a_sub_id]));
 
                 // Local Mac rows stay untagged; remote rows show host label cleanly.
                 assert_eq!(shell.aggregated_remote_host_label(&mac_ai), None);
                 assert_eq!(
-                    shell.aggregated_remote_host_label(&boe_ai).as_deref(),
-                    Some("devbox-ai")
+                    shell.aggregated_remote_host_label(&demo_a_ai).as_deref(),
+                    Some("demo-host-b")
                 );
 
                 // Open both Mac and Devbox tabs: switching to Devbox keeps Mac tab visible,
                 // preserves Mac's folders, keeps host tags stable, and keeps sidebar_scope unchanged.
                 shell.activate_session(mac_id, window, cx);
                 let scope_on_mac = shell.sidebar_scope();
-                shell.activate_session(boe_ai_id, window, cx);
-                assert_eq!(shell.workspace.project, boe_ai);
+                shell.activate_session(demo_a_ai_id, window, cx);
+                assert_eq!(shell.workspace.project, demo_a_ai);
                 assert_eq!(shell.sidebar_scope(), scope_on_mac);
                 assert_eq!(shell.aggregated_remote_host_label(&mac_ai), None);
                 assert_eq!(
-                    shell.aggregated_remote_host_label(&boe_ai).as_deref(),
-                    Some("devbox-ai")
+                    shell.aggregated_remote_host_label(&demo_a_ai).as_deref(),
+                    Some("demo-host-b")
                 );
                 assert_eq!(shell.project_groups().folders.len(), 1);
                 assert_eq!(shell.project_groups().folders[0].id, "f-mac");
                 let visible_tabs = shell.visible_tabs(cx);
                 assert!(visible_tabs.contains(&crate::workspace::TitleTab::Session(mac_id)));
-                assert!(visible_tabs.contains(&crate::workspace::TitleTab::Session(boe_ai_id)));
+                assert!(visible_tabs.contains(&crate::workspace::TitleTab::Session(demo_a_ai_id)));
 
                 // Toggling aggregation OFF isolates the sidebar back to the single host project.
                 shell.change_session_filter("paseo-aggregate-hosts", cx);
                 assert!(!shell.sidebar_aggregate_hosts_enabled());
                 let single_ids = shell.sidebar_session_ids(cx);
                 assert!(!single_ids.contains(&mac_id));
-                assert!(single_ids.contains(&boe_ai_id));
-                assert_eq!(shell.aggregated_remote_host_label(&boe_ai), None);
+                assert!(single_ids.contains(&demo_a_ai_id));
+                assert_eq!(shell.aggregated_remote_host_label(&demo_a_ai), None);
             })
             .unwrap();
     }
@@ -2051,15 +2068,15 @@ mod tests {
                 _ => Ok(serde_json::json!([])),
             },
         );
-        let boe_server = crate::paseo_host::tests::MockLoopbackHost::spawn(
-            "srv-boe",
+        let demo_a_server = crate::paseo_host::tests::MockLoopbackHost::spawn(
+            "srv-demo-a",
             TOKEN,
             vec!["sessions", "paseo.workspaces"],
             |method, _params| match method {
                 "sessions.list" => Ok(serde_json::json!([
                     {
-                        "id": "lark-ai-new",
-                        "title": "飞书 /agy · 新需求排查",
+                        "id": "chat-ai-new",
+                        "title": "Chat /agy · 新需求排查",
                         "harness": "claude",
                         "model": "claude:opus-4.6",
                         "status": "idle",
@@ -2079,7 +2096,7 @@ mod tests {
         );
 
         let (window, _, _) = crate::shell::tests::window(cx);
-        let (mac_ai, boe_ai, mac_chat_id) = window
+        let (mac_ai, demo_a_ai, mac_chat_id) = window
             .update(cx, |shell, window, cx| {
                 cx.set_reduce_motion(true);
                 shell.remote_dir = temp_dir.clone();
@@ -2090,33 +2107,33 @@ mod tests {
                     .unwrap();
                 shell
                     .remote
-                    .connect("Devbox BOE".into(), boe_server.endpoint.clone(), TOKEN.into())
+                    .connect("Demo Host A".into(), demo_a_server.endpoint.clone(), TOKEN.into())
                     .unwrap();
                 shell
                     .remote
                     .connect("Flaky".into(), flaky_server.endpoint.clone(), TOKEN.into())
                     .unwrap();
-                let (mac_ai, boe_ai, flaky_proj) = {
+                let (mac_ai, demo_a_ai, flaky_proj) = {
                     let store = locked(&shell.store).unwrap();
                     let mac = store
                         .remember_remote_project(
                             "srv-mac",
-                            &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/ai_scope"}),
+                            &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/demo-project"}),
                         )
                         .unwrap();
-                    let boe = store
+                    let demo_a = store
                         .remember_remote_project(
-                            "srv-boe",
-                            &serde_json::json!({"id": "p-boe", "cwd": "/data00/code/ai_scope"}),
+                            "srv-demo-a",
+                            &serde_json::json!({"id": "p-demo_a", "cwd": "/workspace/demo/code/demo-project"}),
                         )
                         .unwrap();
                     let flaky = store
                         .remember_remote_project(
                             "srv-flaky",
-                            &serde_json::json!({"id": "p-flaky", "cwd": "/data00/code/flaky_repo"}),
+                            &serde_json::json!({"id": "p-flaky", "cwd": "/workspace/demo/code/flaky_repo"}),
                         )
                         .unwrap();
-                    (mac.key, boe.key, flaky.key)
+                    (mac.key, demo_a.key, flaky.key)
                 };
                 shell.workspace.preferences.extra.insert(
                     crate::paseo_host::PROJECT_SELECTION.into(),
@@ -2142,12 +2159,12 @@ mod tests {
                             can_retry_direct: false,
                         },
                         RemoteHostInfo {
-                            registration_id: "reg-boe".into(),
-                            server_id: Some("srv-boe".into()),
+                            registration_id: "reg-demo-a".into(),
+                            server_id: Some("srv-demo-a".into()),
                             label: "Devbox · 日常编排".into(),
                             enabled: true,
                             status: "online".into(),
-                            target_description: "ssh://devbox-boe".into(),
+                            target_description: "ssh://demo-host-a".into(),
                             ssh_target: None,
                             is_remote: true,
                             connected: true,
@@ -2168,7 +2185,7 @@ mod tests {
                     ])
                     .unwrap(),
                 );
-                shell.workspace.projects = vec![mac_ai.clone(), boe_ai.clone(), flaky_proj];
+                shell.workspace.projects = vec![mac_ai.clone(), demo_a_ai.clone(), flaky_proj];
                 shell.workspace.project = mac_ai.clone();
                 cx.set_global(shell.workspace.preferences.clone());
                 let mut mac_chat = locked(&shell.store)
@@ -2183,7 +2200,7 @@ mod tests {
                 mac_view.update(cx, |v, _| v.set_remote_client(remote));
                 shell.activate_session(mac_chat_id, window, cx);
                 shell.refresh_background_remote_projects(cx);
-                (mac_ai, boe_ai, mac_chat_id)
+                (mac_ai, demo_a_ai, mac_chat_id)
             })
             .unwrap();
 
@@ -2202,16 +2219,16 @@ mod tests {
                 assert!(shell.sessions[&mac_chat_id].read(cx).remote_error().is_none());
 
                 // New Devbox /ai chat appeared in summaries, Global Agents Main tab, and aggregated sidebar!
-                let new_boe_id = shell
+                let new_demo_a_id = shell
                     .session_summaries
                     .values()
-                    .find(|s| s.cwd == boe_ai && s.title == "飞书 /agy · 新需求排查")
+                    .find(|s| s.cwd == demo_a_ai && s.title == "Chat /agy · 新需求排查")
                     .map(|s| s.id)
                     .expect("new devbox /ai session synced in background");
-                assert!(shell.sidebar_session_ids(cx).contains(&new_boe_id));
+                assert!(shell.sidebar_session_ids(cx).contains(&new_demo_a_id));
                 let snap = shell.global_agents_snapshot(cx);
                 assert!(
-                    snap.main_entries.iter().any(|e| e.id == new_boe_id),
+                    snap.main_entries.iter().any(|e| e.id == new_demo_a_id),
                     "new devbox /ai chat appears in Global Agents Main tab"
                 );
             })
@@ -2230,21 +2247,21 @@ mod tests {
         ));
         std::fs::create_dir_all(&temp_dir).unwrap();
         std::fs::write(temp_dir.join("paseo-host-token"), TOKEN).unwrap();
-        let boe_server = crate::paseo_host::tests::MockLoopbackHost::spawn(
-            "srv-boe",
+        let demo_a_server = crate::paseo_host::tests::MockLoopbackHost::spawn(
+            "srv-demo-a",
             TOKEN,
             vec!["sessions", "paseo.workspaces"],
             |method, _params| match method {
                 "projects.list" => Ok(serde_json::json!([
-                    {"id": "paseo:/data00/code/ai_scope", "cwd": "/data00/code/ai_scope", "name": "ai_scope", "exists": true, "active": true},
-                    {"id": "paseo:/data00/worktrees/old-wt", "cwd": "/data00/worktrees/old-wt", "name": "old-wt", "exists": true, "active": true}
+                    {"id": "paseo:/workspace/demo/code/demo-project", "cwd": "/workspace/demo/code/demo-project", "name": "demo-project", "exists": true, "active": true},
+                    {"id": "paseo:/workspace/demo/worktrees/old-wt", "cwd": "/workspace/demo/worktrees/old-wt", "name": "old-wt", "exists": true, "active": true}
                 ])),
                 "sessions.list" => {
-                    if _params["projectId"].as_str() == Some("paseo:/data00/code/ai_scope") {
+                    if _params["projectId"].as_str() == Some("paseo:/workspace/demo/code/demo-project") {
                         Ok(serde_json::json!([
                             {
-                                "id": "boe-lark-1",
-                                "title": "飞书 /omp · 自动拉取验证",
+                                "id": "demo_a-chat-1",
+                                "title": "Chat /omp · 自动拉取验证",
                                 "harness": "codex",
                                 "model": "codex:gpt-5.4",
                                 "status": "idle",
@@ -2257,10 +2274,10 @@ mod tests {
                         Ok(serde_json::json!([]))
                     }
                 }
-                _ => Err(format!("unexpected boe method {method}")),
+                _ => Err(format!("unexpected demo_a method {method}")),
             },
         );
-        let boe_endpoint = boe_server.endpoint.clone();
+        let demo_a_endpoint = demo_a_server.endpoint.clone();
         let local_server = crate::paseo_host::tests::MockLoopbackHost::spawn(
             "srv-mac",
             TOKEN,
@@ -2268,12 +2285,12 @@ mod tests {
             move |method, params| match method {
                 "paseo.hosts.connect" => {
                     let target = params["serverId"].as_str().unwrap_or("");
-                    if target == "srv-boe" {
+                    if target == "srv-demo-a" {
                         Ok(serde_json::json!({
-                            "serverId": "srv-boe",
+                            "serverId": "srv-demo-a",
                             "label": "Devbox · 日常编排",
                             "status": "online",
-                            "endpoint": boe_endpoint,
+                            "endpoint": demo_a_endpoint,
                             "isRemote": true
                         }))
                     } else {
@@ -2297,11 +2314,11 @@ mod tests {
                     .unwrap()
                     .remember_remote_project(
                         "srv-mac",
-                        &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/ai_scope"}),
+                        &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/demo-project"}),
                     )
                     .unwrap()
                     .key;
-                let old_wt = "remote://srv-boe/data00/worktrees/old-wt".to_owned();
+                let old_wt = "remote://srv-demo-a/workspace/demo/worktrees/old-wt".to_owned();
                 shell.workspace.preferences.extra.insert(
                     crate::paseo_host::PROJECT_SELECTION.into(),
                     serde_json::json!({
@@ -2329,12 +2346,12 @@ mod tests {
                             can_retry_direct: false,
                         },
                         RemoteHostInfo {
-                            registration_id: "reg-boe".into(),
-                            server_id: Some("srv-boe".into()),
+                            registration_id: "reg-demo-a".into(),
+                            server_id: Some("srv-demo-a".into()),
                             label: "Devbox · 日常编排".into(),
                             enabled: true,
                             status: "online".into(),
-                            target_description: "ssh://devbox-boe".into(),
+                            target_description: "ssh://demo-host-a".into(),
                             ssh_target: None,
                             is_remote: true,
                             connected: false,
@@ -2414,17 +2431,17 @@ mod tests {
                 assert!(!shell.paseo_auto_connect_backoff.contains_key("srv-off"));
                 assert!(!shell.paseo_auto_connect_backoff.contains_key("srv-disabled"));
 
-                // devbox-boe auto-connected AND mirrored ai_scope even though selection.added only had old-wt!
-                let boe_ai = "remote://srv-boe/data00/code/ai_scope";
-                assert!(shell.workspace.projects.iter().any(|p| p == boe_ai));
-                assert!(shell.host_is_ready_locally("srv-boe"));
-                let lark_id = shell
+                // demo-host-a auto-connected AND mirrored demo-project even though selection.added only had old-wt!
+                let demo_a_ai = "remote://srv-demo-a/workspace/demo/code/demo-project";
+                assert!(shell.workspace.projects.iter().any(|p| p == demo_a_ai));
+                assert!(shell.host_is_ready_locally("srv-demo-a"));
+                let chat_id = shell
                     .session_summaries
                     .values()
-                    .find(|s| s.cwd == boe_ai && s.title == "飞书 /omp · 自动拉取验证")
+                    .find(|s| s.cwd == demo_a_ai && s.title == "Chat /omp · 自动拉取验证")
                     .map(|s| s.id)
-                    .expect("mirrored devbox ai_scope session loaded on startup auto-connect");
-                assert!(shell.sidebar_session_ids(cx).contains(&lark_id));
+                    .expect("mirrored devbox demo-project session loaded on startup auto-connect");
+                assert!(shell.sidebar_session_ids(cx).contains(&chat_id));
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -2442,15 +2459,15 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
         let has_repo_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let has_repo_a_srv = has_repo_a.clone();
-        let boe_server = crate::paseo_host::tests::MockLoopbackHost::spawn(
-            "srv-boe",
+        let demo_a_server = crate::paseo_host::tests::MockLoopbackHost::spawn(
+            "srv-demo-a",
             TOKEN,
             vec!["sessions", "paseo.workspaces"],
             move |method, params| match method {
                 "projects.list" => {
                     let mut list = vec![serde_json::json!({
-                        "id": "paseo:/data00/code/repo-b",
-                        "cwd": "/data00/code/repo-b",
+                        "id": "paseo:/workspace/demo/code/repo-b",
+                        "cwd": "/workspace/demo/code/repo-b",
                         "name": "repo-b",
                         "exists": true,
                         "active": true
@@ -2459,8 +2476,8 @@ mod tests {
                         list.insert(
                             0,
                             serde_json::json!({
-                                "id": "paseo:/data00/code/repo-a",
-                                "cwd": "/data00/code/repo-a",
+                                "id": "paseo:/workspace/demo/code/repo-a",
+                                "cwd": "/workspace/demo/code/repo-a",
                                 "name": "repo-a",
                                 "exists": true,
                                 "active": true
@@ -2470,10 +2487,10 @@ mod tests {
                     Ok(serde_json::Value::Array(list))
                 }
                 "sessions.list" => {
-                    if params["projectId"].as_str() == Some("paseo:/data00/code/repo-a") {
+                    if params["projectId"].as_str() == Some("paseo:/workspace/demo/code/repo-a") {
                         Ok(serde_json::json!([{
-                            "id": "boe-a-1",
-                            "title": "飞书 /agy · 首次出现 repo-a",
+                            "id": "demo_a-a-1",
+                            "title": "Chat /agy · 首次出现 repo-a",
                             "harness": "claude",
                             "model": "claude:opus-4.6",
                             "status": "idle",
@@ -2497,9 +2514,9 @@ mod tests {
                 shell.remote = Arc::new(monocode_core::remote::Connections::new(&temp_dir));
                 shell
                     .remote
-                    .connect("Devbox BOE".into(), boe_server.endpoint.clone(), TOKEN.into())
+                    .connect("Demo Host A".into(), demo_a_server.endpoint.clone(), TOKEN.into())
                     .unwrap();
-                let (mac_a, boe_b) = {
+                let (mac_a, demo_a_b) = {
                     let store = locked(&shell.store).unwrap();
                     let a = store
                         .remember_remote_project(
@@ -2509,15 +2526,15 @@ mod tests {
                         .unwrap();
                     let b = store
                         .remember_remote_project(
-                            "srv-boe",
-                            &serde_json::json!({"id": "paseo:/data00/code/repo-b", "cwd": "/data00/code/repo-b"}),
+                            "srv-demo-a",
+                            &serde_json::json!({"id": "paseo:/workspace/demo/code/repo-b", "cwd": "/workspace/demo/code/repo-b"}),
                         )
                         .unwrap();
                     (a.key, b.key)
                 };
                 shell.workspace.preferences.extra.insert(
                     crate::paseo_host::PROJECT_SELECTION.into(),
-                    serde_json::json!({"defaultNames": [], "added": [mac_a, boe_b]}),
+                    serde_json::json!({"defaultNames": [], "added": [mac_a, demo_a_b]}),
                 );
                 shell.workspace.preferences.extra.insert(
                     "paseo_environment".into(),
@@ -2539,12 +2556,12 @@ mod tests {
                             can_retry_direct: false,
                         },
                         RemoteHostInfo {
-                            registration_id: "reg-boe".into(),
-                            server_id: Some("srv-boe".into()),
+                            registration_id: "reg-demo-a".into(),
+                            server_id: Some("srv-demo-a".into()),
                             label: "Devbox · 日常编排".into(),
                             enabled: true,
                             status: "online".into(),
-                            target_description: "ssh://devbox-boe".into(),
+                            target_description: "ssh://demo-host-a".into(),
                             ssh_target: None,
                             is_remote: true,
                             connected: true,
@@ -2553,8 +2570,8 @@ mod tests {
                     ])
                     .unwrap(),
                 );
-                shell.paseo_imported_hosts.insert("srv-boe".into());
-                shell.workspace.projects = vec![mac_a.clone(), boe_b];
+                shell.paseo_imported_hosts.insert("srv-demo-a".into());
+                shell.workspace.projects = vec![mac_a.clone(), demo_a_b];
                 shell.workspace.project = mac_a.clone();
                 cx.set_global(shell.workspace.preferences.clone());
 
@@ -2573,16 +2590,16 @@ mod tests {
 
         window
             .update(cx, |shell, _, cx| {
-                let boe_a = "remote://srv-boe/data00/code/repo-a";
-                assert!(shell.workspace.projects.iter().any(|p| p == boe_a));
+                let demo_a_a = "remote://srv-demo-a/workspace/demo/code/repo-a";
+                assert!(shell.workspace.projects.iter().any(|p| p == demo_a_a));
                 assert_eq!(shell.workspace.project, mac_a);
-                let lark_id = shell
+                let chat_id = shell
                     .session_summaries
                     .values()
-                    .find(|s| s.cwd == boe_a && s.title == "飞书 /agy · 首次出现 repo-a")
+                    .find(|s| s.cwd == demo_a_a && s.title == "Chat /agy · 首次出现 repo-a")
                     .map(|s| s.id)
                     .expect("newly active devbox repo-a imported");
-                assert!(shell.sidebar_session_ids(cx).contains(&lark_id));
+                assert!(shell.sidebar_session_ids(cx).contains(&chat_id));
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -2601,8 +2618,8 @@ mod tests {
         std::fs::write(temp_dir.join("paseo-host-token"), TOKEN).unwrap();
         let fail_projects = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let fail_projects_srv = fail_projects.clone();
-        let boe_server = crate::paseo_host::tests::MockLoopbackHost::spawn(
-            "srv-boe",
+        let demo_a_server = crate::paseo_host::tests::MockLoopbackHost::spawn(
+            "srv-demo-a",
             TOKEN,
             vec!["sessions", "paseo.workspaces"],
             move |method, _params| match method {
@@ -2611,16 +2628,16 @@ mod tests {
                         Err("transient directory failure".into())
                     } else {
                         Ok(serde_json::json!([{
-                            "id": "paseo:/data00/code/ai_scope",
-                            "cwd": "/data00/code/ai_scope",
-                            "name": "ai_scope",
+                            "id": "paseo:/workspace/demo/code/demo-project",
+                            "cwd": "/workspace/demo/code/demo-project",
+                            "name": "demo-project",
                             "exists": true,
                             "active": true
                         }]))
                     }
                 }
                 "sessions.list" => Ok(serde_json::json!([{
-                    "id": "boe-after-retry",
+                    "id": "demo_a-after-retry",
                     "title": "Recovered Devbox Chat",
                     "harness": "codex",
                     "model": "codex:gpt-5.4",
@@ -2629,20 +2646,20 @@ mod tests {
                     "paseoBucket": "done",
                     "paseoWorkspaceAnchor": true
                 }])),
-                _ => Err(format!("unexpected boe method {method}")),
+                _ => Err(format!("unexpected demo_a method {method}")),
             },
         );
-        let boe_endpoint = boe_server.endpoint.clone();
+        let demo_a_endpoint = demo_a_server.endpoint.clone();
         let local_server = crate::paseo_host::tests::MockLoopbackHost::spawn(
             "srv-mac",
             TOKEN,
             vec!["sessions", "paseo.workspaces"],
             move |method, _params| match method {
                 "paseo.hosts.connect" => Ok(serde_json::json!({
-                    "serverId": "srv-boe",
+                    "serverId": "srv-demo-a",
                     "label": "Devbox · 日常编排",
                     "status": "online",
-                    "endpoint": boe_endpoint,
+                    "endpoint": demo_a_endpoint,
                     "isRemote": true
                 })),
                 _ => Err(format!("unexpected local method {method}")),
@@ -2663,7 +2680,7 @@ mod tests {
                     .unwrap()
                     .remember_remote_project(
                         "srv-mac",
-                        &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/ai_scope"}),
+                        &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/demo-project"}),
                     )
                     .unwrap()
                     .key;
@@ -2691,12 +2708,12 @@ mod tests {
                             can_retry_direct: false,
                         },
                         RemoteHostInfo {
-                            registration_id: "reg-boe".into(),
-                            server_id: Some("srv-boe".into()),
+                            registration_id: "reg-demo-a".into(),
+                            server_id: Some("srv-demo-a".into()),
                             label: "Devbox · 日常编排".into(),
                             enabled: true,
                             status: "online".into(),
-                            target_description: "ssh://devbox-boe".into(),
+                            target_description: "ssh://demo-host-a".into(),
                             ssh_target: None,
                             is_remote: true,
                             connected: false,
@@ -2721,8 +2738,8 @@ mod tests {
         // Proxy connected (Rust machine saved), but projects.list failed -> NOT imported yet!
         window
             .update(cx, |shell, _, cx| {
-                assert!(shell.remote.machine_for_environment("srv-boe").is_ok());
-                assert!(!shell.paseo_imported_hosts.contains("srv-boe"));
+                assert!(shell.remote.machine_for_environment("srv-demo-a").is_ok());
+                assert!(!shell.paseo_imported_hosts.contains("srv-demo-a"));
                 // Simulate refresh_paseo_hosts now seeing sidecar `connected: true` after backoff expires.
                 let mut hosts = shell.paseo_hosts();
                 hosts[1].connected = true;
@@ -2744,7 +2761,7 @@ mod tests {
 
         window
             .update(cx, |shell, _, _| {
-                assert!(shell.paseo_imported_hosts.contains("srv-boe"));
+                assert!(shell.paseo_imported_hosts.contains("srv-demo-a"));
                 assert!(
                     shell
                         .session_summaries
@@ -2764,25 +2781,25 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 cx.set_reduce_motion(true);
-                let (mac_ai, boe_ai) = {
+                let (mac_ai, demo_a_ai) = {
                     let store = locked(&shell.store).unwrap();
                     let mac = store
                         .remember_remote_project(
                             "srv-mac",
-                            &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/ai_scope"}),
+                            &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/demo-project"}),
                         )
                         .unwrap();
-                    let boe = store
+                    let demo_a = store
                         .remember_remote_project(
-                            "srv-boe",
-                            &serde_json::json!({"id": "p-boe", "cwd": "/data00/code/ai_scope"}),
+                            "srv-demo-a",
+                            &serde_json::json!({"id": "p-demo_a", "cwd": "/workspace/demo/code/demo-project"}),
                         )
                         .unwrap();
-                    (mac.key, boe.key)
+                    (mac.key, demo_a.key)
                 };
                 shell.workspace.preferences.extra.insert(
                     crate::paseo_host::PROJECT_SELECTION.into(),
-                    serde_json::json!({"defaultNames": [], "added": [mac_ai, boe_ai]}),
+                    serde_json::json!({"defaultNames": [], "added": [mac_ai, demo_a_ai]}),
                 );
                 shell.workspace.preferences.extra.insert(
                     "paseo_environment".into(),
@@ -2792,14 +2809,14 @@ mod tests {
                     crate::paseo_host::PASEO_HOSTS.into(),
                     serde_json::to_value(sample_hosts()).unwrap(),
                 );
-                shell.workspace.projects = vec![mac_ai.clone(), boe_ai.clone()];
-                shell.workspace.project = boe_ai.clone();
+                shell.workspace.projects = vec![mac_ai.clone(), demo_a_ai.clone()];
+                shell.workspace.project = demo_a_ai.clone();
                 cx.set_global(shell.workspace.preferences.clone());
 
                 // Blocker #3: unsent draft on Devbox survives reconnect without being marked deleted.
                 let draft = locked(&shell.store)
                     .unwrap()
-                    .create("codex", &boe_ai)
+                    .create("codex", &demo_a_ai)
                     .unwrap();
                 let draft_id = draft.id;
                 shell.add(draft, cx);
@@ -2808,17 +2825,18 @@ mod tests {
                 let reconnect_epoch = shell.next_remote_index_epoch();
                 shell.apply_connected_remote_host(
                     ConnectedRemoteHost {
-                        server_id: "srv-boe".into(),
+                        server_id: "srv-demo-a".into(),
                         label: "Devbox · 日常编排".into(),
-                        projects: vec![boe_ai.clone()],
-                        all_projects: vec![boe_ai.clone()],
+                        projects: vec![demo_a_ai.clone()],
+                        all_projects: vec![demo_a_ai.clone()],
                         labels: HashMap::new(),
                         icons: HashMap::new(),
                         summaries: vec![],
                         retained: HashSet::from([draft_id]),
                         presentation: HashMap::new(),
+                        remote_folders: HashMap::new(),
                         started_by: HashMap::new(),
-                        synced_project_epochs: HashMap::from([(boe_ai.clone(), reconnect_epoch)]),
+                        synced_project_epochs: HashMap::from([(demo_a_ai.clone(), reconnect_epoch)]),
                     },
                     cx,
                 );
@@ -2835,7 +2853,7 @@ mod tests {
                         .remote_projects()
                         .unwrap()
                         .into_values()
-                        .find(|p| p.key == boe_ai)
+                        .find(|p| p.key == demo_a_ai)
                         .unwrap();
                     store
                         .register_remote_summary(
@@ -2854,22 +2872,23 @@ mod tests {
                 let fg_id = fg_session.id;
                 shell.add(fg_session, cx);
                 let _ = shell.ensure_session(fg_id, cx);
-                let fg_epoch = shell.bump_remote_index_epoch(&boe_ai);
+                let fg_epoch = shell.bump_remote_index_epoch(&demo_a_ai);
                 assert!(fg_epoch > stale_connect_epoch);
                 shell.apply_connected_remote_host(
                     ConnectedRemoteHost {
-                        server_id: "srv-boe".into(),
+                        server_id: "srv-demo-a".into(),
                         label: "Devbox · 日常编排".into(),
-                        projects: vec![boe_ai.clone()],
-                        all_projects: vec![boe_ai.clone()],
+                        projects: vec![demo_a_ai.clone()],
+                        all_projects: vec![demo_a_ai.clone()],
                         labels: HashMap::new(),
                         icons: HashMap::new(),
                         summaries: vec![],
                         retained: HashSet::from([draft_id]),
                         presentation: HashMap::new(),
+                        remote_folders: HashMap::new(),
                         started_by: HashMap::new(),
                         synced_project_epochs: HashMap::from([(
-                            boe_ai.clone(),
+                            demo_a_ai.clone(),
                             stale_connect_epoch,
                         )]),
                     },
@@ -2910,7 +2929,7 @@ mod tests {
 
         window
             .update(cx, |shell, _, _| {
-                let mac_ai = "remote://srv-mac/Users/demo/work/ai_scope";
+                let mac_ai = "remote://srv-mac/Users/demo/work/demo-project";
                 let folder = shell.groups[mac_ai]
                     .folder("agg-folder")
                     .expect("owner folder exists");
@@ -2935,20 +2954,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("paseo-host-token"), TOKEN).unwrap();
 
-        let boe_old = "remote://srv-boe/data00/old/ai_scope";
-        let boe_new = "remote://srv-boe/data00/new/ai_scope";
-        let boe_other = "remote://srv-boe/data00/other/repo-b";
-        let mac_ai = "remote://srv-mac/Users/demo/work/ai_scope";
+        let demo_a_old = "remote://srv-demo-a/workspace/demo/old/demo-project";
+        let demo_a_new = "remote://srv-demo-a/workspace/demo/new/demo-project";
+        let demo_a_other = "remote://srv-demo-a/workspace/demo/other/repo-b";
+        let mac_ai = "remote://srv-mac/Users/demo/work/demo-project";
 
-        let boe_host = crate::paseo_host::tests::MockLoopbackHost::spawn(
-            "srv-boe",
+        let demo_a_host = crate::paseo_host::tests::MockLoopbackHost::spawn(
+            "srv-demo-a",
             TOKEN,
             vec!["sessions", "paseo.workspaces"],
             move |method, params| match method {
                 "projects.list" => Ok(serde_json::json!([
-                    {"id": "p-old", "cwd": "/data00/old/ai_scope", "name": "ai_scope", "exists": true, "active": true},
-                    {"id": "p-new", "cwd": "/data00/new/ai_scope", "name": "ai_scope", "exists": true, "active": true},
-                    {"id": "p-other", "cwd": "/data00/other/repo-b", "name": "repo-b", "exists": true, "active": true}
+                    {"id": "p-old", "cwd": "/workspace/demo/old/demo-project", "name": "demo-project", "exists": true, "active": true},
+                    {"id": "p-new", "cwd": "/workspace/demo/new/demo-project", "name": "demo-project", "exists": true, "active": true},
+                    {"id": "p-other", "cwd": "/workspace/demo/other/repo-b", "name": "repo-b", "exists": true, "active": true}
                 ])),
                 "sessions.list" => match params["projectId"].as_str() {
                     Some("p-new") => Ok(serde_json::json!([{
@@ -2963,20 +2982,20 @@ mod tests {
                     }])),
                     _ => Ok(serde_json::json!([])),
                 },
-                other => Err(format!("unexpected boe rpc {other}")),
+                other => Err(format!("unexpected demo_a rpc {other}")),
             },
         );
-        let boe_endpoint = boe_host.endpoint.clone();
+        let demo_a_endpoint = demo_a_host.endpoint.clone();
         let mac_host = crate::paseo_host::tests::MockLoopbackHost::spawn(
             "srv-mac",
             TOKEN,
             vec!["sessions", "paseo.workspaces"],
             move |method, _| match method {
                 "paseo.hosts.connect" => Ok(serde_json::json!({
-                    "serverId": "srv-boe",
+                    "serverId": "srv-demo-a",
                     "label": "Devbox · 日常编排",
                     "status": "online",
-                    "endpoint": boe_endpoint,
+                    "endpoint": demo_a_endpoint,
                     "isRemote": true,
                 })),
                 other => Err(format!("unexpected mac rpc {other}")),
@@ -2997,7 +3016,7 @@ mod tests {
                     .remote
                     .connect(
                         "Devbox · 日常编排".into(),
-                        boe_host.endpoint.clone(),
+                        demo_a_host.endpoint.clone(),
                         TOKEN.into(),
                     )
                     .unwrap();
@@ -3006,20 +3025,20 @@ mod tests {
                     store
                         .remember_remote_project(
                             "srv-mac",
-                            &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/ai_scope"}),
+                            &serde_json::json!({"id": "p-mac", "cwd": "/Users/demo/work/demo-project"}),
                         )
                         .unwrap();
                     store
                         .remember_remote_project(
-                            "srv-boe",
-                            &serde_json::json!({"id": "p-other", "cwd": "/data00/other/repo-b"}),
+                            "srv-demo-a",
+                            &serde_json::json!({"id": "p-other", "cwd": "/workspace/demo/other/repo-b"}),
                         )
                         .unwrap();
                 }
-                shell.workspace.projects = vec![mac_ai.into(), boe_other.into()];
+                shell.workspace.projects = vec![mac_ai.into(), demo_a_other.into()];
                 shell.workspace.project = mac_ai.into();
-                shell.paseo_imported_hosts.insert("srv-boe".into());
-                shell.workspace.preferences.default_new_chat_host = Some("srv-boe".into());
+                shell.paseo_imported_hosts.insert("srv-demo-a".into());
+                shell.workspace.preferences.default_new_chat_host = Some("srv-demo-a".into());
                 shell.workspace.preferences.extra.insert(
                     "paseo_environment".into(),
                     serde_json::json!("srv-mac"),
@@ -3028,16 +3047,16 @@ mod tests {
                     crate::paseo_host::PROJECT_SELECTION.into(),
                     serde_json::json!({
                         "defaultNames": [],
-                        "added": [mac_ai, boe_other],
-                        "removed": [boe_old]
+                        "added": [mac_ai, demo_a_other],
+                        "removed": [demo_a_old]
                     }),
                 );
                 shell.workspace.preferences.extra.insert(
                     "paseo_all_projects".into(),
-                    serde_json::json!([mac_ai, boe_old, boe_other]),
+                    serde_json::json!([mac_ai, demo_a_old, demo_a_other]),
                 );
                 let mut hosts = sample_hosts();
-                hosts[1].server_id = Some("srv-boe".into());
+                hosts[1].server_id = Some("srv-demo-a".into());
                 hosts[1].connected = true;
                 shell.workspace.preferences.extra.insert(
                     crate::paseo_host::PASEO_HOSTS.into(),
@@ -3045,22 +3064,22 @@ mod tests {
                 );
                 cx.set_global(shell.workspace.preferences.clone());
 
-                // Round 2 Blocker #2: `resolve_project_on_host` must skip archived `boe_old`
-                // and pick non-removed `boe_other` instead of resurrecting `boe_old`.
+                // Round 2 Blocker #2: `resolve_project_on_host` must skip archived `demo_a_old`
+                // and pick non-removed `demo_a_other` instead of resurrecting `demo_a_old`.
                 let resolved =
-                    shell.resolve_project_on_host("srv-boe", Some(mac_ai), &[], &[]);
+                    shell.resolve_project_on_host("srv-demo-a", Some(mac_ai), &[], &[]);
                 assert_eq!(
                     resolved.as_deref(),
-                    Some(boe_other),
+                    Some(demo_a_other),
                     "default host routing must not select or resurrect an archived project"
                 );
                 assert!(
-                    !shell.workspace.projects.iter().any(|p| p == boe_old),
+                    !shell.workspace.projects.iter().any(|p| p == demo_a_old),
                     "archived old path remains out of workspace.projects"
                 );
 
-                // Round 2 Blocker #3: archiving `/data00/old/ai_scope` must NOT block
-                // discovering `/data00/new/ai_scope` on the same connected Devbox.
+                // Round 2 Blocker #3: archiving `/workspace/demo/old/demo-project` must NOT block
+                // discovering `/workspace/demo/new/demo-project` on the same connected Devbox.
                 shell.discover_mirrored_remote_projects(cx);
             })
             .unwrap();
@@ -3074,19 +3093,19 @@ mod tests {
         window
             .update(cx, |shell, window, cx| {
                 assert!(
-                    shell.workspace.projects.iter().any(|p| p == boe_new),
-                    "newly active non-removed checkout `/data00/new/ai_scope` must be discovered: {:?}",
+                    shell.workspace.projects.iter().any(|p| p == demo_a_new),
+                    "newly active non-removed checkout `/workspace/demo/new/demo-project` must be discovered: {:?}",
                     shell.workspace.projects
                 );
                 assert!(
-                    !shell.workspace.projects.iter().any(|p| p == boe_old),
-                    "archived `/data00/old/ai_scope` must remain archived"
+                    !shell.workspace.projects.iter().any(|p| p == demo_a_old),
+                    "archived `/workspace/demo/old/demo-project` must remain archived"
                 );
                 assert!(
                     shell
                         .session_summaries
                         .values()
-                        .any(|s| s.cwd == boe_new && s.title == "/ai in new checkout"),
+                        .any(|s| s.cwd == demo_a_new && s.title == "/ai in new checkout"),
                     "session in newly discovered checkout must be imported"
                 );
 
@@ -3094,7 +3113,7 @@ mod tests {
                 // `new_chat` creation is still in flight must NOT resurrect it into
                 // `workspace.projects` or clear `archived_projects`.
                 shell.new_chat(cx);
-                shell.archive_project(boe_new, window, cx);
+                shell.archive_project(demo_a_new, window, cx);
             })
             .unwrap();
 
@@ -3103,12 +3122,12 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 assert!(
-                    !shell.workspace.projects.iter().any(|p| p == boe_new),
+                    !shell.workspace.projects.iter().any(|p| p == demo_a_new),
                     "archived target project must not be re-added by in-flight create_session_in_project: {:?}",
                     shell.workspace.projects
                 );
                 assert!(
-                    shell.workspace.archived_projects.iter().any(|p| p == boe_new),
+                    shell.workspace.archived_projects.iter().any(|p| p == demo_a_new),
                     "archived_projects entry must remain intact"
                 );
                 let sel = crate::paseo_host::ProjectSelection::read(
@@ -3118,24 +3137,24 @@ mod tests {
                         .extra
                         .get(crate::paseo_host::PROJECT_SELECTION),
                 );
-                assert!(sel.is_removed(boe_new), "ProjectSelection.removed remains set");
+                assert!(sel.is_removed(demo_a_new), "ProjectSelection.removed remains set");
                 assert!(
                     !shell
                         .session_summaries
                         .values()
-                        .any(|s| s.cwd == boe_new && !s.has_messages),
+                        .any(|s| s.cwd == demo_a_new && !s.has_messages),
                     "orphaned blank draft for archived project must not be added to Shell"
                 );
 
                 // Round 4 Blocker: re-adding an archived Paseo project via `add_paseo_project`
                 // ("Add Project" menu) must also clear `workspace.archived_projects` so subsequent
                 // `new_chat` succeeds instead of discarding the new draft.
-                shell.add_paseo_project(boe_new, cx);
+                shell.add_paseo_project(demo_a_new, cx);
                 assert!(
-                    !shell.workspace.archived_projects.iter().any(|p| p == boe_new),
+                    !shell.workspace.archived_projects.iter().any(|p| p == demo_a_new),
                     "re-adding via add_paseo_project must clear archived_projects"
                 );
-                shell.workspace.project = boe_new.into();
+                shell.workspace.project = demo_a_new.into();
                 shell.new_chat(cx);
             })
             .unwrap();
@@ -3148,39 +3167,39 @@ mod tests {
                     shell
                         .session_summaries
                         .values()
-                        .any(|s| s.cwd == boe_new && !s.has_messages),
+                        .any(|s| s.cwd == demo_a_new && !s.has_messages),
                     "new_chat must succeed after re-adding an archived Paseo project"
                 );
 
-                // Round 5 Blocker: archive `boe_new`, then jump back to it via history (so
-                // `workspace.project == boe_new` while archived) with follow-current-project;
+                // Round 5 Blocker: archive `demo_a_new`, then jump back to it via history (so
+                // `workspace.project == demo_a_new` while archived) with follow-current-project;
                 // pressing `new_chat` explicitly inside it must succeed and restore both archive
                 // stores consistently instead of dropping the new draft.
-                shell.archive_project(boe_new, window, cx);
+                shell.archive_project(demo_a_new, window, cx);
                 shell.workspace.preferences.default_new_chat_host = None;
-                shell.workspace.project = boe_new.into();
+                shell.workspace.project = demo_a_new.into();
                 shell.workspace.active = None;
-                assert!(shell.project_is_archived_or_removed(boe_new));
+                assert!(shell.project_is_archived_or_removed(demo_a_new));
                 // Closing the last history tab of an archived project triggers
                 // `ensure_project_session` (`only_if_empty = true`); it must NOT restore
                 // the archived project.
                 shell.ensure_project_session(window, cx);
                 assert!(
-                    shell.project_is_archived_or_removed(boe_new)
-                        && !shell.workspace.projects.iter().any(|p| p == boe_new),
+                    shell.project_is_archived_or_removed(demo_a_new)
+                        && !shell.workspace.projects.iter().any(|p| p == demo_a_new),
                     "ensure_project_session must not resurrect an archived project"
                 );
                 let before_blanks = shell
                     .session_summaries
                     .values()
-                    .filter(|s| s.cwd == boe_new && !s.has_messages)
+                    .filter(|s| s.cwd == demo_a_new && !s.has_messages)
                     .count();
                 shell.new_chat(cx);
                 assert_eq!(
                     shell
                         .session_summaries
                         .values()
-                        .filter(|s| s.cwd == boe_new && !s.has_messages)
+                        .filter(|s| s.cwd == demo_a_new && !s.has_messages)
                         .count(),
                     before_blanks
                 );
@@ -3192,18 +3211,18 @@ mod tests {
         window
             .update(cx, |shell, _, _| {
                 assert!(
-                    shell.workspace.projects.iter().any(|p| p == boe_new),
+                    shell.workspace.projects.iter().any(|p| p == demo_a_new),
                     "explicit new_chat inside archived current project restores project"
                 );
                 assert!(
-                    !shell.project_is_archived_or_removed(boe_new),
+                    !shell.project_is_archived_or_removed(demo_a_new),
                     "explicit new_chat clears both archived_projects and ProjectSelection.removed"
                 );
                 assert!(
                     shell
                         .session_summaries
                         .values()
-                        .filter(|s| s.cwd == boe_new && !s.has_messages)
+                        .filter(|s| s.cwd == demo_a_new && !s.has_messages)
                         .count()
                         >= 2,
                     "explicit new_chat inside archived current project creates the draft"
@@ -3221,16 +3240,16 @@ mod tests {
         window
             .update(cx, |shell, _, _| {
                 let mac_canal = "remote://srv-mac/Users/demo/work/canal-mono".to_owned();
-                let mac_ai = "remote://srv-mac/Users/demo/work/ai_scope".to_owned();
-                let boe_ai = "remote://srv-boe/remote/code/ai_scope".to_owned();
-                let ai_host_ai = "remote://srv-ai/remote/code/ai_scope".to_owned();
+                let mac_ai = "remote://srv-mac/Users/demo/work/demo-project".to_owned();
+                let demo_a_ai = "remote://srv-demo-a/remote/code/demo-project".to_owned();
+                let ai_host_ai = "remote://srv-ai/remote/code/demo-project".to_owned();
                 let ai_host_canal = "remote://srv-ai/remote/code/canal-mono".to_owned();
 
                 shell.workspace.preferences.extra.insert(
                     crate::paseo_host::PROJECT_SELECTION.into(),
                     serde_json::json!({
                         "defaultNames": [],
-                        "added": [&mac_canal, &mac_ai, &boe_ai, &ai_host_ai]
+                        "added": [&mac_canal, &mac_ai, &demo_a_ai, &ai_host_ai]
                     }),
                 );
                 shell.workspace.preferences.extra.insert(
@@ -3243,10 +3262,10 @@ mod tests {
                 );
                 shell.workspace.preferences.extra.insert(
                     "paseo_all_projects".into(),
-                    serde_json::json!([&mac_canal, &mac_ai, &boe_ai, &ai_host_ai, &ai_host_canal]),
+                    serde_json::json!([&mac_canal, &mac_ai, &demo_a_ai, &ai_host_ai, &ai_host_canal]),
                 );
                 shell.workspace.projects =
-                    vec![mac_canal.clone(), mac_ai, boe_ai, ai_host_ai.clone()];
+                    vec![mac_canal.clone(), mac_ai, demo_a_ai, ai_host_ai.clone()];
                 shell.workspace.project = mac_canal.clone();
 
                 assert!(

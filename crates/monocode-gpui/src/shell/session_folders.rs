@@ -234,6 +234,7 @@ impl Shell {
                     && this.sessions.contains_key(&id)
                     && this.ensure_groups_for(&project)
                 {
+                    let before = this.groups.get(&project).cloned().unwrap_or_default();
                     let groups = this.groups.entry(project.clone()).or_default();
                     match target {
                         Target::Existing(folder) => groups.add_to_folder(folder, id),
@@ -245,10 +246,12 @@ impl Shell {
                         Target::Dismiss => {}
                     }
                     let groups = groups.clone();
+                    let groups_for_sync = groups.clone();
                     let project = project.clone();
                     this.store_write("save the session folder", cx, move |store| {
                         store.save_groups(&project, &groups)
                     });
+                    this.sync_local_group_changes(&before, &groups_for_sync, cx);
                     this.sessions[&id].update(cx, |session, cx| session.folder_chosen(cx));
                     this.invalidate_chrome(cx);
                 }

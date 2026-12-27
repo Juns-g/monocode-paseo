@@ -158,6 +158,26 @@ function readableAgentTitle(a) {
   }
   return raw;
 }
+const MONOCODE_FOLDER_ID_MAX=128,MONOCODE_FOLDER_NAME_MAX=80,MONOCODE_FOLDER_COLOR_MAX=32;
+export function normalizeMonocodeFolder(raw){
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return null;
+  const id=typeof raw.id==='string'?raw.id.trim():'';
+  const name=typeof raw.name==='string'?raw.name.trim():'';
+  if(!id||id.length>MONOCODE_FOLDER_ID_MAX||!name||name.length>MONOCODE_FOLDER_NAME_MAX)return null;
+  const out={id,name};
+  if(Number.isSafeInteger(raw.colorIndex)&&raw.colorIndex>=1&&raw.colorIndex<=8)out.colorIndex=raw.colorIndex;
+  if(typeof raw.customColor==='string'){
+    const customColor=raw.customColor.trim();
+    if(customColor&&customColor.length<=MONOCODE_FOLDER_COLOR_MAX)out.customColor=customColor;
+  }
+  out.updatedAt=Number.isSafeInteger(raw.updatedAt)&&raw.updatedAt>=0?raw.updatedAt:0;
+  return out;
+}
+function monocodeFolderEqual(a,b){
+  if(a===b)return true;
+  if(!a||!b)return false;
+  return a.id===b.id&&a.name===b.name&&(a.colorIndex??null)===(b.colorIndex??null)&&(a.customColor??null)===(b.customColor??null)&&a.updatedAt===b.updatedAt;
+}
 export function summary(entry,projectId) {
   const a=entry.agent,provider=harness(a.provider),cwd=a.cwd||entry.project.checkout.cwd,agentTitle=readableAgentTitle(a);
   return {id:a.id,projectId,title:((a.labels?.['paseo.parent-agent-id']||(entry.paseoWorkspaceAnchorId&&entry.paseoWorkspaceAnchorId!==a.id))&&agentTitle)||entry.workspace?.title||entry.project.workspaceName||agentTitle||'Paseo agent',harness:provider,cwd,
@@ -166,6 +186,7 @@ export function summary(entry,projectId) {
     needsInput:!!a.pendingPermissions?.length,pinned:!!entry.workspace?.pinnedAt&&!a.archivedAt&&entry.paseoWorkspaceAnchorId===a.id,archived:!!a.archivedAt,
     paseoWorkspaceAnchor:entry.paseoWorkspaceAnchorId===a.id,paseoWorkspaceId:a.workspaceId??null,paseoParentAgentId:entry.paseoParentAgentId??null,paseoArchiveParentAgentId:a.labels?.['paseo.parent-agent-id']??null,paseoSubagentParentId:a.labels?.['paseo.parent-agent-id']??a.labels?.['collab.by']??a.labels?.['parent_agent']??null,paseoSubagentParentServerId:a.labels?.['paseo.parent-server-id']??a.labels?.['collab.server']??null,
     paseoBucket:entry.paseoBucket,paseoStatusEnteredAt:entry.paseoStatusEnteredAt,
+    paseoFolder:normalizeMonocodeFolder(a.metadata?.monocodeFolder),
     branch:entry.project.checkout.currentBranch,providerSessionId:a.persistence?.sessionId};
 }
 // The newest unanswered next-input placeholder of this agent; a later user message, another agent's row or any other plugin row never counts.
@@ -399,6 +420,7 @@ export class PaseoHost {
     if(!entry||entry.agent.workspaceId!==info.workspaceId){this.invalidate();return;}
     const archivedChanged=Boolean(entry.agent.archivedAt)!==Boolean(info.archivedAt);
     const titleChanged=entry.agent.title!==info.title;
+    const folderChanged=!monocodeFolderEqual(normalizeMonocodeFolder(entry.agent.metadata?.monocodeFolder),normalizeMonocodeFolder(info.metadata?.monocodeFolder));
     const statusChanged=entry.agent.status!==info.status
       ||(entry.agent.activeTurn?.turnId??null)!==(info.activeTurn?.turnId??null)
       ||(entry.agent.pendingPermissions?.length??0)!==(info.pendingPermissions?.length??0);
@@ -413,7 +435,7 @@ export class PaseoHost {
     const h=this.histories.get(id);
     if(h){h.dirty=true;h.generation=(h.generation??0)+1;}
     // Status-only patches survive an in-flight directory snapshot (merged on commit) instead of discarding it.
-    if(archivedChanged||titleChanged)this.directoryGeneration++;
+    if(archivedChanged||titleChanged||folderChanged)this.directoryGeneration++;
     else if(statusChanged)entry.statusSeq=++this.statusSeq;
   }
   // Stale directory while disconnected: in-memory snapshot, else (once) the persisted one for the same serverId.
@@ -515,6 +537,53 @@ export class PaseoHost {
         }
       }
       for(const entry of entries.values())entry.projectId=aliases.get(entry.projectId)??entry.projectId;
+      // Remote hosts cannot run Mac realpath/git; use the daemon's own checkout root
+      // (mainRepoRoot || worktreeRoot) so symlinked paths and linked worktrees share one
+      // navigation project without changing existing project IDs or agent execution cwds.
+      if(this.isRemoteHost){
+        const stats=new Map();
+        for(const entry of entries.values()){
+          const pid=entry.projectId;
+          let s=stats.get(pid);
+          if(!s){s={id:pid,repoRoot:null,conflict:false,primary:false,unarchived:0,total:0,updatedAt:0};stats.set(pid,s);}
+          if(!entry.agent.archivedAt)s.unarchived++;
+          s.total++;
+          s.updatedAt=Math.max(s.updatedAt,stamp(entry.agent.updatedAt));
+          const checkout=entry.project?.checkout;
+          const rawRoot=checkout?.isGit!==false?(checkout?.mainRepoRoot||checkout?.worktreeRoot):null;
+          if(typeof rawRoot==='string'&&rawRoot.trim()){
+            const normalized=normalizePosixPath(rawRoot.trim());
+            if(s.repoRoot&&s.repoRoot!==normalized)s.conflict=true;
+            else s.repoRoot=normalized;
+            if(!checkout?.isPaseoOwnedWorktree&&!checkout?.mainRepoRoot)s.primary=true;
+          }
+        }
+        const byRoot=new Map();
+        for(const s of stats.values()){
+          if(!projects.has(s.id)||!s.repoRoot||s.conflict)continue;
+          let list=byRoot.get(s.repoRoot);
+          if(!list){list=[];byRoot.set(s.repoRoot,list);}
+          list.push(s);
+        }
+        const remoteAliases=new Map();
+        for(const group of byRoot.values()){
+          if(group.length<2)continue;
+          group.sort((a,b)=>Number(b.primary)-Number(a.primary)
+            ||b.unarchived-a.unarchived
+            ||b.total-a.total
+            ||b.updatedAt-a.updatedAt
+            ||projects.get(a.id).cwd.length-projects.get(b.id).cwd.length
+            ||a.id.localeCompare(b.id));
+          const winner=group[0].id;
+          for(let i=1;i<group.length;i++){
+            remoteAliases.set(group[i].id,winner);
+            projects.delete(group[i].id);
+          }
+        }
+        if(remoteAliases.size){
+          for(const entry of entries.values())entry.projectId=remoteAliases.get(entry.projectId)??entry.projectId;
+        }
+      }
       // Bots workspaces share one navigation project; execution remains agent-owned.
       const roots=[...projects.values()].sort((a,b)=>a.cwd.length-b.cwd.length);
       for(const root of roots){
@@ -1342,6 +1411,42 @@ export class PaseoHost {
     if(method==='paseo.hosts.connect'){
       if(this.isRemoteHost||!this.hostRegistry)throw Error('远程宿主机不支持嵌套路由连接。');
       return {result:await this.hostRegistry.connect(p)};
+    }
+    if(method==='paseo.setAgentFolders'){
+      const updates=p?.updates;
+      if(!Array.isArray(updates)||updates.length>200)throw Error('Invalid folder updates');
+      const supported=this.client.getLastServerInfoMessage()?.features?.entityMetadata===true&&typeof this.client.setAgentMetadata==='function';
+      if(!supported)return {result:{supported:false,updated:0,failed:0,succeeded:[]}};
+      let updated=0,failed=0;
+      const succeeded=[];
+      let cursor=0;
+      const worker=async()=>{
+        while(cursor<updates.length){
+          const item=updates[cursor++];
+          const agentId=typeof item?.agentId==='string'?item.agentId.trim():'';
+          if(!agentId||parseProviderSubagentId(agentId))continue;
+          const folder=item.folder==null?null:normalizeMonocodeFolder(item.folder);
+          if(item.folder!=null&&!folder){failed++;continue;}
+          try{
+            await this.client.setAgentMetadata(agentId,{monocodeFolder:folder});
+            this.identity();
+            const entry=this.entries.get(agentId);
+            if(entry){
+              const nextMeta={...(entry.agent.metadata??{})};
+              if(folder)nextMeta.monocodeFolder=folder;
+              else delete nextMeta.monocodeFolder;
+              entry.agent={...entry.agent,metadata:nextMeta};
+              this.bumpAgentMutation(agentId,false);
+            }
+            updated++;
+            succeeded.push(agentId);
+          }catch{
+            failed++;
+          }
+        }
+      };
+      await Promise.all(Array.from({length:Math.min(4,Math.max(1,updates.length))},worker));
+      return {result:{supported:true,updated,failed,succeeded}};
     }
     if(method==='environment.describe')return {result:{protocolVersion:1,environmentId:this.serverId,name:`Paseo ${this.client.getLastServerInfoMessage()?.version??''}`,
       platform:process.platform,providers:[...new Set((this.connected?await this.providers():this.providerCache?.rows??[]).map(harness))],capabilities:this.capabilities()}};

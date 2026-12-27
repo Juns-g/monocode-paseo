@@ -303,6 +303,7 @@ impl QuestionCard {
                         .aria_label(label.clone())
                         .aria_selected(selected)
                         .group("question-option")
+                        .when(live, |d| d.cursor_pointer())
                         .flex()
                         .items_start()
                         .gap(px(12.))
@@ -469,11 +470,12 @@ impl QuestionCard {
         let item = &self.request.items[ix];
         let field = &self.fields[ix];
         let typing = field.focus_handle(cx).is_focused(window);
+        let typed = item.allow_custom && !field.read(cx).content.trim().is_empty();
         let ready = self.answered(ix, cx);
         let last = ix + 1 == self.request.items.len();
         // Single choices advance on click; a typed or multiple answer needs a
         // button. A revisited page offers the way forward too.
-        let proceed = ready && (item.multiple || typing || ix < self.reached || !item.allow_custom);
+        let proceed = ready && (item.multiple || typed || ix < self.reached || !item.allow_custom);
         div()
             .m(px(6.))
             .mt(px(4.))
@@ -554,6 +556,7 @@ fn footer_button(
         .id(id)
         .role(Role::Button)
         .aria_label(label)
+        .cursor_pointer()
         .flex_shrink_0()
         .h(px(28.))
         .px(px(12.))
@@ -951,5 +954,242 @@ mod tests {
                 assert_eq!(gpui::backdrop_blur_spec(&surface), None);
             })
             .unwrap();
+    }
+
+    fn click_with_redraw(visual: &mut VisualTestContext, selector: &'static str) {
+        visual.refresh().unwrap();
+        let center = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_mouse_move(center, None, Default::default());
+        visual.simulate_mouse_down(center, MouseButton::Left, Default::default());
+        // Real clicks span at least one rendered frame between press and release.
+        visual.refresh().unwrap();
+        visual.simulate_mouse_up(center, MouseButton::Left, Default::default());
+        visual.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn typed_single_and_text_answers_keep_footer_buttons_clickable_across_focus_loss(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let request = Question {
+            id: "focus-loss".into(),
+            title: "Focus loss".into(),
+            auto_resolve_at: None,
+            items: vec![
+                QuestionItem {
+                    id: "text".into(),
+                    prompt: "Free text".into(),
+                    multiple: false,
+                    allow_custom: true,
+                    options: Vec::new(),
+                },
+                QuestionItem {
+                    id: "single-skip".into(),
+                    prompt: "Single with custom skip".into(),
+                    multiple: false,
+                    allow_custom: true,
+                    options: vec![option("One"), option("Two")],
+                },
+                QuestionItem {
+                    id: "single-submit".into(),
+                    prompt: "Single with custom submit".into(),
+                    multiple: false,
+                    allow_custom: true,
+                    options: vec![option("Alpha"), option("Beta")],
+                },
+            ],
+        };
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| QuestionCard::new(request, cx))
+            })
+            .unwrap()
+        });
+        let replies: Replies = Rc::new(RefCell::new(Vec::new()));
+        let output = replies.clone();
+        let _events = window
+            .update(cx, |_, _, cx| {
+                cx.subscribe(&cx.entity(), move |_, _, reply: &Answered, _| {
+                    output.borrow_mut().push(reply.answers.clone())
+                })
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        // Step 0: focus custom input, type text, then click Next across a frame boundary.
+        window
+            .update(visual, |card, window, cx| {
+                let focus = card.fields[0].focus_handle(cx);
+                window.focus(&focus, cx);
+                card.fields[0].update(cx, |field, cx| field.set_text("custom text".into(), cx));
+            })
+            .unwrap();
+        click_with_redraw(visual, "question-continue");
+        window
+            .update(visual, |card, _, _| assert_eq!(card.step, 1))
+            .unwrap();
+
+        // Step 1: focus custom input, type text, then click Skip across a frame boundary;
+        // Skip must not shift out from under the cursor when the input loses focus.
+        window
+            .update(visual, |card, window, cx| {
+                let focus = card.fields[1].focus_handle(cx);
+                window.focus(&focus, cx);
+                card.fields[1].update(cx, |field, cx| field.set_text("draft".into(), cx));
+            })
+            .unwrap();
+        click_with_redraw(visual, "question-skip");
+        window
+            .update(visual, |card, _, _| assert_eq!(card.step, 2))
+            .unwrap();
+
+        // Step 2: focus custom input on final single-select page, click Submit across a redraw.
+        window
+            .update(visual, |card, window, cx| {
+                let focus = card.fields[2].focus_handle(cx);
+                window.focus(&focus, cx);
+                card.fields[2].update(cx, |field, cx| field.set_text("final custom".into(), cx));
+            })
+            .unwrap();
+        click_with_redraw(visual, "question-continue");
+        assert_eq!(
+            *replies.borrow(),
+            vec![Some(vec![
+                vec!["custom text".to_owned()],
+                Vec::new(),
+                vec!["final custom".to_owned()],
+            ])]
+        );
+    }
+
+    struct OverlayHost {
+        card: Option<Entity<QuestionCard>>,
+        overlay: Overlay,
+        composer_focus: FocusHandle,
+        _sub: Option<Subscription>,
+    }
+
+    impl Render for OverlayHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let composer = div().w_full().h(px(110.)).into_any_element();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0())
+                .child(div().w_full().px(px(16.)).pb(px(8.)).child(
+                    self.overlay.wrap(
+                        composer,
+                        self.card.as_ref(),
+                        &self.composer_focus,
+                        window,
+                        cx,
+                    ),
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn single_and_multi_select_options_click_reliably_in_overlay_with_motion_enabled(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let request = Question {
+            id: "overlay-click".into(),
+            title: "Overlay click".into(),
+            auto_resolve_at: None,
+            items: vec![
+                QuestionItem {
+                    id: "single-1".into(),
+                    prompt: "First single".into(),
+                    multiple: false,
+                    allow_custom: true,
+                    options: vec![option("One"), option("Two")],
+                },
+                QuestionItem {
+                    id: "single-2".into(),
+                    prompt: "Second single".into(),
+                    multiple: false,
+                    allow_custom: true,
+                    options: vec![option("Left"), option("Right")],
+                },
+                QuestionItem {
+                    id: "multi".into(),
+                    prompt: "Multi".into(),
+                    multiple: true,
+                    allow_custom: true,
+                    options: vec![option("X"), option("Y")],
+                },
+            ],
+        };
+        let replies: Replies = Rc::new(RefCell::new(Vec::new()));
+        let output = replies.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                let card = cx.new(|cx| QuestionCard::new(request, cx));
+                cx.new(|cx| {
+                    let sub = cx.subscribe(
+                        &card,
+                        move |this: &mut OverlayHost, _, reply: &Answered, cx| {
+                            output.borrow_mut().push(reply.answers.clone());
+                            if let Some(card) = this.card.take() {
+                                this.overlay.release(card, cx);
+                            }
+                            cx.notify();
+                        },
+                    );
+                    OverlayHost {
+                        card: Some(card),
+                        overlay: Overlay::default(),
+                        composer_focus: cx.focus_handle(),
+                        _sub: Some(sub),
+                    }
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        // Focus custom field with text, then click a single-select option directly across a redraw.
+        window
+            .update(visual, |host, window, cx| {
+                let card = host.card.as_ref().unwrap().clone();
+                card.update(cx, |card, cx| {
+                    let focus = card.fields[0].focus_handle(cx);
+                    window.focus(&focus, cx);
+                    card.fields[0].update(cx, |field, cx| field.set_text("discard me".into(), cx));
+                });
+            })
+            .unwrap();
+        click_with_redraw(visual, "question-option-0-1");
+        window
+            .update(visual, |host, _, cx| {
+                assert_eq!(host.card.as_ref().unwrap().read(cx).step, 1);
+            })
+            .unwrap();
+
+        // Click second single-select option even while turns > 0.
+        click_with_redraw(visual, "question-option-1-0");
+        window
+            .update(visual, |host, _, cx| {
+                assert_eq!(host.card.as_ref().unwrap().read(cx).step, 2);
+            })
+            .unwrap();
+
+        // Select two multi-select options and submit across redraws.
+        click_with_redraw(visual, "question-option-2-0");
+        click_with_redraw(visual, "question-option-2-1");
+        click_with_redraw(visual, "question-continue");
+        assert_eq!(
+            *replies.borrow(),
+            vec![Some(vec![
+                vec!["Two".to_owned()],
+                vec!["Left".to_owned()],
+                vec!["X".to_owned(), "Y".to_owned()],
+            ])]
+        );
     }
 }

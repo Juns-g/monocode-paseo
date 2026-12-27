@@ -2,7 +2,7 @@
 //! sessionWorkItem.ts's URL parsing, without their storage.
 use chrono::{Datelike, Duration, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// sessionFolders.ts's `SessionFolder`.
@@ -21,7 +21,7 @@ pub struct Folder {
     pub custom_color: Option<String>,
 }
 
-/// A project's folders, and whether its Pinned and Reminders groups are folded.
+/// A project's folders, custom pinned order, and whether its Pinned and Reminders groups are folded.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Groups {
     #[serde(default)]
@@ -30,6 +30,9 @@ pub struct Groups {
     pub pinned_collapsed: bool,
     #[serde(default)]
     pub reminders_collapsed: bool,
+    /// Custom top-to-bottom order for loose pinned sessions in the sidebar.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_order: Vec<i64>,
 }
 
 impl Groups {
@@ -131,6 +134,356 @@ impl Groups {
             f.custom_color = None;
         }
     }
+    /// Removes sessions from custom pinned order (e.g. when unpinned).
+    pub fn remove_pinned(&mut self, sessions: &[i64]) -> bool {
+        let before = self.pinned_order.len();
+        self.pinned_order.retain(|id| !sessions.contains(id));
+        self.pinned_order.len() != before
+    }
+    /// Reorders loose pinned sessions, placing `source` immediately before or
+    /// after `target` within `current_pins` while preserving any hidden pinned
+    /// session IDs already recorded in `pinned_order`.
+    pub fn reorder_pinned(
+        &mut self,
+        current_pins: &[i64],
+        source: i64,
+        target: i64,
+        after: bool,
+    ) -> bool {
+        if source == target {
+            return false;
+        }
+        let mut deduped = Vec::with_capacity(current_pins.len());
+        for &id in current_pins {
+            if !deduped.contains(&id) {
+                deduped.push(id);
+            }
+        }
+        if !deduped.contains(&source) || !deduped.contains(&target) {
+            return false;
+        }
+        let mut reordered = deduped.clone();
+        reordered.retain(|&id| id != source);
+        let Some(target_ix) = reordered.iter().position(|&id| id == target) else {
+            return false;
+        };
+        let insert_ix = if after { target_ix + 1 } else { target_ix };
+        reordered.insert(insert_ix, source);
+        if reordered == deduped {
+            return false;
+        }
+        let visible_set: HashSet<i64> = reordered.iter().copied().collect();
+        let mut existing = Vec::with_capacity(self.pinned_order.len() + reordered.len());
+        for &id in &deduped {
+            if !self.pinned_order.contains(&id) {
+                existing.push(id);
+            }
+        }
+        for &id in &self.pinned_order {
+            if !existing.contains(&id) {
+                existing.push(id);
+            }
+        }
+        let mut next_visible = reordered.into_iter();
+        for slot in &mut existing {
+            if visible_set.contains(slot) {
+                if let Some(id) = next_visible.next() {
+                    *slot = id;
+                }
+            }
+        }
+        self.pinned_order = existing;
+        true
+    }
+}
+
+pub const REMOTE_FOLDER_ID_MAX: usize = 128;
+pub const REMOTE_FOLDER_NAME_MAX: usize = 80;
+pub const REMOTE_FOLDER_COLOR_MAX: usize = 32;
+
+/// Cross-client folder payload synced through Paseo `agent.metadata["monocodeFolder"]`.
+/// `collapsed` is device-local and intentionally excluded from the wire contract.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_color: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl RemoteFolder {
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let id = obj.get("id")?.as_str()?.trim();
+        let name = obj.get("name")?.as_str()?.trim();
+        if id.is_empty()
+            || id.chars().count() > REMOTE_FOLDER_ID_MAX
+            || name.is_empty()
+            || name.chars().count() > REMOTE_FOLDER_NAME_MAX
+        {
+            return None;
+        }
+        let color_index = obj
+            .get("colorIndex")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| (1..=8).contains(&n));
+        let custom_color = obj
+            .get("customColor")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= REMOTE_FOLDER_COLOR_MAX)
+            .map(str::to_owned);
+        let updated_at = obj.get("updatedAt").and_then(|v| v.as_u64()).unwrap_or(0);
+        Some(Self {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            color_index,
+            custom_color,
+            updated_at,
+        })
+    }
+
+    pub fn from_folder(folder: &Folder, updated_at: u64) -> Option<Self> {
+        let id = folder.id.trim();
+        let name = folder.name.trim();
+        if id.is_empty()
+            || id.chars().count() > REMOTE_FOLDER_ID_MAX
+            || name.is_empty()
+            || name.chars().count() > REMOTE_FOLDER_NAME_MAX
+        {
+            return None;
+        }
+        let color_index = folder.color_index.filter(|&n| (1..=8).contains(&n));
+        let custom_color = folder
+            .custom_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= REMOTE_FOLDER_COLOR_MAX)
+            .map(str::to_owned);
+        Some(Self {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            color_index,
+            custom_color,
+            updated_at,
+        })
+    }
+
+    pub fn same_shape(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.color_index == other.color_index
+            && self.custom_color == other.custom_color
+    }
+}
+
+fn folder_shape_eq(a: Option<&Folder>, b: Option<&Folder>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.id == b.id
+                && a.name.trim() == b.name.trim()
+                && a.color_index.filter(|&n| (1..=8).contains(&n))
+                    == b.color_index.filter(|&n| (1..=8).contains(&n))
+                && a.custom_color.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    == b.custom_color.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// Computes per-session remote folder updates between two local `Groups` snapshots.
+/// Collapse-only changes (`collapsed`, `pinned_collapsed`, `reminders_collapsed`) yield an empty vec.
+pub fn diff_local_group_changes(
+    before: &Groups,
+    after: &Groups,
+    now_ms: u64,
+) -> Vec<(i64, Option<RemoteFolder>)> {
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for folder in before.folders.iter().chain(after.folders.iter()) {
+        for &id in &folder.session_ids {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    for id in ids {
+        let prev = before.folder_of(id);
+        let next = after.folder_of(id);
+        if folder_shape_eq(prev, next) {
+            continue;
+        }
+        changes.push((id, next.and_then(|f| RemoteFolder::from_folder(f, now_ms))));
+    }
+    changes
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileOutcome {
+    pub groups_changed: bool,
+    /// Per-agent watermark updates to merge atomically into `remote-folder-sync:<project>`.
+    pub synced_updates: Vec<(String, Option<RemoteFolder>)>,
+    /// `(local_session_id, agent_id, desired_remote_folder)` to push up to Paseo
+    /// (e.g. one-time migration of pre-existing desktop folders or newly created drafts in folders).
+    pub to_push: Vec<(i64, String, Option<RemoteFolder>)>,
+}
+
+/// Reconciles remote Paseo `monocodeFolder` state into local desktop `groups` while preserving
+/// local `collapsed` flags, preventing resurrection of remote removals, and migrating legacy
+/// unsynced local desktop folders up to Paseo once.
+pub fn reconcile_remote_folders(
+    groups: &mut Groups,
+    legacy_groups: Option<&Groups>,
+    synced: &mut HashMap<String, Option<RemoteFolder>>,
+    observed: &[(i64, String, u64, Option<RemoteFolder>)],
+    now_ms: u64,
+) -> ReconcileOutcome {
+    let mut outcome = ReconcileOutcome::default();
+    if observed.is_empty() {
+        return outcome;
+    }
+
+    // Converge folder metadata (name/color) across multi-member folders using max
+    // `(folder.updatedAt, session.updatedAt, agentId)` to match iOS identically.
+    let mut winners: HashMap<&str, ((u64, u64, &str), &RemoteFolder)> = HashMap::new();
+    for (_, agent_id, session_updated_at, remote) in observed {
+        let Some(rf) = remote.as_ref() else {
+            continue;
+        };
+        let rank = (rf.updated_at, *session_updated_at, agent_id.as_str());
+        winners
+            .entry(rf.id.as_str())
+            .and_modify(|existing| {
+                if rank > existing.0 {
+                    *existing = (rank, rf);
+                }
+            })
+            .or_insert((rank, rf));
+    }
+
+    for (session_id, agent_id, _, remote) in observed {
+        match remote {
+            Some(rf) => {
+                let winner = winners
+                    .get(rf.id.as_str())
+                    .map(|(_, winning)| (*winning).clone())
+                    .unwrap_or_else(|| rf.clone());
+                let current_folder_id = groups.folder_of(*session_id).map(|f| f.id.clone());
+                let needs_move = current_folder_id.as_deref() != Some(winner.id.as_str());
+                if needs_move {
+                    for f in &mut groups.folders {
+                        if f.id != winner.id {
+                            let before_len = f.session_ids.len();
+                            f.session_ids.retain(|&id| id != *session_id);
+                            if f.session_ids.len() != before_len {
+                                outcome.groups_changed = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(existing) = groups.folder_mut(&winner.id) {
+                    if existing.name != winner.name {
+                        existing.name = winner.name.clone();
+                        outcome.groups_changed = true;
+                    }
+                    if existing.color_index != winner.color_index {
+                        existing.color_index = winner.color_index;
+                        outcome.groups_changed = true;
+                    }
+                    if existing.custom_color != winner.custom_color {
+                        existing.custom_color = winner.custom_color.clone();
+                        outcome.groups_changed = true;
+                    }
+                    if !existing.session_ids.contains(session_id) {
+                        existing.session_ids.push(*session_id);
+                        outcome.groups_changed = true;
+                    }
+                } else {
+                    groups.folders.push(Folder {
+                        id: winner.id.clone(),
+                        name: winner.name.clone(),
+                        session_ids: vec![*session_id],
+                        collapsed: false,
+                        color_index: winner.color_index,
+                        custom_color: winner.custom_color.clone(),
+                    });
+                    outcome.groups_changed = true;
+                }
+                let prev_same = synced
+                    .get(agent_id)
+                    .and_then(|v| v.as_ref())
+                    .is_some_and(|prev| prev == &winner);
+                if !prev_same {
+                    synced.insert(agent_id.clone(), Some(winner.clone()));
+                    outcome.synced_updates.push((agent_id.clone(), Some(winner)));
+                }
+            }
+            None => match synced.get(agent_id) {
+                Some(Some(_)) => {
+                    // Previously synced into a folder, now absent remotely -> remove locally.
+                    if groups.folder_of(*session_id).is_some() {
+                        groups.remove_sessions(&[*session_id]);
+                        outcome.groups_changed = true;
+                    }
+                    synced.insert(agent_id.clone(), None);
+                    outcome.synced_updates.push((agent_id.clone(), None));
+                }
+                Some(None) => {
+                    // Already synced as ungrouped; leave local state untouched so failed offline
+                    // local drags are not clobbered before retry.
+                }
+                None => {
+                    // Never synced before: migrate pre-existing local desktop folder (or legacy
+                    // unaggregated project folder) up to Paseo once.
+                    if let Some(local_folder) = groups.folder_of(*session_id).cloned() {
+                        if let Some(rf) = RemoteFolder::from_folder(&local_folder, now_ms) {
+                            outcome.to_push.push((*session_id, agent_id.clone(), Some(rf)));
+                        }
+                    } else if let Some(legacy_folder) =
+                        legacy_groups.and_then(|lg| lg.folder_of(*session_id)).cloned()
+                    {
+                        if let Some(existing) = groups.folder_mut(&legacy_folder.id) {
+                            if !existing.session_ids.contains(session_id) {
+                                existing.session_ids.push(*session_id);
+                                outcome.groups_changed = true;
+                            }
+                        } else {
+                            groups.folders.push(Folder {
+                                id: legacy_folder.id.clone(),
+                                name: legacy_folder.name.clone(),
+                                session_ids: vec![*session_id],
+                                collapsed: legacy_folder.collapsed,
+                                color_index: legacy_folder.color_index,
+                                custom_color: legacy_folder.custom_color.clone(),
+                            });
+                            outcome.groups_changed = true;
+                        }
+                        if let Some(rf) = RemoteFolder::from_folder(&legacy_folder, now_ms) {
+                            outcome.to_push.push((*session_id, agent_id.clone(), Some(rf)));
+                        }
+                    } else {
+                        synced.insert(agent_id.clone(), None);
+                        outcome.synced_updates.push((agent_id.clone(), None));
+                    }
+                }
+            },
+        }
+    }
+
+    let before_folders = groups.folders.len();
+    groups.remove_empty();
+    if groups.folders.len() != before_folders {
+        outcome.groups_changed = true;
+    }
+    outcome
 }
 
 /// The sidebar's entries, top to bottom: pinned, reminders, folders, then
@@ -197,7 +550,21 @@ pub fn build_list(
         .copied()
         .filter(|id| !foldered.contains(id) && !reminded_members.contains(id))
         .collect();
-    let (pins, loose): (Vec<_>, Vec<_>) = loose.into_iter().partition(|&id| pinned(id));
+    let (mut pins, loose): (Vec<_>, Vec<_>) = loose.into_iter().partition(|&id| pinned(id));
+    if !groups.pinned_order.is_empty() && pins.len() > 1 {
+        let rank: HashMap<i64, usize> = groups
+            .pinned_order
+            .iter()
+            .enumerate()
+            .map(|(ix, &id)| (id, ix))
+            .collect();
+        // Pins with an explicit custom order follow it; newly pinned sessions
+        // not yet in `pinned_order` lead in their existing `visible` order.
+        pins.sort_by_key(|id| match rank.get(id) {
+            Some(&ix) => (1usize, ix),
+            None => (0usize, 0usize),
+        });
+    }
     if !pins.is_empty() {
         entries.push(Entry::Pinned { sessions: pins });
     }
@@ -599,5 +966,203 @@ mod tests {
         assert!(references_current_pr("review the current PR"));
         assert!(references_current_pr("land this pull request"));
         assert!(!references_current_pr("open a PR for this"));
+    }
+
+    #[test]
+    fn remote_folder_json_validation_and_local_diff() {
+        let valid = RemoteFolder::from_json(&serde_json::json!({
+            "id": " f1 ",
+            "name": " 机票 ",
+            "colorIndex": 2,
+            "customColor": " #ff6600 ",
+            "updatedAt": 123456
+        }))
+        .unwrap();
+        assert_eq!(valid.id, "f1");
+        assert_eq!(valid.name, "机票");
+        assert_eq!(valid.color_index, Some(2));
+        assert_eq!(valid.custom_color.as_deref(), Some("#ff6600"));
+        assert_eq!(valid.updated_at, 123456);
+
+        assert!(RemoteFolder::from_json(&serde_json::json!({"id": "", "name": "x"})).is_none());
+        assert!(RemoteFolder::from_json(&serde_json::json!({"id": "x", "name": "   "})).is_none());
+        let out_of_range = RemoteFolder::from_json(&serde_json::json!({
+            "id": "f2",
+            "name": "文档",
+            "colorIndex": 9
+        }))
+        .unwrap();
+        assert_eq!(out_of_range.color_index, None);
+        assert_eq!(out_of_range.updated_at, 0);
+
+        let mut before = Groups::default();
+        before.create_folder(&[1, 2], "f1".into());
+        before.rename_folder("f1", "机票");
+        let mut collapsed_only = before.clone();
+        collapsed_only.toggle_folder("f1");
+        collapsed_only.pinned_collapsed = true;
+        assert!(diff_local_group_changes(&before, &collapsed_only, 5000).is_empty());
+
+        let mut renamed = before.clone();
+        renamed.rename_folder("f1", "航旅");
+        let rename_diff = diff_local_group_changes(&before, &renamed, 5000);
+        assert_eq!(rename_diff.len(), 2);
+        assert!(rename_diff.iter().all(|(_, rf)| rf.as_ref().unwrap().name == "航旅"));
+
+        let mut dissolved = before.clone();
+        dissolved.dissolve("f1");
+        let dissolve_diff = diff_local_group_changes(&before, &dissolved, 6000);
+        assert_eq!(dissolve_diff, vec![(1, None), (2, None)]);
+    }
+
+    #[test]
+    fn reconcile_remote_folders_converges_preserves_collapsed_and_migrates_legacy() {
+        let mut groups = Groups::default();
+        groups.folders.push(Folder {
+            id: "f-local".into(),
+            name: "机票".into(),
+            session_ids: vec![10],
+            collapsed: true,
+            color_index: Some(3),
+            custom_color: None,
+        });
+        let mut legacy = Groups::default();
+        legacy.folders.push(Folder {
+            id: "f-legacy".into(),
+            name: "文档".into(),
+            session_ids: vec![11],
+            collapsed: false,
+            color_index: None,
+            custom_color: None,
+        });
+        let mut synced = HashMap::new();
+
+        // 1. First sync: unsynced desktop & legacy folders queue migration; remote folder creates locally.
+        let ios_old = RemoteFolder {
+            id: "f-ios".into(),
+            name: "旧名字".into(),
+            color_index: Some(1),
+            custom_color: None,
+            updated_at: 100,
+        };
+        let ios_new = RemoteFolder {
+            id: "f-ios".into(),
+            name: "新名字".into(),
+            color_index: Some(4),
+            custom_color: None,
+            updated_at: 200,
+        };
+        let out = reconcile_remote_folders(
+            &mut groups,
+            Some(&legacy),
+            &mut synced,
+            &[
+                (10, "ag-10".into(), 1000, None),
+                (11, "ag-11".into(), 1000, None),
+                (12, "ag-12".into(), 1000, Some(ios_old)),
+                (13, "ag-13".into(), 1000, Some(ios_new.clone())),
+                (14, "ag-14".into(), 1000, None),
+            ],
+            9000,
+        );
+        assert!(out.groups_changed);
+        assert_eq!(out.to_push.len(), 2);
+        assert_eq!(out.to_push[0].1, "ag-10");
+        assert_eq!(out.to_push[0].2.as_ref().unwrap().name, "机票");
+        assert_eq!(out.to_push[1].1, "ag-11");
+        assert_eq!(out.to_push[1].2.as_ref().unwrap().name, "文档");
+        // Multi-member folder converges to highest updatedAt ("新名字", color 4)
+        let f_ios = groups.folder("f-ios").unwrap();
+        assert_eq!(f_ios.name, "新名字");
+        assert_eq!(f_ios.color_index, Some(4));
+        assert_eq!(f_ios.session_ids, vec![12, 13]);
+        assert_eq!(synced.get("ag-14"), Some(&None));
+
+        // 2. Collapse f-ios locally, then receive remote rename -> preserves collapsed=true.
+        groups.toggle_folder("f-ios");
+        assert!(groups.folder("f-ios").unwrap().collapsed);
+        let ios_renamed = RemoteFolder {
+            id: "f-ios".into(),
+            name: "重命名".into(),
+            color_index: Some(5),
+            custom_color: None,
+            updated_at: 300,
+        };
+        let out2 = reconcile_remote_folders(
+            &mut groups,
+            None,
+            &mut synced,
+            &[(12, "ag-12".into(), 1000, Some(ios_renamed.clone())), (13, "ag-13".into(), 1000, None)],
+            9100,
+        );
+        assert!(out2.groups_changed);
+        let f_ios = groups.folder("f-ios").unwrap();
+        assert_eq!(f_ios.name, "重命名");
+        assert!(f_ios.collapsed, "remote update must preserve local collapsed state");
+        // ag-13 was previously synced in f-ios and is now None remotely -> removed without resurrecting!
+        assert_eq!(f_ios.session_ids, vec![12]);
+        assert_eq!(groups.folder_of(13), None);
+        assert_eq!(synced.get("ag-13"), Some(&None));
+        assert!(out2.to_push.is_empty());
+    }
+
+    #[test]
+    fn pinned_order_reorders_persists_preserves_hidden_and_does_not_push_remote_folders() {
+        // Backwards compatibility: missing `pinned_order` deserializes cleanly.
+        let legacy: Groups = serde_json::from_str(
+            r#"{"folders":[],"pinned_collapsed":false,"reminders_collapsed":false}"#,
+        )
+        .unwrap();
+        assert!(legacy.pinned_order.is_empty());
+
+        let mut groups = Groups::default();
+        let before = groups.clone();
+        // No-op drop (1 is already immediately before 2).
+        assert!(!groups.reorder_pinned(&[1, 2, 3], 1, 2, false));
+        assert!(groups.pinned_order.is_empty());
+
+        // Move 3 above 1.
+        assert!(groups.reorder_pinned(&[1, 2, 3], 3, 1, false));
+        assert_eq!(groups.pinned_order, vec![3, 1, 2]);
+        // Reordering pins must not trigger Paseo folder sync pushes.
+        assert!(diff_local_group_changes(&before, &groups, 1000).is_empty());
+
+        // Even when `visible` recency changes (2 updated most recently), custom pin order holds.
+        let entries = build_list(&[2, 1, 3, 4], |id| id <= 3, &groups, &[]);
+        assert_eq!(
+            entries,
+            vec![
+                Entry::Pinned {
+                    sessions: vec![3, 1, 2]
+                },
+                Entry::Session(4),
+            ]
+        );
+
+        // Newly pinned session 5 leads ahead of previously ordered pins.
+        let entries = build_list(&[5, 2, 1, 3], |id| matches!(id, 1 | 2 | 3 | 5), &groups, &[]);
+        assert_eq!(
+            entries,
+            vec![Entry::Pinned {
+                sessions: vec![5, 3, 1, 2]
+            }]
+        );
+
+        // Scoped reorder preserves hidden pinned session (1 is absent from current_pins).
+        assert!(groups.reorder_pinned(&[5, 3, 2], 5, 2, true));
+        assert_eq!(groups.pinned_order, vec![3, 2, 1, 5]);
+
+        // Unpinning removes from pinned_order; remote folder reconcile preserves remaining pinned_order.
+        assert!(groups.remove_pinned(&[2]));
+        assert_eq!(groups.pinned_order, vec![3, 1, 5]);
+        let mut synced = HashMap::new();
+        let _ = reconcile_remote_folders(
+            &mut groups,
+            None,
+            &mut synced,
+            &[(99, "ag-99".into(), 1000, None)],
+            2000,
+        );
+        assert_eq!(groups.pinned_order, vec![3, 1, 5]);
     }
 }

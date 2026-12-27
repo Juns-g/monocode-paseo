@@ -1781,6 +1781,27 @@ impl Shell {
                     d.bg(fill)
                 },
             )
+            .when_some(
+                match self.sidebar_drop {
+                    Some(session_groups::ListDrop::Pinned { target, after }) if target == id => {
+                        Some(after)
+                    }
+                    _ => None,
+                },
+                |d, after| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(6.))
+                            .right(px(6.))
+                            .when(!after, |bar| bar.top(px(-1.)))
+                            .when(after, |bar| bar.bottom(px(-1.)))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(crate::theme::accent_color()),
+                    )
+                },
+            )
             .when(self.deleting.contains(&id), |d| d.opacity(0.5))
             .child(body)
             .child(anchor.probe())

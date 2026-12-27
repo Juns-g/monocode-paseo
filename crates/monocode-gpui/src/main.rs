@@ -618,6 +618,10 @@ fn main() {
     let sidebar_metadata = db.session_sidebar_metadata(&projects);
     let db = Arc::new(Mutex::new(db));
     let host_child = paseo.as_ref().map(|host| host.child.clone());
+    let initial_remote_folders = paseo
+        .as_mut()
+        .map(|host| std::mem::take(&mut host.remote_folders))
+        .unwrap_or_default();
     app_log::init();
     let platform = gpui_platform::current_platform(false);
     let title_raster = particle_text::GlyphRaster(platform.text_system());
@@ -725,6 +729,13 @@ fn main() {
                             cx,
                         )
                     });
+                    if !initial_remote_folders.is_empty() {
+                        shell.update(cx, |shell, cx| {
+                            for (project, folders) in initial_remote_folders {
+                                shell.reconcile_remote_folders_for_project(&project, folders, cx);
+                            }
+                        });
+                    }
                     shell.update(cx, |shell, cx| shell.focus_active(window, cx));
                     shell.update(cx, |_, cx| native_shell::pin_titlebar(window, cx));
                     window.activate_window();

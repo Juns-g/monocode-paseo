@@ -1541,13 +1541,13 @@ import {HostRegistry} from './hosts.mjs';
 import {PASEO_CLIENT_CAPABILITIES,createRoutedClient} from './sdk.mjs';
 import {createHostServer} from '../../../host/server.ts';
 {
-const REMOTE_CWD='/home/bianrenping.juns/work/code/ai_scope'; // Non-existent Linux path on macOS.
+const REMOTE_CWD='/workspace/demo/code/demo-project'; // Non-existent Linux path on macOS.
 const TOKEN='B'.repeat(43);
 
-function remoteFixture(serverId='srv-devbox-boe') {
+function remoteFixture(serverId='srv-demo-a') {
   const directory=mkdtempSync(join(tmpdir(),'paseo-remote-host-test-'));
   const a={id:'remote-agent-1',provider:'codex',cwd:REMOTE_CWD,workspaceId:'w-remote',status:'idle',model:'gpt-5.4',updatedAt:'2026-11-24T00:00:00Z',pendingPermissions:[],activeTurn:null};
-  const e={agent:a,project:{projectKey:'pk-ai-scope',projectName:'ai_scope',workspaceName:'Remote WS',checkout:{cwd:REMOTE_CWD,currentBranch:'main'}}};
+  const e={agent:a,project:{projectKey:'pk-demo-project',projectName:'demo-project',workspaceName:'Remote WS',checkout:{cwd:REMOTE_CWD,currentBranch:'main'}}};
   const client={
     getLastServerInfoMessage:()=>({serverId,version:'0.17.4'}),
     fetchAgentHistory:async()=>({entries:[e],pageInfo:{nextCursor:null}}),
@@ -1572,7 +1572,7 @@ function remoteFixture(serverId='srv-devbox-boe') {
 test('remote PaseoHost omits local FS capabilities, skips Mac stat/realpath, creates remotely, and never returns null to host/server.ts',async()=>{
   assert.equal(typeof PASEO_CLIENT_CAPABILITIES,'object');
   assert.equal(typeof createRoutedClient,'function');
-  const rf=remoteFixture('srv-devbox-boe');
+  const rf=remoteFixture('srv-demo-a');
   const store={
     get environmentId(){return rf.host.serverId;},
     authenticated:v=>v===TOKEN,
@@ -1586,13 +1586,13 @@ test('remote PaseoHost omits local FS capabilities, skips Mac stat/realpath, cre
     const res=await fetch(`${endpoint}/rpc`,{
       method:'POST',
       headers:{Authorization:`Bearer ${TOKEN}`,'Content-Type':'application/json'},
-      body:JSON.stringify({version:1,environmentId:'srv-devbox-boe',method,params}),
+      body:JSON.stringify({version:1,environmentId:'srv-demo-a',method,params}),
     });
     return {status:res.status,body:await res.json()};
   };
   try{
     const desc=(await rpc('environment.describe')).body.result;
-    assert.equal(desc.environmentId,'srv-devbox-boe');
+    assert.equal(desc.environmentId,'srv-demo-a');
     assert.deepEqual(desc.capabilities,BASE_CAPABILITIES);
     for(const cap of [...LOCAL_FS_CAPABILITIES,'paseo.hosts']){
       assert.equal(desc.capabilities.includes(cap),false,`remote host must not advertise ${cap}`);
@@ -1615,7 +1615,7 @@ test('remote PaseoHost omits local FS capabilities, skips Mac stat/realpath, cre
 
     // Nested host routing from a remote host is refused.
     assert.equal((await rpc('paseo.hosts.list')).body.result.supported,false);
-    assert.equal((await rpc('paseo.hosts.connect',{serverId:'srv-devbox-ai'})).status,400);
+    assert.equal((await rpc('paseo.hosts.connect',{serverId:'srv-demo-b'})).status,400);
 
     // Remote create uses POSIX path comparison (never canonicalPath on Mac).
     let createdWorkspace=null,createdAgent=null;
@@ -1640,7 +1640,7 @@ test('remote PaseoHost omits local FS capabilities, skips Mac stat/realpath, cre
 });
 
 test('remote PaseoHost proxies readonly files and git via Paseo client and still blocks writes',async()=>{
-  const rf=remoteFixture('srv-devbox-ai');
+  const rf=remoteFixture('srv-demo-b');
   const remoteFiles=new Map([
     [`${REMOTE_CWD}/src/app.ts`,Buffer.from('const a = 1;\nconst b = 20;\nconst c = 3;\n','utf8')],
     [`/tmp/outside.md`,Buffer.from('# Outside note\nline2\n','utf8')],
@@ -1705,7 +1705,7 @@ test('remote PaseoHost proxies readonly files and git via Paseo client and still
     const res=await fetch(`${endpoint}/rpc`,{
       method:'POST',
       headers:{Authorization:`Bearer ${TOKEN}`,'Content-Type':'application/json'},
-      body:JSON.stringify({version:1,environmentId:'srv-devbox-ai',method,params}),
+      body:JSON.stringify({version:1,environmentId:'srv-demo-b',method,params}),
     });
     return {status:res.status,body:await res.json()};
   };
@@ -1776,7 +1776,7 @@ test('remote PaseoHost proxies readonly files and git via Paseo client and still
 });
 
 test('remote PaseoHost supports project index, tilde paths, conditional read cache, and readonly git history/worktrees/pr',async()=>{
-  const rf=remoteFixture('srv-devbox-ai');
+  const rf=remoteFixture('srv-demo-b');
   let conditionalCalls=0;
   let fileRev='rev-1';
   let fileBody='hello v1\n';
@@ -1859,7 +1859,7 @@ test('remote PaseoHost supports project index, tilde paths, conditional read cac
     const res=await fetch(`${endpoint}/rpc`,{
       method:'POST',
       headers:{Authorization:`Bearer ${TOKEN}`,'Content-Type':'application/json'},
-      body:JSON.stringify({version:1,environmentId:'srv-devbox-ai',method,params}),
+      body:JSON.stringify({version:1,environmentId:'srv-demo-b',method,params}),
     });
     return {status:res.status,body:await res.json()};
   };
@@ -1937,11 +1937,11 @@ test('remote PaseoHost supports project index, tilde paths, conditional read cac
 
 test('primary PaseoHost dispatches paseo.hosts.list and paseo.hosts.connect via HostRegistry',async()=>{
   const lf=fixture();
-  const rf=remoteFixture('srv-devbox-ai');
+  const rf=remoteFixture('srv-demo-b');
   lf.client.getLastServerInfoMessage=()=>({serverId:SERVER,version:'0.17.4',features:{connectedHosts:true}});
   lf.client.listHosts=async()=>({
     self:{serverId:SERVER,label:'Local Mac'},
-    hosts:[{registrationId:'r-ai',serverId:'srv-devbox-ai',label:'devbox-ai',enabled:true,status:'online',targetDescription:'ssh://devbox-ai',lastOnlineAt:null,error:null}],
+    hosts:[{registrationId:'r-ai',serverId:'srv-demo-b',label:'demo-host-b',enabled:true,status:'online',targetDescription:'ssh://demo-host-b',lastOnlineAt:null,error:null}],
   });
   lf.client.openHostRoute=async()=>'route-ai-1';
   lf.client.listAvailableProviders=async()=>({providers:[{provider:'hermes',available:true}]});
@@ -1959,15 +1959,15 @@ test('primary PaseoHost dispatches paseo.hosts.list and paseo.hosts.connect via 
     assert.ok(localCaps.includes('paseo.hosts'));
     const listed=(await lf.host.request('paseo.hosts.list',{})).result;
     assert.equal(listed.supported,true);
-    assert.equal(listed.hosts[0].label,'devbox-ai');
-    const connected=(await lf.host.request('paseo.hosts.connect',{serverId:'srv-devbox-ai'})).result;
-    assert.equal(connected.serverId,'srv-devbox-ai');
+    assert.equal(listed.hosts[0].label,'demo-host-b');
+    const connected=(await lf.host.request('paseo.hosts.connect',{serverId:'srv-demo-b'})).result;
+    assert.equal(connected.serverId,'srv-demo-b');
     assert.equal(connected.status,'online');
     assert.match(connected.endpoint,/^http:\/\/127\.0\.0\.1:\d+$/);
     const remoteProjectsRes=await fetch(`${connected.endpoint}/rpc`,{
       method:'POST',
       headers:{Authorization:`Bearer ${TOKEN}`,'Content-Type':'application/json'},
-      body:JSON.stringify({version:1,environmentId:'srv-devbox-ai',method:'projects.list',params:{}}),
+      body:JSON.stringify({version:1,environmentId:'srv-demo-b',method:'projects.list',params:{}}),
     });
     const remoteProjects=(await remoteProjectsRes.json()).result;
     assert.equal(remoteProjects.length,1);
@@ -1980,7 +1980,7 @@ test('primary PaseoHost dispatches paseo.hosts.list and paseo.hosts.connect via 
 });
 
 test('paseo.readImage reads local, remote, outside-workspace, relative, tilde and chunked images and rejects non-images',async()=>{
-  const rf=remoteFixture('srv-devbox-img');
+  const rf=remoteFixture('srv-demo-img');
   const calls=[];
   const tiny=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,1,2,3,4]);
   const big=Buffer.alloc(3*1024*1024+128,0xab);
@@ -2028,38 +2028,38 @@ test('paseo.readImage reads local, remote, outside-workspace, relative, tilde an
 
 test('paseo.descendants builds multi-host multi-level tree (collab.by + paseo.parent-agent-id), ancestor breadcrumbs, and caches summaries',async()=>{
   const lf=fixture();
-  const boe=remoteFixture('srv-devbox-boe');
-  const ai=remoteFixture('srv-devbox-ai');
+  const demo_a=remoteFixture('srv-demo-a');
+  const ai=remoteFixture('srv-demo-b');
   const leaderId='a'; // lf.a
   const timelineFetches=[];
-  boe.client.fetchAgentHistory=async()=>({
+  demo_a.client.fetchAgentHistory=async()=>({
     entries:[
       {
-        agent:{id:'cap-3',title:'[队长3] mall_channel',provider:'claude',model:'claude-opus-5-5',status:'running',activeTurn:{turnId:'t1'},
-          cwd:'/data00/home/u/work/worktrees/mall_channel/vacation-list-v2',workspaceId:'w-c3',
+        agent:{id:'cap-3',title:'[队长3] demo-repo-a',provider:'claude',model:'claude-opus-5-5',status:'running',activeTurn:{turnId:'t1'},
+          cwd:'/workspace/demo/worktrees/demo-repo-a/demo-feature',workspaceId:'w-c3',
           createdAt:'2026-11-25T12:00:00Z',updatedAt:'2026-11-25T12:10:00Z',
           labels:{'collab.by':leaderId}},
-        project:{projectKey:'p-mc',projectName:'vacation-list-v2',checkout:{cwd:'/data00/home/u/work/worktrees/mall_channel/vacation-list-v2',currentBranch:'feat/v2'}},
+        project:{projectKey:'p-mc',projectName:'demo-feature',checkout:{cwd:'/workspace/demo/worktrees/demo-repo-a/demo-feature',currentBranch:'feat/v2'}},
       },
       {
         agent:{id:'grand-3a',title:'[孙3A] 直播schema',provider:'claude',model:'claude-sonnet-5-5',status:'idle',
-          cwd:'/data00/home/u/work/worktrees/mall_channel/vacation-list-v2',workspaceId:'w-c3',
+          cwd:'/workspace/demo/worktrees/demo-repo-a/demo-feature',workspaceId:'w-c3',
           createdAt:'2026-11-25T12:02:00Z',updatedAt:'2026-11-25T12:08:00Z',
           labels:{'paseo.parent-agent-id':'cap-3'}},
-        project:{projectKey:'p-mc',projectName:'vacation-list-v2',checkout:{cwd:'/data00/home/u/work/worktrees/mall_channel/vacation-list-v2',currentBranch:'feat/v2'}},
+        project:{projectKey:'p-mc',projectName:'demo-feature',checkout:{cwd:'/workspace/demo/worktrees/demo-repo-a/demo-feature',currentBranch:'feat/v2'}},
       },
       {
-        agent:{id:'grand-3b',title:'[孙3B] mall_api',provider:'claude',model:'claude-sonnet-5-5',status:'running',activeTurn:{turnId:'t2'},
-          cwd:'/data00/home/u/work/worktrees/mall_api/vacation-list-v2',workspaceId:'w-3b',
+        agent:{id:'grand-3b',title:'[孙3B] demo-repo-b',provider:'claude',model:'claude-sonnet-5-5',status:'running',activeTurn:{turnId:'t2'},
+          cwd:'/workspace/demo/worktrees/demo-repo-b/demo-feature',workspaceId:'w-3b',
           createdAt:'2026-11-25T12:03:00Z',updatedAt:'2026-11-25T12:09:00Z',
           labels:{'paseo.parent-agent-id':'cap-3'}},
-        project:{projectKey:'p-ma',projectName:'vacation-list-v2',checkout:{cwd:'/data00/home/u/work/worktrees/mall_api/vacation-list-v2',currentBranch:'feat/v2'}},
+        project:{projectKey:'p-ma',projectName:'demo-feature',checkout:{cwd:'/workspace/demo/worktrees/demo-repo-b/demo-feature',currentBranch:'feat/v2'}},
       },
     ],
     pageInfo:{hasMore:false,nextCursor:null},
   });
-  boe.client.fetchAgentTimeline=async(id)=>{
-    timelineFetches.push(`boe:${id}`);
+  demo_a.client.fetchAgentTimeline=async(id)=>{
+    timelineFetches.push(`demo_a:${id}`);
     if(id==='cap-3')return {entries:[{item:{type:'assistant_message',text:'已拉起 2 个 Sonnet 5.5 孙子并行开发中。'}}]};
     if(id==='grand-3a')return {entries:[{item:{type:'assistant_message',text:'**完成**：schema 已合入。'}}]};
     return {entries:[{item:{type:'tool_call',name:'Bash',metadata:{title:'go test ./...'}}}]};
@@ -2067,10 +2067,10 @@ test('paseo.descendants builds multi-host multi-level tree (collab.by + paseo.pa
   ai.client.fetchAgentHistory=async()=>({
     entries:[{
       agent:{id:'cap-4',title:'[队长4] 前端骨架',provider:'claude',model:'claude-opus-5-5',status:'idle',
-        cwd:'/data00/home/u/work/worktrees/industry-canal-mono/vacation-list-v2-base',workspaceId:'w-c4',
+        cwd:'/workspace/demo/worktrees/demo-repo-c/demo-feature-base',workspaceId:'w-c4',
         createdAt:'2026-11-25T12:01:00Z',updatedAt:'2026-11-25T12:07:00Z',
         labels:{'collab.by':leaderId}},
-      project:{projectKey:'p-fe',projectName:'vacation-list-v2-base',checkout:{cwd:'/data00/home/u/work/worktrees/industry-canal-mono/vacation-list-v2-base',currentBranch:'feat/fe'}},
+      project:{projectKey:'p-fe',projectName:'demo-feature-base',checkout:{cwd:'/workspace/demo/worktrees/demo-repo-c/demo-feature-base',currentBranch:'feat/fe'}},
     }],
     pageInfo:{hasMore:false,nextCursor:null},
   });
@@ -2082,8 +2082,8 @@ test('paseo.descendants builds multi-host multi-level tree (collab.by + paseo.pa
   lf.client.listHosts=async()=>({
     self:{serverId:SERVER,label:'Local Mac'},
     hosts:[
-      {registrationId:'r-boe',serverId:'srv-devbox-boe',label:'Devbox BOE',enabled:true,status:'online',targetDescription:'ssh://devbox-boe'},
-      {registrationId:'r-ai',serverId:'srv-devbox-ai',label:'Devbox AI',enabled:true,status:'online',targetDescription:'ssh://devbox-ai'},
+      {registrationId:'r-demo-a',serverId:'srv-demo-a',label:'Demo Host A',enabled:true,status:'online',targetDescription:'ssh://demo-host-a'},
+      {registrationId:'r-ai',serverId:'srv-demo-b',label:'Demo Host B',enabled:true,status:'online',targetDescription:'ssh://demo-host-b'},
     ],
   });
   lf.client.openHostRoute=async(sid)=>`route-${sid}`;
@@ -2092,7 +2092,7 @@ test('paseo.descendants builds multi-host multi-level tree (collab.by + paseo.pa
     baseDirectory:lf.directory,
     token:TOKEN,
     createRoutedClient:({serverId})=>{
-      const target=serverId==='srv-devbox-boe'?boe.client:ai.client;
+      const target=serverId==='srv-demo-a'?demo_a.client:ai.client;
       return {...target,connect:async()=>{},setReconnectEnabled(){},subscribeConnectionStatus:()=>()=>{},subscribeRawMessages:()=>()=>{}};
     },
     createAdapter:(c,dir,opts)=>new PaseoHost(c,dir,rows=>rows,{...opts,recentDays:0}),
@@ -2108,23 +2108,23 @@ test('paseo.descendants builds multi-host multi-level tree (collab.by + paseo.pa
     assert.equal(tree.counts.running,2);
     assert.equal(tree.children.length,2);
     assert.equal(tree.children[0].agentId,'cap-3');
-    assert.equal(tree.children[0].hostLabel,'Devbox BOE');
-    assert.equal(tree.children[0].repoName,'mall_channel');
+    assert.equal(tree.children[0].hostLabel,'Demo Host A');
+    assert.equal(tree.children[0].repoName,'demo-repo-a');
     assert.match(tree.children[0].summary,/已拉起 2 个 Sonnet/);
     assert.equal(tree.children[0].children.length,2);
     assert.equal(tree.children[0].children[0].agentId,'grand-3a');
     assert.equal(tree.children[0].children[0].summary,'完成：schema 已合入。');
     assert.equal(tree.children[0].children[1].agentId,'grand-3b');
-    assert.equal(tree.children[0].children[1].repoName,'mall_api');
+    assert.equal(tree.children[0].children[1].repoName,'demo-repo-b');
     assert.match(tree.children[0].children[1].summary,/执行中：go test/);
     assert.equal(tree.children[1].agentId,'cap-4');
-    assert.equal(tree.children[1].hostLabel,'Devbox AI');
-    assert.equal(tree.children[1].repoName,'industry-canal-mono');
+    assert.equal(tree.children[1].hostLabel,'Demo Host B');
+    assert.equal(tree.children[1].repoName,'demo-repo-c');
     assert.match(tree.children[1].summary,/前端底座骨架/);
 
     // Querying from grandchild on remote host yields full ancestor chain [cap-3, leader]!
-    const routedBoe=registry.routed.get('srv-devbox-boe').host;
-    const grandView=(await routedBoe.request('paseo.descendants',{agentId:'grand-3a'})).result;
+    const routedDemoA=registry.routed.get('srv-demo-a').host;
+    const grandView=(await routedDemoA.request('paseo.descendants',{agentId:'grand-3a'})).result;
     assert.equal(grandView.parent.agentId,'cap-3');
     assert.deepEqual(grandView.ancestors.map(a=>a.agentId),['cap-3',leaderId]);
     assert.equal(grandView.ancestors[1].serverId,SERVER);
@@ -2136,7 +2136,7 @@ test('paseo.descendants builds multi-host multi-level tree (collab.by + paseo.pa
   }finally{
     registry.close();
     ai.close();
-    boe.close();
+    demo_a.close();
     lf.close();
   }
 });
@@ -3589,4 +3589,101 @@ test('provider subagents surface in paseo.descendants, open read-only via paseo.
     const arch=(await f.host.request('paseo.archiveIfIdle',{sessionId:'paseo-subagent:a:sub-ag-1',projectId:'paseo:/fixture'})).result;
     assert.equal(arch.archived,false);
   }finally{f.close();}
+});
+test('paseoFolder projects via sessions.list, updates on agent_status, and writes via paseo.setAgentFolders',async()=>{
+  const f=fixture();
+  try{
+    let features={entityMetadata:true};
+    const metaWrites=[];
+    f.client.getLastServerInfoMessage=()=>({serverId:SERVER,version:'0.22.0',features});
+    f.client.setAgentMetadata=async(agentId,patch)=>{
+      if(agentId==='fail-me')throw Error('boom');
+      metaWrites.push([agentId,patch]);
+      return {agentId,metadata:patch};
+    };
+    const agents=[
+      {...f.a,id:'a1',metadata:{monocodeFolder:{id:'f1',name:'机票',colorIndex:2,updatedAt:1000}}},
+      {...f.a,id:'a2',metadata:{}},
+    ];
+    f.client.fetchAgentHistory=async()=>({entries:agents.map(agent=>({...f.e,agent})),pageInfo:{}});
+    await f.host.directory(true);
+
+    const first=(await f.host.request('sessions.list',{projectId:'paseo:/fixture',withRevision:true})).result;
+    assert.deepEqual(first.values.find(v=>v.id==='a1').paseoFolder,{id:'f1',name:'机票',colorIndex:2,updatedAt:1000});
+    assert.equal(first.values.find(v=>v.id==='a2').paseoFolder,null);
+
+    // Live agent_status folder update bumps directoryGeneration and changes sessions.list revision.
+    const genBefore=f.host.directoryGeneration;
+    f.host.applyAgentStatus({type:'agent_status',payload:{agentId:'a2',info:{...agents[1],metadata:{monocodeFolder:{id:'f1',name:'机票',colorIndex:2,updatedAt:1500}}}}});
+    assert.equal(f.host.directoryGeneration,genBefore+1);
+    const second=(await f.host.request('sessions.list',{projectId:'paseo:/fixture',withRevision:true,revision:first.revision})).result;
+    assert.notEqual(second.unchanged,true);
+    assert.notEqual(second.structuralRevision,first.structuralRevision);
+    assert.deepEqual(second.values.find(v=>v.id==='a2').paseoFolder,{id:'f1',name:'机票',colorIndex:2,updatedAt:1500});
+
+    // paseo.setAgentFolders writes metadata, updates cached entry immediately, skips provider subagents, and isolates failures.
+    const writeRes=(await f.host.request('paseo.setAgentFolders',{updates:[
+      {agentId:'a1',folder:null},
+      {agentId:'a2',folder:{id:'f2',name:'文档',customColor:'#ff6600',updatedAt:2000}},
+      {agentId:'paseo-subagent:a1:sub-1',folder:{id:'f2',name:'文档',updatedAt:2000}},
+      {agentId:'fail-me',folder:{id:'f2',name:'文档',updatedAt:2000}},
+    ]})).result;
+    assert.equal(writeRes.supported,true);
+    assert.equal(writeRes.updated,2);
+    assert.equal(writeRes.failed,1);
+    assert.deepEqual(writeRes.succeeded.sort(),['a1','a2']);
+    assert.deepEqual(metaWrites,[
+      ['a1',{monocodeFolder:null}],
+      ['a2',{monocodeFolder:{id:'f2',name:'文档',customColor:'#ff6600',updatedAt:2000}}],
+    ]);
+    const third=(await f.host.request('sessions.list',{projectId:'paseo:/fixture'})).result;
+    assert.equal(third.find(v=>v.id==='a1').paseoFolder,null);
+    assert.deepEqual(third.find(v=>v.id==='a2').paseoFolder,{id:'f2',name:'文档',customColor:'#ff6600',updatedAt:2000});
+
+    // Unsupported daemon degrades cleanly without throwing.
+    features={entityMetadata:false};
+    const unsupported=(await f.host.request('paseo.setAgentFolders',{updates:[{agentId:'a1',folder:null}]})).result;
+    assert.deepEqual(unsupported,{supported:false,updated:0,failed:0,succeeded:[]});
+  }finally{f.close();}
+});
+
+test('remote PaseoHost merges symlinked checkouts and linked worktrees sharing daemon checkout root while preserving winner projectId and agent cwds',async()=>{
+  const rf=remoteFixture('srv-demo-b');
+  try{
+    const linkCwd='/workspace/demo/code/demo-project';
+    const realCwd='/workspace/demo/real/demo-project';
+    const wtCwd='/workspace/demo/worktrees/demo-project/feat-1';
+    const otherCwd='/tmp/demo-work/demo-project';
+    const mk=(id,cwd,ws,updatedAt,extraCheckout={})=>({
+      agent:{...rf.a,id,cwd,workspaceId:ws,updatedAt},
+      project:{
+        projectKey:'remote:example.test/demo/demo-project',
+        projectName:'demo-project',
+        workspaceName:`WS ${id}`,
+        checkout:{cwd,isGit:true,currentBranch:'master',worktreeRoot:realCwd,isPaseoOwnedWorktree:false,mainRepoRoot:null,...extraCheckout},
+      },
+    });
+    rf.client.fetchAgentHistory=async()=>({
+      entries:[
+        mk('a-link-1',linkCwd,'w-1','2026-12-23T01:00:00Z'),
+        mk('a-link-2',linkCwd,'w-2','2026-12-23T02:00:00Z'),
+        mk('a-real-mobile',realCwd,'w-3','2026-12-23T03:00:00Z'),
+        mk('a-wt',wtCwd,'w-4','2026-12-23T04:00:00Z',{worktreeRoot:wtCwd,isPaseoOwnedWorktree:true,mainRepoRoot:realCwd}),
+        mk('a-other-clone',otherCwd,'w-5','2026-12-23T05:00:00Z',{worktreeRoot:otherCwd,mainRepoRoot:null}),
+      ],
+      pageInfo:{nextCursor:null},
+    });
+    await rf.host.directory(true);
+
+    const listed=rf.host.projectList(false);
+    assert.deepEqual(listed.map(p=>p.id).sort(),[`paseo:${linkCwd}`,`paseo:${otherCwd}`].sort());
+    const sessions=(await rf.host.request('sessions.list',{projectId:`paseo:${linkCwd}`})).result;
+    assert.deepEqual(sessions.map(s=>s.id).sort(),['a-link-1','a-link-2','a-real-mobile','a-wt']);
+    // Execution cwds remain per-agent, never rewritten to winner's symlink path.
+    assert.equal(sessions.find(s=>s.id==='a-real-mobile').cwd,realCwd);
+    assert.equal(sessions.find(s=>s.id==='a-wt').cwd,wtCwd);
+    // Independent clone in /tmp stays separate.
+    const otherSessions=(await rf.host.request('sessions.list',{projectId:`paseo:${otherCwd}`})).result;
+    assert.deepEqual(otherSessions.map(s=>s.id),['a-other-clone']);
+  }finally{rf.close();}
 });

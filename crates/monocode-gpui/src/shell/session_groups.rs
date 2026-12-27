@@ -80,10 +80,11 @@ pub(super) fn reminder_caption(ms: u64) -> String {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum ListDrop {
     Folder(String),
     Session(i64),
+    Pinned { target: i64, after: bool },
 }
 pub(super) struct FolderDrag {
     id: String,
@@ -178,6 +179,13 @@ impl Shell {
             self.delete_session(id, window, cx);
         }
     }
+    pub(super) fn is_loose_pinned_session(&self, id: i64, groups: &Groups, cx: &App) -> bool {
+        self.session_summaries.contains_key(&id)
+            && self.session_metadata(id, cx).summary.pinned
+            && groups.folder_of(id).is_none()
+            && !self.reminders.iter().any(|r| r.session_id == id)
+            && !self.paseo_nested_child(id)
+    }
     pub(super) fn sidebar_drop_at(
         &self,
         position: Point<Pixels>,
@@ -201,6 +209,7 @@ impl Shell {
                 return Some(ListDrop::Folder(folder.id.clone()));
             }
         }
+        let source_pinned = self.is_loose_pinned_session(source, &groups, cx);
         for id in self.sidebar_navigation_ids(cx) {
             if id == source
                 || self.reminders.iter().any(|r| r.session_id == id)
@@ -208,14 +217,20 @@ impl Shell {
             {
                 continue;
             }
-            if self
+            if let Some(b) = self
                 .session_row_bounds
                 .get(&id)
                 .and_then(AnchorSlot::get)
-                .is_some_and(|b| b.contains(&position))
+                .filter(|b| b.contains(&position))
             {
                 return Some(match groups.folder_of(id) {
                     Some(folder) => ListDrop::Folder(folder.id.clone()),
+                    None if source_pinned && self.is_loose_pinned_session(id, &groups, cx) => {
+                        ListDrop::Pinned {
+                            target: id,
+                            after: position.y >= b.center().y,
+                        }
+                    }
                     None => ListDrop::Session(id),
                 });
             }
@@ -231,13 +246,39 @@ impl Shell {
     ) {
         // A sub agent travels with its parent, so it never joins a folder alone.
         if self.paseo_nested_child(source)
-            || matches!(target, ListDrop::Session(id) if self.paseo_nested_child(id))
+            || matches!(
+                target,
+                ListDrop::Session(id) | ListDrop::Pinned { target: id, .. }
+                    if self.paseo_nested_child(id)
+            )
         {
             return;
         }
         match target {
             ListDrop::Folder(folder) => {
                 self.update_groups(cx, |g| g.add_to_folder(&folder, source))
+            }
+            ListDrop::Pinned { target, after } if source != target => {
+                let ids = self.sidebar_session_ids(cx);
+                let current_pins: Vec<i64> = self
+                    .session_entries(&ids, cx)
+                    .into_iter()
+                    .find_map(|entry| match entry {
+                        Entry::Pinned { sessions } => Some(sessions),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut changed = false;
+                if current_pins.contains(&source) && current_pins.contains(&target) {
+                    self.update_groups(cx, |g| {
+                        changed = g.reorder_pinned(&current_pins, source, target, after);
+                    });
+                }
+                if changed {
+                    self.refresh_sidebar_structure(cx);
+                } else {
+                    self.notify_sidebar(cx);
+                }
             }
             ListDrop::Session(target) if source != target => {
                 let folder = format!("{:x}-{source}-{target}", monocode_core::time::now_ms());
@@ -343,14 +384,283 @@ impl Shell {
             return;
         }
         let project = self.sidebar_groups_owner_for(&self.workspace.project);
+        let before = self.groups.get(&project).cloned().unwrap_or_default();
         let groups = self.groups.entry(project.clone()).or_default();
         change(groups);
         let groups = groups.clone();
+        let groups_for_sync = groups.clone();
         self.store_write("save folders", cx, move |store| {
             store.save_groups(&project, &groups)
         });
+        self.sync_local_group_changes(&before, &groups_for_sync, cx);
         self.invalidate_chrome(cx);
         cx.notify();
+    }
+    pub(super) fn sync_local_group_changes(
+        &mut self,
+        before: &Groups,
+        after: &Groups,
+        cx: &mut Context<Self>,
+    ) {
+        let updates = monocode_core::session_groups::diff_local_group_changes(
+            before,
+            after,
+            monocode_core::time::now_ms(),
+        );
+        if !updates.is_empty() {
+            self.push_remote_folder_updates(updates, cx);
+        }
+    }
+    pub(super) fn push_remote_folder_updates(
+        &mut self,
+        updates: Vec<(i64, Option<monocode_core::session_groups::RemoteFolder>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let tracked_ids: Vec<i64> = updates
+            .iter()
+            .filter_map(|(id, _)| {
+                let is_remote = self
+                    .session_summaries
+                    .get(id)
+                    .map(|s| s.cwd.starts_with("remote://"))
+                    .or_else(|| {
+                        self.sessions
+                            .get(id)
+                            .map(|v| v.read(cx).summary.cwd.starts_with("remote://"))
+                    })
+                    .unwrap_or(true);
+                is_remote.then_some(*id)
+            })
+            .collect();
+        if tracked_ids.is_empty() {
+            return;
+        }
+        for &id in &tracked_ids {
+            *self.remote_folder_push_pending.entry(id).or_insert(0) += 1;
+        }
+        let store = self.store.clone();
+        let client = self.remote.clone();
+        let unsupported = self.unsupported_folder_sync_hosts.clone();
+        let previous = self.remote_folder_writes.take();
+        self.remote_folder_writes = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let work = cx.background_executor().spawn(async move {
+                let mut per_host: HashMap<
+                    String,
+                    Vec<(
+                        String,
+                        String,
+                        Option<monocode_core::session_groups::RemoteFolder>,
+                    )>,
+                > = HashMap::new();
+                {
+                    let Ok(guard) = locked(&store) else {
+                        return (Vec::new(), Vec::new());
+                    };
+                    for (local_id, desired) in updates {
+                        let Ok(Some(binding)) = guard.remote_session(local_id) else {
+                            continue;
+                        };
+                        let Some(agent_id) = binding
+                            .session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let env_id = binding.project.environment_id.clone();
+                        if unsupported.contains(&env_id) {
+                            continue;
+                        }
+                        per_host.entry(env_id).or_default().push((
+                            binding.project.key.clone(),
+                            agent_id.to_owned(),
+                            desired,
+                        ));
+                    }
+                }
+                let mut newly_unsupported = Vec::new();
+                let mut synced_projects = Vec::new();
+                let mut confirmed_by_project: HashMap<
+                    String,
+                    Vec<(String, Option<monocode_core::session_groups::RemoteFolder>)>,
+                > = HashMap::new();
+                for (env_id, items) in per_host {
+                    let Ok(machine) = client.machine_for_environment(&env_id) else {
+                        continue;
+                    };
+                    let mut by_agent: HashMap<
+                        String,
+                        (String, Option<monocode_core::session_groups::RemoteFolder>),
+                    > = HashMap::new();
+                    let payload_updates: Vec<serde_json::Value> = items
+                        .into_iter()
+                        .map(|(project_key, agent_id, folder)| {
+                            let wire = match &folder {
+                                Some(rf) => serde_json::to_value(rf).unwrap_or(serde_json::Value::Null),
+                                None => serde_json::Value::Null,
+                            };
+                            by_agent.insert(agent_id.clone(), (project_key, folder));
+                            serde_json::json!({ "agentId": agent_id, "folder": wire })
+                        })
+                        .collect();
+                    let Ok(response) = client.request(
+                        &machine.id,
+                        "paseo.setAgentFolders",
+                        serde_json::json!({ "updates": payload_updates }),
+                    ) else {
+                        continue;
+                    };
+                    if response["supported"] == false {
+                        newly_unsupported.push(env_id);
+                        continue;
+                    }
+                    let succeeded: Vec<String> = response["succeeded"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| {
+                            if response["failed"].as_u64().unwrap_or(0) == 0
+                                && response["updated"].as_u64().unwrap_or(0) > 0
+                            {
+                                by_agent.keys().cloned().collect()
+                            } else {
+                                Vec::new()
+                            }
+                        });
+                    for agent_id in succeeded {
+                        if let Some((project_key, folder)) = by_agent.remove(&agent_id) {
+                            confirmed_by_project
+                                .entry(project_key)
+                                .or_default()
+                                .push((agent_id, folder));
+                        }
+                    }
+                }
+                if !confirmed_by_project.is_empty()
+                    && let Ok(guard) = locked(&store)
+                {
+                    for (project_key, entries) in confirmed_by_project {
+                        if guard
+                            .merge_remote_folder_sync(&project_key, &entries)
+                            .is_ok()
+                        {
+                            synced_projects.push(project_key);
+                        }
+                    }
+                }
+                (newly_unsupported, synced_projects)
+            });
+            let (newly_unsupported, synced_projects) = work.await;
+            let _ = this.update(cx, |this, _| {
+                for id in tracked_ids {
+                    if let Some(count) = this.remote_folder_push_pending.get_mut(&id) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            this.remote_folder_push_pending.remove(&id);
+                        }
+                    }
+                }
+                for env_id in newly_unsupported {
+                    this.unsupported_folder_sync_hosts.insert(env_id);
+                }
+                for project_key in synced_projects {
+                    this.remote_revisions.remove(&project_key);
+                }
+            });
+        }));
+    }
+    pub(crate) fn reconcile_remote_folders_for_project(
+        &mut self,
+        project: &str,
+        remote_folders: HashMap<
+            i64,
+            (String, u64, Option<monocode_core::session_groups::RemoteFolder>),
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        if !project.starts_with("remote://") || remote_folders.is_empty() {
+            return;
+        }
+        let owner = self.sidebar_groups_owner_for(project);
+        if !self.ensure_groups_for(&owner) {
+            return;
+        }
+        let (mut synced, legacy_groups) = match locked(&self.store) {
+            Ok(guard) => {
+                let synced = guard.remote_folder_sync(project).unwrap_or_default();
+                let legacy = (owner != project)
+                    .then(|| guard.groups(project).ok())
+                    .flatten();
+                (synced, legacy)
+            }
+            Err(_) => return,
+        };
+        let mut observed: Vec<(
+            i64,
+            String,
+            u64,
+            Option<monocode_core::session_groups::RemoteFolder>,
+        )> = remote_folders
+            .into_iter()
+            .filter(|(session_id, _)| !self.remote_folder_push_pending.contains_key(session_id))
+            .map(|(session_id, (agent_id, updated_at, folder))| {
+                (session_id, agent_id, updated_at, folder)
+            })
+            .collect();
+        if observed.is_empty() {
+            return;
+        }
+        observed.sort_by_key(|(id, _, _, _)| *id);
+        let groups = self.groups.entry(owner.clone()).or_default();
+        let outcome = monocode_core::session_groups::reconcile_remote_folders(
+            groups,
+            legacy_groups.as_ref(),
+            &mut synced,
+            &observed,
+            monocode_core::time::now_ms(),
+        );
+        if outcome.groups_changed {
+            let save_owner = owner.clone();
+            let save_groups = groups.clone();
+            self.store_write("save folders", cx, move |store| {
+                store.save_groups(&save_owner, &save_groups)
+            });
+            self.invalidate_chrome(cx);
+            if self.project_in_sidebar_scope(&self.workspace.project, project) {
+                self.refresh_sidebar_structure(cx);
+            }
+        }
+        if !outcome.synced_updates.is_empty() {
+            let save_project = project.to_owned();
+            let save_updates = outcome.synced_updates;
+            self.store_write("save folder sync state", cx, move |store| {
+                store.merge_remote_folder_sync(&save_project, &save_updates)
+            });
+        }
+        if !outcome.to_push.is_empty() {
+            let env_supported = monocode_core::remote::parse_remote_path(project)
+                .map(|p| !self.unsupported_folder_sync_hosts.contains(&p.environment_id))
+                .unwrap_or(true);
+            if env_supported {
+                let push_updates: Vec<(i64, Option<monocode_core::session_groups::RemoteFolder>)> =
+                    outcome
+                        .to_push
+                        .into_iter()
+                        .map(|(id, _, folder)| (id, folder))
+                        .collect();
+                self.push_remote_folder_updates(push_updates, cx);
+            }
+        }
     }
     pub(super) fn store_write(
         &mut self,
@@ -824,6 +1134,18 @@ impl Shell {
             if let Some(view) = self.sessions.get(id) {
                 view.update(cx, |s, _| s.summary.pinned = pinned);
             }
+        }
+        if !pinned
+            && self
+                .project_groups()
+                .pinned_order
+                .iter()
+                .any(|id| ids.contains(id))
+        {
+            let unpinned = ids.clone();
+            self.update_groups(cx, |g| {
+                g.remove_pinned(&unpinned);
+            });
         }
         self.store_write_shared("pin the session", cx, move |s| {
             monocode_core::store::Store::set_pinned_shared(s, &ids, pinned)
@@ -2898,5 +3220,182 @@ mod tests {
         window.update(visual, |shell, _, _| {
             assert!(matches!(&shell.renaming.as_ref().unwrap().target, RenameTarget::Folder(id) if id == "work"));
         }).unwrap();
+    }
+
+    #[gpui::test]
+    fn pinned_sessions_drag_reorder_persists_and_folder_drop_still_works(cx: &mut TestAppContext) {
+        let (window, a, b) = setup(cx);
+        let (c, loose_x, loose_y, folder_member) = window
+            .update(cx, |shell, _, cx| {
+                let mut extra = Vec::new();
+                for _ in 0..4 {
+                    let mut summary = locked(&shell.store)
+                        .unwrap()
+                        .create("codex", &shell.workspace.project)
+                        .unwrap();
+                    summary.has_messages = true;
+                    extra.push(summary.id);
+                    shell.add(summary, cx);
+                    if let Some(view) = shell.sessions.get(extra.last().unwrap()) {
+                        view.update(cx, |s, _| s.summary.has_messages = true);
+                    }
+                }
+                let [c, loose_x, loose_y, folder_member] = [extra[0], extra[1], extra[2], extra[3]];
+                shell.set_sidebar_pinned(vec![a, b, c], true, cx);
+                shell.update_groups(cx, |g| {
+                    g.create_folder(&[folder_member], "work".into());
+                });
+                shell.refresh_sidebar_structure(cx);
+                (c, loose_x, loose_y, folder_member)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        let initial_pins: Vec<i64> = window
+            .update(visual, |shell, _, cx| {
+                let ids = shell.sidebar_session_ids(cx);
+                shell
+                    .session_entries(&ids, cx)
+                    .into_iter()
+                    .find_map(|e| match e {
+                        Entry::Pinned { sessions } => Some(sessions),
+                        _ => None,
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(initial_pins.len(), 3);
+        assert!(initial_pins.contains(&a) && initial_pins.contains(&b) && initial_pins.contains(&c));
+        let [p0, p1, p2] = [initial_pins[0], initial_pins[1], initial_pins[2]];
+
+        // Drag the last pinned session onto the top half of the first pinned session -> moves to top.
+        let src = visual
+            .debug_bounds(Box::leak(format!("sidebar-session-{p2}").into_boxed_str()))
+            .unwrap()
+            .center();
+        let first_bounds = visual
+            .debug_bounds(Box::leak(format!("sidebar-session-{p0}").into_boxed_str()))
+            .unwrap();
+        let top_half = gpui::point(
+            first_bounds.center().x,
+            first_bounds.origin.y + first_bounds.size.height * 0.2,
+        );
+        visual.simulate_mouse_down(src, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(top_half, Some(MouseButton::Left), Default::default());
+        visual.refresh().unwrap();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(
+                    shell.sidebar_drop,
+                    Some(ListDrop::Pinned {
+                        target: p0,
+                        after: false
+                    })
+                );
+            })
+            .unwrap();
+        visual.simulate_mouse_up(top_half, MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        window
+            .update(visual, |shell, _, cx| {
+                let ids = shell.sidebar_session_ids(cx);
+                let pins: Vec<i64> = shell
+                    .session_entries(&ids, cx)
+                    .into_iter()
+                    .find_map(|e| match e {
+                        Entry::Pinned { sessions } => Some(sessions),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(pins, vec![p2, p0, p1]);
+                assert_eq!(shell.project_groups().folders.len(), 1);
+                let saved = locked(&shell.store)
+                    .unwrap()
+                    .groups(&shell.workspace.project)
+                    .unwrap();
+                assert_eq!(saved.pinned_order, vec![p2, p0, p1]);
+            })
+            .unwrap();
+
+        // Drag the now-first pinned session (p2) onto the bottom half of the last pinned session (p1).
+        let src = visual
+            .debug_bounds(Box::leak(format!("sidebar-session-{p2}").into_boxed_str()))
+            .unwrap()
+            .center();
+        let last_bounds = visual
+            .debug_bounds(Box::leak(format!("sidebar-session-{p1}").into_boxed_str()))
+            .unwrap();
+        let bottom_half = gpui::point(
+            last_bounds.center().x,
+            last_bounds.origin.y + last_bounds.size.height * 0.8,
+        );
+        visual.simulate_mouse_down(src, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(bottom_half, Some(MouseButton::Left), Default::default());
+        visual.simulate_mouse_up(bottom_half, MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        window
+            .update(visual, |shell, _, cx| {
+                let ids = shell.sidebar_session_ids(cx);
+                let pins: Vec<i64> = shell
+                    .session_entries(&ids, cx)
+                    .into_iter()
+                    .find_map(|e| match e {
+                        Entry::Pinned { sessions } => Some(sessions),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(pins, vec![p0, p1, p2]);
+            })
+            .unwrap();
+
+        // Dragging a pinned session onto an existing folder header still adds it to that folder.
+        let src = visual
+            .debug_bounds(Box::leak(format!("sidebar-session-{p2}").into_boxed_str()))
+            .unwrap()
+            .center();
+        let folder_header = visual
+            .debug_bounds("session-group-folder:work")
+            .unwrap()
+            .center();
+        visual.simulate_mouse_down(src, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(folder_header, Some(MouseButton::Left), Default::default());
+        visual.simulate_mouse_up(folder_header, MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                let work = shell.project_groups().folder("work").unwrap().clone();
+                assert!(work.session_ids.contains(&folder_member));
+                assert!(work.session_ids.contains(&p2));
+            })
+            .unwrap();
+
+        // Dragging two non-pinned sessions onto each other still creates a new folder.
+        visual.refresh().unwrap();
+        let x_pt = visual
+            .debug_bounds(Box::leak(
+                format!("sidebar-session-{loose_x}").into_boxed_str(),
+            ))
+            .unwrap()
+            .center();
+        let y_pt = visual
+            .debug_bounds(Box::leak(
+                format!("sidebar-session-{loose_y}").into_boxed_str(),
+            ))
+            .unwrap()
+            .center();
+        visual.simulate_mouse_down(x_pt, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(y_pt, Some(MouseButton::Left), Default::default());
+        visual.simulate_mouse_up(y_pt, MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.project_groups().folders.len(), 2);
+            })
+            .unwrap();
     }
 }
