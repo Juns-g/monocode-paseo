@@ -199,6 +199,7 @@ impl Shell {
             let before = previous.get(&id).and_then(|b| b.as_deref());
             self.apply_remote_row(id, before, running, waiting, cx);
         }
+        self.reconcile_remote_folders_for_project(&project, index.remote_folders, cx);
         if let Some(active) = self.workspace.active {
             self.remote_row_focused(active, cx);
         }
@@ -264,7 +265,7 @@ impl Shell {
     }
 
     /// Incrementally polls other connected visible `remote://` projects (e.g. Devbox
-    /// `ai_scope` while viewing Mac) so new remote `/ai` chats and status updates appear
+    /// `demo-project` while viewing Mac) so new remote `/ai` chats and status updates appear
     /// live in Global Agents, Cmd+K, and aggregated sidebars without blocking the active
     /// project's refresh or injecting errors into the active conversation.
     pub(super) fn refresh_background_remote_projects(&mut self, cx: &mut Context<Self>) {
@@ -306,14 +307,18 @@ impl Shell {
         let work = cx.background_executor().spawn(async move {
             let mut updates = Vec::new();
             for (project_key, revision) in targets {
-                if let Ok(Some(index)) = crate::runtime::remote::refresh_project_index(
+                match crate::runtime::remote::refresh_project_index(
                     &store,
                     &client,
                     &project_key,
                     revision.as_deref(),
                     conditional,
                 ) {
-                    updates.push(index);
+                    Ok(Some(index)) => updates.push(index),
+                    Ok(None) => {}
+                    Err(err) => log::warn!(
+                        "background remote refresh skipped {project_key}: {err}"
+                    ),
                 }
             }
             updates

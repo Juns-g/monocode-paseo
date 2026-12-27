@@ -16,6 +16,8 @@ use std::{
 pub(crate) struct ProjectIndex {
     pub(crate) project: String,
     pub(crate) presentation: HashMap<i64, serde_json::Value>,
+    pub(crate) remote_folders:
+        HashMap<i64, (String, u64, Option<monocode_core::session_groups::RemoteFolder>)>,
     pub(crate) started_by: HashMap<i64, i64>,
     pub(crate) summaries: Vec<(Session, bool, bool, bool)>,
     pub(crate) retained: HashSet<i64>,
@@ -78,6 +80,24 @@ pub(crate) fn refresh_project_index(
     guard.advance_remote_sync_epoch(&project.key, fetch_epoch);
     let started_by = guard.started_links()?;
     let presentation=registered.iter().zip(values).map(|(r,v)|(r.summary.id,serde_json::json!({"bucket":v["paseoBucket"],"enteredAt":v["paseoStatusEnteredAt"],"createdAt":v["createdAt"],"workspaceAnchor":v["paseoWorkspaceAnchor"],"paseoAgentId":v["id"],"paseoCwd":v["cwd"],"paseoArchiveParentAgentId":v.get("paseoArchiveParentAgentId").unwrap_or(&v["paseoParentAgentId"]),"paseoSubagentParentId":v["paseoSubagentParentId"],"paseoSubagentParentServerId":v["paseoSubagentParentServerId"]}))).collect();
+    let remote_folders = registered
+        .iter()
+        .zip(values)
+        .filter_map(|(r, v)| {
+            let agent_id = v["id"].as_str()?.trim();
+            if agent_id.is_empty() {
+                return None;
+            }
+            Some((
+                r.summary.id,
+                (
+                    agent_id.to_owned(),
+                    r.summary.updated_at,
+                    monocode_core::session_groups::RemoteFolder::from_json(&v["paseoFolder"]),
+                ),
+            ))
+        })
+        .collect();
     let summaries = registered
         .into_iter()
         .zip(values)
@@ -93,6 +113,7 @@ pub(crate) fn refresh_project_index(
     Ok(Some(ProjectIndex {
         project: project.key,
         presentation,
+        remote_folders,
         started_by,
         summaries,
         retained,

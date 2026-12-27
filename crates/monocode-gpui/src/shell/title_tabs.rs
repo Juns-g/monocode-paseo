@@ -139,6 +139,7 @@ impl Shell {
         if self.pin_card_hover.as_ref() == Some(&previous) {
             self.pin_card_hover = Some(TitleTab::Session(to));
         }
+        self.pin_tab_drag = None;
     }
 
     /// Make the conversation's preview tab permanent.
@@ -463,6 +464,7 @@ impl Shell {
         self.navigation_revision += 1;
         self.close_menu(cx);
         self.tab_drag = None;
+        self.pin_tab_drag = None;
         self.tab_shifts.clear();
         self.tab_hover = None;
         self.tab_scroll_task = None;

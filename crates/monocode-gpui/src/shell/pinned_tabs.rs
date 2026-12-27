@@ -13,6 +13,18 @@ const FAN_DURATION: f32 = 0.24;
 const DOCK_GAP: f32 = 6.;
 /// The most pins that sit in a plain row; more gather into a deck.
 const ROW_MAX: usize = 3;
+/// Horizontal pitch between fanned-out pinned cards.
+const PIN_STEP: f32 = TAB_TILE.w + crate::tab_tile::FAN_GAP;
+
+/// Dragging a pinned card horizontally across the deck to reorder it.
+pub(super) struct PinTabDrag {
+    order: Vec<TitleTab>,
+    from: usize,
+    to: usize,
+    origin: Pixels,
+    offset: Pixels,
+    active: bool,
+}
 
 /// The deck's fan: where it was heading, from where, and since when.
 pub(super) struct PinFan {
@@ -119,11 +131,101 @@ impl Shell {
 
     fn finish_pin_tab_change(&mut self, cx: &mut Context<Self>) {
         self.tab_drag = None;
+        self.pin_tab_drag = None;
         self.tab_shifts.clear();
         self.pin_card_hover = None;
         self.persist(cx);
         self.tabs_frame.update(cx, |_, cx| cx.notify());
         cx.notify();
+    }
+
+    pub(super) fn start_pin_tab_drag(
+        &mut self,
+        tab: TitleTab,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.skip_pin_tab_click = false;
+        self.close_menu(cx);
+        let order = self.pinned_visible(cx);
+        let Some(from) = order.iter().position(|entry| *entry == tab) else {
+            return;
+        };
+        if order.len() < 2 {
+            return;
+        }
+        self.tab_drag = None;
+        self.pin_tab_drag = Some(PinTabDrag {
+            order,
+            from,
+            to: from,
+            origin: event.position.x,
+            offset: px(0.),
+            active: false,
+        });
+        self.tabs_frame.update(cx, |_, cx| cx.notify());
+    }
+
+    pub(super) fn move_pin_tab_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.pin_tab_drag.as_mut() else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.pin_tab_drag = None;
+            self.tabs_frame.update(cx, |_, cx| cx.notify());
+            return;
+        }
+        let delta = event.position.x - drag.origin;
+        if !drag.active && delta.abs() < px(4.) {
+            return;
+        }
+        drag.active = true;
+        self.skip_pin_tab_click = true;
+        self.pin_card_hover = None;
+        let count = drag.order.len();
+        let min = px(-(drag.from as f32 * PIN_STEP));
+        let max = px(((count - 1 - drag.from) as f32) * PIN_STEP);
+        drag.offset = delta.clamp(min, max);
+        let dragged_x = drag.from as f32 * PIN_STEP + drag.offset.as_f32();
+        drag.to = (dragged_x / PIN_STEP)
+            .round()
+            .clamp(0., (count - 1) as f32) as usize;
+        self.tabs_frame.update(cx, |_, cx| cx.notify());
+    }
+
+    pub(super) fn finish_pin_tab_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.pin_tab_drag.take() else {
+            return;
+        };
+        if drag.active {
+            let visible = self.pinned_visible(cx);
+            if visible == drag.order && drag.from != drag.to {
+                self.reorder_pinned_tab(&visible, drag.from, drag.to);
+                self.persist(cx);
+            }
+            self.skip_pin_tab_click = true;
+        }
+        self.tabs_frame.update(cx, |_, cx| cx.notify());
+    }
+
+    /// Moves the visible pin at `from` to slot `to` while preserving pinned tabs
+    /// belonging to other projects or worktree scopes in their existing slots.
+    pub(super) fn reorder_pinned_tab(&mut self, visible: &[TitleTab], from: usize, to: usize) {
+        if from == to || from >= visible.len() || to >= visible.len() {
+            return;
+        }
+        let mut reordered = visible.to_vec();
+        let moved = reordered.remove(from);
+        reordered.insert(to, moved);
+        let subset: HashSet<_> = reordered.iter().cloned().collect();
+        let mut ordered = reordered.into_iter();
+        for entry in &mut self.workspace.pinned_tabs {
+            if subset.contains(entry)
+                && let Some(next) = ordered.next()
+            {
+                *entry = next;
+            }
+        }
     }
 
     pub(super) fn tab_menu_target(&self, tab: &TitleTab) -> MenuTarget {
@@ -199,20 +301,29 @@ impl Shell {
         if pinned.is_empty() {
             self.pin_fan = PinFan::default();
             self.pin_card_hover = None;
+            self.pin_tab_drag = None;
             return None;
+        }
+        if self
+            .pin_tab_drag
+            .as_ref()
+            .is_some_and(|drag| drag.order != pinned)
+        {
+            self.pin_tab_drag = None;
         }
         let reduced = cx.reduce_motion();
         let count = pinned.len();
         let stacks = count > ROW_MAX;
-        // A card's context menu takes the pointer off the deck; it stays
-        // spread until the menu closes.
+        // A card's context menu or active drag takes the pointer off the deck;
+        // it stays spread until finished.
         let menu_on_pin = self.menu.as_ref().is_some_and(|menu| {
             pinned
                 .iter()
                 .any(|tab| self.tab_menu_target(tab) == menu.target)
         });
+        let dragging_pin = self.pin_tab_drag.is_some();
         let (fan, moving) = if stacks {
-            let open = self.pin_fan.hovered || menu_on_pin;
+            let open = self.pin_fan.hovered || menu_on_pin || dragging_pin;
             self.pin_fan.set(open, reduced);
             self.pin_fan.at(std::time::Instant::now(), reduced)
         } else {
@@ -261,16 +372,42 @@ impl Shell {
         // Snapped to device pixels, as the tabs it pushes along are.
         let scale = window.scale_factor();
         let width = ((fan_width(&TAB_TILE, count, fan) + inset * 2.) * scale).round() / scale;
-        let hovered_card = self
-            .pin_card_hover
-            .clone()
-            .filter(|tab| pinned.contains(tab));
+        let active_drag = self
+            .pin_tab_drag
+            .as_ref()
+            .filter(|drag| drag.active && drag.order == pinned)
+            .map(|drag| (drag.from, drag.to, drag.offset.as_f32()));
+        let hovered_card = if active_drag.is_some() {
+            None
+        } else {
+            self.pin_card_hover
+                .clone()
+                .filter(|tab| pinned.contains(tab))
+        };
         let cards: Vec<(PinCard, FanCard)> = pinned
             .iter()
             .enumerate()
             .map(|(ix, tab)| {
                 let card = self.pin_card(tab, !closing.contains(tab), cx);
-                (card, fan_card(&TAB_TILE, ix, top, fan, shuffle))
+                let mut place = fan_card(&TAB_TILE, ix, top, fan, shuffle);
+                if let Some((from, to, offset)) = active_drag {
+                    if ix == from {
+                        place.x += offset * fan;
+                        place.z = -1.;
+                        place.lifted = 1.;
+                        place.opacity = 1.;
+                    } else {
+                        let slot = if from < to && ix > from && ix <= to {
+                            ix - 1
+                        } else if to < from && ix >= to && ix < from {
+                            ix + 1
+                        } else {
+                            ix
+                        };
+                        place.x += (slot as f32 - ix as f32) * PIN_STEP * fan;
+                    }
+                }
+                (card, place)
             })
             .collect();
         let caption = hovered_card.as_ref().and_then(|tab| {
@@ -291,7 +428,13 @@ impl Shell {
             } = card;
             let selected = active.as_ref() == Some(&tab);
             let hovered = hovered_card.as_ref() == Some(&tab);
-            let (open, menu, close, hover) = (tab.clone(), tab.clone(), tab.clone(), tab.clone());
+            let (open, menu, close, hover, drag) = (
+                tab.clone(),
+                tab.clone(),
+                tab.clone(),
+                tab.clone(),
+                tab.clone(),
+            );
             let key = pinned.iter().position(|p| *p == tab).unwrap_or(ix);
             Some(
                 div()
@@ -342,7 +485,13 @@ impl Shell {
                         }
                         this.tabs_frame.update(cx, |_, cx| cx.notify());
                     }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.start_pin_tab_drag(drag.clone(), event, cx);
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -369,6 +518,9 @@ impl Shell {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.skip_tab_click = false;
+                        if std::mem::take(&mut this.skip_pin_tab_click) {
+                            return;
+                        }
                         this.open_title_tab(&open, window, cx);
                     }))
                     .into_any_element(),
@@ -704,5 +856,152 @@ mod tests {
             visual.debug_bounds("pinned-tab-deck").unwrap().size.width,
             resting.size.width
         );
+    }
+
+    #[gpui::test]
+    fn pinned_tabs_drag_reorder_in_row_suppresses_click_and_persists(cx: &mut TestAppContext) {
+        let (window, _, first) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (second, third) = window
+            .update(cx, |shell, w, cx| {
+                let second = add_session(shell, w, cx);
+                let third = add_session(shell, w, cx);
+                for id in [first, second, third] {
+                    shell.toggle_pin_tab(TitleTab::Session(id), cx);
+                }
+                shell.open(first, w, cx);
+                (second, third)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        let from = visual.debug_bounds("pinned-tab-2").unwrap().center();
+        let to = visual.debug_bounds("pinned-tab-0").unwrap().center();
+        visual.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(to, Some(MouseButton::Left), Default::default());
+        visual.refresh().unwrap();
+        visual.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let (store, summaries, saved) = window
+            .update(visual, |shell, _, cx| {
+                let expected = [
+                    TitleTab::Session(third),
+                    TitleTab::Session(first),
+                    TitleTab::Session(second),
+                ];
+                assert_eq!(shell.workspace.pinned_tabs, expected);
+                assert_eq!(shell.visible_tabs(cx), expected);
+                // Reordering must not switch away from the active tab.
+                assert_eq!(shell.active_title_tab(cx), Some(TitleTab::Session(first)));
+                let db = locked(&shell.store).unwrap();
+                (
+                    shell.store.clone(),
+                    db.sessions().unwrap(),
+                    serde_json::to_string(&shell.workspace).unwrap(),
+                )
+            })
+            .unwrap();
+
+        // A normal click after dragging still opens the newly-first pinned tab.
+        let card0 = visual.debug_bounds("pinned-tab-0").unwrap().center();
+        visual.simulate_click(card0, Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(shell.active_title_tab(cx), Some(TitleTab::Session(third)));
+            })
+            .unwrap();
+
+        // Restoring the persisted workspace preserves the reordered pinned tabs.
+        let restored = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Shell::new(store, summaries, "/work/monocode".into(), Some(saved), cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        restored
+            .update(cx, |shell, _, _| {
+                assert_eq!(
+                    shell.workspace.pinned_tabs,
+                    [
+                        TitleTab::Session(third),
+                        TitleTab::Session(first),
+                        TitleTab::Session(second),
+                    ]
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pinned_tabs_drag_reorder_in_stacked_deck_keeps_deck_open_and_preserves_other_scope(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, other_project, first) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let ids = window
+            .update(cx, |shell, w, cx| {
+                let mut ids = vec![first];
+                for _ in 0..4 {
+                    ids.push(add_session(shell, w, cx));
+                }
+                // Keep a pinned tab from another project interspersed in workspace.pinned_tabs.
+                shell.toggle_pin_tab(TitleTab::Session(ids[0]), cx);
+                shell
+                    .workspace
+                    .pinned_tabs
+                    .push(TitleTab::Session(other_project));
+                for id in &ids[1..4] {
+                    shell.toggle_pin_tab(TitleTab::Session(*id), cx);
+                }
+                ids
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        let resting = visual.debug_bounds("pinned-tab-deck").unwrap();
+        visual.simulate_mouse_move(resting.center(), None, Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let spread = visual.debug_bounds("pinned-tab-deck").unwrap().size.width;
+        assert!(spread > resting.size.width);
+
+        // Drag card 0 right onto card 2, even drifting slightly below the title bar.
+        let card0 = visual.debug_bounds("pinned-tab-0").unwrap().center();
+        let card2 = visual.debug_bounds("pinned-tab-2").unwrap().center();
+        let dragged_pos = gpui::point(card2.x, card2.y + px(40.));
+        visual.simulate_mouse_down(card0, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(dragged_pos, Some(MouseButton::Left), Default::default());
+        visual.refresh().unwrap();
+        // Deck stays spread throughout the drag.
+        assert_eq!(
+            visual.debug_bounds("pinned-tab-deck").unwrap().size.width,
+            spread
+        );
+        visual.simulate_mouse_up(dragged_pos, MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(
+                    shell.workspace.pinned_tabs,
+                    [
+                        TitleTab::Session(ids[1]),
+                        TitleTab::Session(other_project),
+                        TitleTab::Session(ids[2]),
+                        TitleTab::Session(ids[0]),
+                        TitleTab::Session(ids[3]),
+                    ]
+                );
+            })
+            .unwrap();
     }
 }

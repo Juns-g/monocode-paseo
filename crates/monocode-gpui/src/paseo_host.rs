@@ -197,7 +197,7 @@ pub(crate) struct ProjectSelection {
     pub(crate) added: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) removed: Vec<String>,
-    /// Transient repo basenames (e.g. `ai_scope`) active on the local host that
+    /// Transient repo basenames (e.g. `demo-project`) active on the local host that
     /// should be auto-mirrored from connected remote hosts when visible and not removed.
     #[serde(skip)]
     pub(crate) mirror_repos: Vec<String>,
@@ -384,6 +384,10 @@ pub(crate) struct ConnectedRemoteHost {
     pub(crate) summaries: Vec<(monocode_core::store::Session, bool, bool, bool)>,
     pub(crate) retained: std::collections::HashSet<i64>,
     pub(crate) presentation: std::collections::HashMap<i64, Value>,
+    pub(crate) remote_folders: std::collections::HashMap<
+        i64,
+        (String, u64, Option<monocode_core::session_groups::RemoteFolder>),
+    >,
     pub(crate) started_by: std::collections::HashMap<i64, i64>,
     pub(crate) synced_project_epochs: std::collections::HashMap<String, u64>,
 }
@@ -512,10 +516,18 @@ pub(crate) fn connect_remote_host(
         }
     }
 
-    let (summaries, retained_ids, presentation, started_by, synced_project_epochs) = {
+    let (
+        summaries,
+        retained_ids,
+        presentation,
+        remote_folders,
+        started_by,
+        synced_project_epochs,
+    ) = {
         let guard = store.lock().map_err(|_| "Store unavailable")?;
         let mut all_summaries = Vec::new();
         let mut all_presentation = std::collections::HashMap::new();
+        let mut all_remote_folders = std::collections::HashMap::new();
         let mut synced_project_epochs = std::collections::HashMap::new();
         for (remote, values, fetch_epoch) in &fetched_sessions {
             // Skip stale snapshots when a newer foreground refresh or mutation already
@@ -541,6 +553,18 @@ pub(crate) fn connect_remote_host(
                         "paseoAgentId": v["id"],
                     }),
                 );
+                if let Some(agent_id) = v["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    all_remote_folders.insert(
+                        r.summary.id,
+                        (
+                            agent_id.to_owned(),
+                            r.summary.updated_at,
+                            monocode_core::session_groups::RemoteFolder::from_json(
+                                &v["paseoFolder"],
+                            ),
+                        ),
+                    );
+                }
                 all_summaries.push((r.summary, r.running, r.needs_input, v["draft"] == true));
             }
         }
@@ -564,6 +588,7 @@ pub(crate) fn connect_remote_host(
             all_summaries,
             retained_ids,
             all_presentation,
+            all_remote_folders,
             started_by,
             synced_project_epochs,
         )
@@ -579,6 +604,7 @@ pub(crate) fn connect_remote_host(
         summaries,
         retained: retained_ids,
         presentation,
+        remote_folders,
         started_by,
         synced_project_epochs,
     })
@@ -670,10 +696,18 @@ pub(crate) fn discover_mirrored_remote_projects(
         fetched_sessions.push((remote, values, fetch_epoch));
     }
 
-    let (summaries, retained_ids, presentation, started_by, synced_project_epochs) = {
+    let (
+        summaries,
+        retained_ids,
+        presentation,
+        remote_folders,
+        started_by,
+        synced_project_epochs,
+    ) = {
         let guard = store.lock().map_err(|_| "Store unavailable")?;
         let mut all_summaries = Vec::new();
         let mut all_presentation = std::collections::HashMap::new();
+        let mut all_remote_folders = std::collections::HashMap::new();
         let mut synced_project_epochs = std::collections::HashMap::new();
         for (remote, values, fetch_epoch) in &fetched_sessions {
             if guard.remote_sync_epoch(&remote.key) >= *fetch_epoch {
@@ -697,6 +731,18 @@ pub(crate) fn discover_mirrored_remote_projects(
                         "paseoAgentId": v["id"],
                     }),
                 );
+                if let Some(agent_id) = v["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    all_remote_folders.insert(
+                        r.summary.id,
+                        (
+                            agent_id.to_owned(),
+                            r.summary.updated_at,
+                            monocode_core::session_groups::RemoteFolder::from_json(
+                                &v["paseoFolder"],
+                            ),
+                        ),
+                    );
+                }
                 all_summaries.push((r.summary, r.running, r.needs_input, v["draft"] == true));
             }
         }
@@ -712,6 +758,7 @@ pub(crate) fn discover_mirrored_remote_projects(
             all_summaries,
             retained_ids,
             all_presentation,
+            all_remote_folders,
             started_by,
             synced_project_epochs,
         )
@@ -727,6 +774,7 @@ pub(crate) fn discover_mirrored_remote_projects(
         summaries,
         retained: retained_ids,
         presentation,
+        remote_folders,
         started_by,
         synced_project_epochs,
     }))
@@ -968,6 +1016,13 @@ pub(crate) struct Host {
     pub(crate) icons: std::collections::HashMap<String, String>,
     pub(crate) labels: std::collections::HashMap<String, String>,
     pub(crate) hosts: Vec<RemoteHostInfo>,
+    pub(crate) remote_folders: std::collections::HashMap<
+        String,
+        std::collections::HashMap<
+            i64,
+            (String, u64, Option<monocode_core::session_groups::RemoteFolder>),
+        >,
+    >,
 }
 impl Drop for Host {
     fn drop(&mut self) {
@@ -1035,6 +1090,7 @@ pub(crate) fn start(directory: &Path) -> Result<Host, String> {
         all_projects: Vec::new(),
         icons: Default::default(),
         hosts: Vec::new(),
+        remote_folders: Default::default(),
     };
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1146,7 +1202,31 @@ pub(crate) fn start(directory: &Path) -> Result<Host, String> {
                 json!({"projectId":remote.project_id}),
             )?;
             let values = sessions.as_array().ok_or("Invalid Paseo sessions")?;
-            db.sync_remote_summaries(&remote, values)?;
+            let registered = db.sync_remote_summaries(&remote, values)?;
+            let project_folders: std::collections::HashMap<_, _> = registered
+                .iter()
+                .zip(values)
+                .filter_map(|(r, v)| {
+                    let agent_id = v["id"].as_str()?.trim();
+                    if agent_id.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        r.summary.id,
+                        (
+                            agent_id.to_owned(),
+                            r.summary.updated_at,
+                            monocode_core::session_groups::RemoteFolder::from_json(
+                                &v["paseoFolder"],
+                            ),
+                        ),
+                    ))
+                })
+                .collect();
+            if !project_folders.is_empty() {
+                host.remote_folders
+                    .insert(remote.key.clone(), project_folders);
+            }
         }
         host.labels.insert(
             remote.key.clone(),
@@ -1180,7 +1260,31 @@ pub(crate) fn start(directory: &Path) -> Result<Host, String> {
                 json!({"projectId": remote.project_id}),
             )?;
             let values = sessions.as_array().ok_or("Invalid Paseo sessions")?;
-            db.sync_remote_summaries(remote, values)?;
+            let registered = db.sync_remote_summaries(remote, values)?;
+            let project_folders: std::collections::HashMap<_, _> = registered
+                .iter()
+                .zip(values)
+                .filter_map(|(r, v)| {
+                    let agent_id = v["id"].as_str()?.trim();
+                    if agent_id.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        r.summary.id,
+                        (
+                            agent_id.to_owned(),
+                            r.summary.updated_at,
+                            monocode_core::session_groups::RemoteFolder::from_json(
+                                &v["paseoFolder"],
+                            ),
+                        ),
+                    ))
+                })
+                .collect();
+            if !project_folders.is_empty() {
+                host.remote_folders
+                    .insert(remote.key.clone(), project_folders);
+            }
             host.projects.push(remote.key.clone());
         }
     }
@@ -1603,21 +1707,21 @@ pub(crate) mod tests {
         let mut config = config;
         config.added.push("fixture".into());
         config.removed.push("daily".into());
-        config.mirror_repos.push("ai_scope".into());
+        config.mirror_repos.push("demo-project".into());
         assert!(!config.includes("daily", "Workspace", true));
         assert_eq!(
-            config.matches_mirrored_repo("remote://srv-b/data00/work/ai_scope", true),
-            Some("ai_scope".into())
+            config.matches_mirrored_repo("remote://srv-b/workspace/demo/work/demo-project", true),
+            Some("demo-project".into())
         );
         assert_eq!(
-            config.matches_mirrored_repo("remote://srv-b/data00/work/ai_scope", false),
+            config.matches_mirrored_repo("remote://srv-b/workspace/demo/work/demo-project", false),
             None
         );
         config
             .removed
-            .push("remote://srv-b/data00/work/ai_scope".into());
+            .push("remote://srv-b/workspace/demo/work/demo-project".into());
         assert_eq!(
-            config.matches_mirrored_repo("remote://srv-b/data00/work/ai_scope", true),
+            config.matches_mirrored_repo("remote://srv-b/workspace/demo/work/demo-project", true),
             None
         );
         let value = serde_json::to_value(config).unwrap();
@@ -1632,33 +1736,33 @@ pub(crate) mod tests {
         let archived_only = ProjectSelection {
             default_names: vec![],
             added: vec![],
-            removed: vec!["remote://srv-mac/Users/demo/ai_scope".into()],
+            removed: vec!["remote://srv-mac/Users/demo/demo-project".into()],
             mirror_repos: vec![],
         };
         let cwd = resolve_boot_cwd(
             &[],
             &archived_only,
-            Some("remote://srv-mac/Users/demo/ai_scope"),
+            Some("remote://srv-mac/Users/demo/demo-project"),
         );
-        assert_ne!(cwd, "remote://srv-mac/Users/demo/ai_scope");
+        assert_ne!(cwd, "remote://srv-mac/Users/demo/demo-project");
         assert!(!archived_only.is_removed(&cwd));
         let cwd_with_saved_remote = resolve_boot_cwd(
             &[],
             &archived_only,
-            Some("remote://srv-boe/data00/ai_scope"),
+            Some("remote://srv-demo-a/workspace/demo/demo-project"),
         );
-        assert_eq!(cwd_with_saved_remote, "remote://srv-boe/data00/ai_scope");
+        assert_eq!(cwd_with_saved_remote, "remote://srv-demo-a/workspace/demo/demo-project");
 
-        let mac_ai = "remote://srv-mac/Users/demo/ai_scope".to_owned();
+        let mac_ai = "remote://srv-mac/Users/demo/demo-project".to_owned();
         let mac_canal = "remote://srv-mac/Users/demo/canal-mono".to_owned();
         let mac_stale = "remote://srv-mac/Users/demo/stale".to_owned();
         let mac_new = "remote://srv-mac/Users/demo/new-proj".to_owned();
-        let remote_ai = "remote://srv-ai/remote/code/ai_scope".to_owned();
-        let remote_boe = "remote://srv-boe/remote/code/ai_scope".to_owned();
+        let remote_ai = "remote://srv-ai/remote/code/demo-project".to_owned();
+        let remote_demo_a = "remote://srv-demo-a/remote/code/demo-project".to_owned();
         let removed_remote = "remote://srv-ai/remote/code/canal-mono".to_owned();
         let merge_selection = ProjectSelection {
             default_names: vec![],
-            added: vec![mac_ai.clone(), mac_canal.clone(), remote_ai.clone(), remote_boe.clone()],
+            added: vec![mac_ai.clone(), mac_canal.clone(), remote_ai.clone(), remote_demo_a.clone()],
             removed: vec![removed_remote.clone()],
             mirror_repos: vec![],
         };
@@ -1668,7 +1772,7 @@ pub(crate) mod tests {
             mac_stale,
             removed_remote,
             mac_canal.clone(),
-            remote_boe.clone(),
+            remote_demo_a.clone(),
         ];
         assert_eq!(
             merge_boot_projects(
@@ -1677,7 +1781,7 @@ pub(crate) mod tests {
                 &[mac_canal.clone(), mac_ai.clone()],
                 &merge_selection,
             ),
-            vec![remote_ai.clone(), mac_ai.clone(), mac_canal.clone(), remote_boe.clone()]
+            vec![remote_ai.clone(), mac_ai.clone(), mac_canal.clone(), remote_demo_a.clone()]
         );
         assert_eq!(
             merge_boot_projects(
@@ -1686,7 +1790,7 @@ pub(crate) mod tests {
                 &[mac_canal.clone(), mac_ai.clone(), mac_new.clone()],
                 &merge_selection,
             ),
-            vec![remote_ai, mac_ai, mac_canal, remote_boe, mac_new]
+            vec![remote_ai, mac_ai, mac_canal, remote_demo_a, mac_new]
         );
     }
     #[gpui::test]
@@ -2041,7 +2145,7 @@ pub(crate) mod tests {
             terminal_path(
                 true,
                 "local-mac-id",
-                "remote://devbox-boe-id/home/user/repo",
+                "remote://demo-host-a/home/user/repo",
                 "http://127.0.0.1:1234",
                 "/home/user/repo",
             ),
@@ -2052,7 +2156,7 @@ pub(crate) mod tests {
                 true,
                 "local-mac-id",
                 "http://127.0.0.1:1234",
-                "remote://devbox-boe-id/home/user/repo/src/lib.rs:10:1",
+                "remote://demo-host-a/home/user/repo/src/lib.rs:10:1",
             ),
             None
         );
@@ -2066,30 +2170,30 @@ pub(crate) mod tests {
             Some("/Users/user/repo/src/lib.rs:10:1".into())
         );
 
-        // Identical repo cwds and identical agent IDs on Local Mac vs devbox-boe vs devbox-ai
+        // Identical repo cwds and identical agent IDs on Local Mac vs demo-host-a vs demo-host-b
         // never collide on project keys, session handles, or parent/child links.
         let store = Store::open(Path::new(":memory:")).unwrap();
         let proj_json =
-            json!({"id": "paseo:/work/ai_scope", "cwd": "/work/ai_scope", "name": "ai_scope"});
+            json!({"id": "paseo:/work/demo-project", "cwd": "/work/demo-project", "name": "demo-project"});
         let mac_proj = store
             .remember_remote_project("local-mac-id", &proj_json)
             .unwrap();
-        let boe_proj = store
-            .remember_remote_project("devbox-boe-id", &proj_json)
+        let demo_a_proj = store
+            .remember_remote_project("demo-host-a", &proj_json)
             .unwrap();
         let ai_proj = store
-            .remember_remote_project("devbox-ai-id", &proj_json)
+            .remember_remote_project("demo-host-b-id", &proj_json)
             .unwrap();
-        assert_ne!(mac_proj.key, boe_proj.key);
-        assert_ne!(boe_proj.key, ai_proj.key);
+        assert_ne!(mac_proj.key, demo_a_proj.key);
+        assert_ne!(demo_a_proj.key, ai_proj.key);
         assert_ne!(mac_proj.key, ai_proj.key);
 
         let mac_sessions = vec![
             json!({"id": "shared-root", "title": "Mac Root", "harness": "codex", "model": "codex:gpt-5.4", "status": "idle", "updatedAt": 1000}),
         ];
-        let boe_sessions = vec![
-            json!({"id": "shared-root", "title": "BOE Root", "harness": "codex", "model": "codex:gpt-5.4", "status": "idle", "updatedAt": 2000}),
-            json!({"id": "boe-child-only", "title": "BOE Child", "harness": "codex", "model": "codex:gpt-5.4", "status": "running", "updatedAt": 2100, "paseoParentAgentId": "shared-root"}),
+        let demo_a_sessions = vec![
+            json!({"id": "shared-root", "title": "DemoA Root", "harness": "codex", "model": "codex:gpt-5.4", "status": "idle", "updatedAt": 2000}),
+            json!({"id": "demo_a-child-only", "title": "Demo A Child", "harness": "codex", "model": "codex:gpt-5.4", "status": "running", "updatedAt": 2100, "paseoParentAgentId": "shared-root"}),
             json!({"id": "orphan-foreign-child", "title": "Orphan Child", "harness": "codex", "model": "codex:gpt-5.4", "status": "idle", "updatedAt": 2200, "paseoParentAgentId": "mac-only-parent"}),
         ];
         let mac_only = vec![
@@ -2098,18 +2202,18 @@ pub(crate) mod tests {
         ];
         let _ = mac_sessions;
         let mac_reg = store.sync_remote_summaries(&mac_proj, &mac_only).unwrap();
-        let boe_reg = store
-            .sync_remote_summaries(&boe_proj, &boe_sessions)
+        let demo_a_reg = store
+            .sync_remote_summaries(&demo_a_proj, &demo_a_sessions)
             .unwrap();
-        assert_ne!(mac_reg[0].summary.id, boe_reg[0].summary.id);
+        assert_ne!(mac_reg[0].summary.id, demo_a_reg[0].summary.id);
         let links = store.started_links().unwrap();
-        // boe-child-only links ONLY to BOE's shared-root, NEVER Mac's shared-root.
+        // demo_a-child-only links ONLY to DemoA's shared-root, NEVER Mac's shared-root.
         assert_eq!(
-            links.get(&boe_reg[1].summary.id),
-            Some(&boe_reg[0].summary.id)
+            links.get(&demo_a_reg[1].summary.id),
+            Some(&demo_a_reg[0].summary.id)
         );
         // orphan-foreign-child does NOT cross-link to mac-only-parent on local-mac-id!
-        assert_eq!(links.get(&boe_reg[2].summary.id), None);
+        assert_eq!(links.get(&demo_a_reg[2].summary.id), None);
     }
 
     #[test]
@@ -2122,22 +2226,22 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("paseo-host-token"), TOKEN).unwrap();
 
-        let boe_server = MockLoopbackHost::spawn(
-            "srv-devbox-boe",
+        let demo_a_server = MockLoopbackHost::spawn(
+            "srv-demo-a",
             TOKEN,
             vec!["sessions", "paseo.workspaces", "paseo.usage"],
             |method, _params| match method {
                 "projects.list" => Ok(json!([
-                    {"id": "paseo:/home/user/ai_scope", "cwd": "/home/user/ai_scope", "name": "ai_scope", "exists": true, "active": true}
+                    {"id": "paseo:/home/user/demo-project", "cwd": "/home/user/demo-project", "name": "demo-project", "exists": true, "active": true}
                 ])),
                 "sessions.list" => Ok(json!([
-                    {"id": "boe-root", "title": "Devbox BOE Task", "harness": "codex", "model": "codex:gpt-5.4", "status": "idle", "updatedAt": 5000, "paseoBucket": "done", "paseoWorkspaceAnchor": true},
-                    {"id": "boe-sub", "title": "Devbox Subagent", "harness": "codex", "model": "codex:gpt-5.4", "status": "running", "updatedAt": 5100, "paseoBucket": "running", "paseoParentAgentId": "boe-root"}
+                    {"id": "demo_a-root", "title": "Demo Host A Task", "harness": "codex", "model": "codex:gpt-5.4", "status": "idle", "updatedAt": 5000, "paseoBucket": "done", "paseoWorkspaceAnchor": true},
+                    {"id": "demo_a-sub", "title": "Devbox Subagent", "harness": "codex", "model": "codex:gpt-5.4", "status": "running", "updatedAt": 5100, "paseoBucket": "running", "paseoParentAgentId": "demo_a-root"}
                 ])),
                 _ => Err(format!("unexpected remote method {method}")),
             },
         );
-        let boe_endpoint = boe_server.endpoint.clone();
+        let demo_a_endpoint = demo_a_server.endpoint.clone();
 
         let local_server = MockLoopbackHost::spawn(
             "local-mac-id",
@@ -2148,16 +2252,16 @@ pub(crate) mod tests {
                     "supported": true,
                     "self": {"serverId": "local-mac-id", "label": "Local Mac"},
                     "hosts": [
-                        {"registrationId": "r1", "serverId": "srv-devbox-boe", "label": "devbox-boe", "enabled": true, "status": "online", "targetDescription": "ssh://devbox-boe", "connected": false},
-                        {"registrationId": "r2", "serverId": "srv-devbox-ai", "label": "devbox-ai", "enabled": true, "status": "offline", "canRetryDirect": true, "targetDescription": "ssh://devbox-ai", "connected": false}
+                        {"registrationId": "r1", "serverId": "srv-demo-a", "label": "demo-host-a", "enabled": true, "status": "online", "targetDescription": "ssh://demo-host-a", "connected": false},
+                        {"registrationId": "r2", "serverId": "srv-demo-b", "label": "demo-host-b", "enabled": true, "status": "offline", "canRetryDirect": true, "targetDescription": "ssh://demo-host-b", "connected": false}
                     ]
                 })),
                 "paseo.hosts.connect" => match params["serverId"].as_str() {
-                    Some("srv-devbox-boe") => Ok(json!({
-                        "serverId": "srv-devbox-boe",
-                        "label": "devbox-boe",
+                    Some("srv-demo-a") => Ok(json!({
+                        "serverId": "srv-demo-a",
+                        "label": "demo-host-a",
                         "status": "online",
-                        "endpoint": boe_endpoint,
+                        "endpoint": demo_a_endpoint,
                         "isRemote": true,
                     })),
                     Some("srv-non-loopback") => Ok(json!({
@@ -2183,9 +2287,9 @@ pub(crate) mod tests {
         assert_eq!(hosts.len(), 3);
         assert_eq!(hosts[0].label, "Local Mac");
         assert!(!hosts[0].is_remote);
-        assert_eq!(hosts[1].label, "devbox-boe");
+        assert_eq!(hosts[1].label, "demo-host-a");
         assert_eq!(hosts[1].status, "online");
-        assert_eq!(hosts[2].label, "devbox-ai");
+        assert_eq!(hosts[2].label, "demo-host-b");
         assert_eq!(hosts[2].status, "offline");
         assert!(hosts[2].can_retry_direct);
         assert!(!hosts[1].can_retry_direct);
@@ -2218,20 +2322,20 @@ pub(crate) mod tests {
             &store,
             &connections,
             "local-mac-id",
-            "srv-devbox-boe",
+            "srv-demo-a",
             &ProjectSelection::default(),
         )
         .unwrap();
-        assert_eq!(connected.server_id, "srv-devbox-boe");
+        assert_eq!(connected.server_id, "srv-demo-a");
         assert_eq!(
             connected.projects,
-            vec!["remote://srv-devbox-boe/home/user/ai_scope"]
+            vec!["remote://srv-demo-a/home/user/demo-project"]
         );
         assert_eq!(
             connected
                 .labels
-                .get("remote://srv-devbox-boe/home/user/ai_scope"),
-            Some(&"ai_scope · devbox-boe".to_owned())
+                .get("remote://srv-demo-a/home/user/demo-project"),
+            Some(&"demo-project · demo-host-a".to_owned())
         );
         assert_eq!(connected.summaries.len(), 2);
         let root_id = connected.summaries[0].0.id;
@@ -2239,11 +2343,11 @@ pub(crate) mod tests {
         assert_eq!(connected.started_by.get(&sub_id), Some(&root_id));
         assert!(
             connections
-                .machine_for_environment("srv-devbox-boe")
+                .machine_for_environment("srv-demo-a")
                 .is_ok()
         );
 
-        drop(boe_server);
+        drop(demo_a_server);
         drop(local_server);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2261,21 +2365,21 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("paseo-host-token"), TOKEN).unwrap();
 
-        let boe_server = MockLoopbackHost::spawn(
-            "srv-devbox-boe",
+        let demo_a_server = MockLoopbackHost::spawn(
+            "srv-demo-a",
             TOKEN,
             vec!["sessions", "paseo.workspaces"],
             |method, _params| match method {
                 "projects.list" => Ok(json!([
-                    {"id": "paseo:/home/bianrenping.juns/ai_scope", "cwd": "/home/bianrenping.juns/ai_scope", "name": "ai_scope", "exists": true, "active": true}
+                    {"id": "paseo:/workspace/demo/demo-project", "cwd": "/workspace/demo/demo-project", "name": "demo-project", "exists": true, "active": true}
                 ])),
                 "sessions.list" => Ok(json!([
-                    {"id": "boe-1", "title": "BOE Remote Session", "harness": "codex", "model": "codex:gpt-5.4", "status": "idle", "updatedAt": 9000, "paseoBucket": "done", "paseoWorkspaceAnchor": true}
+                    {"id": "demo_a-1", "title": "Demo A Remote Session", "harness": "codex", "model": "codex:gpt-5.4", "status": "idle", "updatedAt": 9000, "paseoBucket": "done", "paseoWorkspaceAnchor": true}
                 ])),
                 _ => Err(format!("unexpected remote method {method}")),
             },
         );
-        let boe_endpoint = boe_server.endpoint.clone();
+        let demo_a_endpoint = demo_a_server.endpoint.clone();
         let initial_hosts = vec![
             RemoteHostInfo {
                 registration_id: "self".into(),
@@ -2290,12 +2394,12 @@ pub(crate) mod tests {
                 can_retry_direct: false,
             },
             RemoteHostInfo {
-                registration_id: "r-boe".into(),
-                server_id: Some("srv-devbox-boe".into()),
-                label: "devbox-boe".into(),
+                registration_id: "r-demo-a".into(),
+                server_id: Some("srv-demo-a".into()),
+                label: "demo-host-a".into(),
                 enabled: true,
                 status: "offline".into(),
-                target_description: "ssh://devbox-boe".into(),
+                target_description: "ssh://demo-host-a".into(),
                 ssh_target: None,
                 is_remote: true,
                 connected: false,
@@ -2303,11 +2407,11 @@ pub(crate) mod tests {
             },
             RemoteHostInfo {
                 registration_id: "r-ai".into(),
-                server_id: Some("srv-devbox-ai".into()),
-                label: "devbox-ai".into(),
+                server_id: Some("srv-demo-b".into()),
+                label: "demo-host-b".into(),
                 enabled: true,
                 status: "offline".into(),
-                target_description: "ssh://devbox-ai".into(),
+                target_description: "ssh://demo-host-b".into(),
                 ssh_target: None,
                 is_remote: true,
                 connected: false,
@@ -2324,15 +2428,15 @@ pub(crate) mod tests {
                     "supported": true,
                     "self": {"serverId": "paseo-fixture", "label": "Local Mac"},
                     "hosts": [
-                        {"registrationId": "r-boe", "serverId": "srv-devbox-boe", "label": "devbox-boe", "enabled": true, "status": "online", "targetDescription": "ssh://devbox-boe", "connected": false},
-                        {"registrationId": "r-ai", "serverId": "srv-devbox-ai", "label": "devbox-ai", "enabled": true, "status": "offline", "targetDescription": "ssh://devbox-ai", "connected": false}
+                        {"registrationId": "r-demo-a", "serverId": "srv-demo-a", "label": "demo-host-a", "enabled": true, "status": "online", "targetDescription": "ssh://demo-host-a", "connected": false},
+                        {"registrationId": "r-ai", "serverId": "srv-demo-b", "label": "demo-host-b", "enabled": true, "status": "offline", "targetDescription": "ssh://demo-host-b", "connected": false}
                     ]
                 })),
-                "paseo.hosts.connect" if params["serverId"] == "srv-devbox-boe" => Ok(json!({
-                    "serverId": "srv-devbox-boe",
-                    "label": "devbox-boe",
+                "paseo.hosts.connect" if params["serverId"] == "srv-demo-a" => Ok(json!({
+                    "serverId": "srv-demo-a",
+                    "label": "demo-host-a",
                     "status": "online",
-                    "endpoint": boe_endpoint,
+                    "endpoint": demo_a_endpoint,
                     "isRemote": true,
                 })),
                 "sessions.list" => Ok(json!([])),
@@ -2360,12 +2464,12 @@ pub(crate) mod tests {
                     &local_endpoint,
                     initial_hosts,
                 );
-                // Offline devbox-ai is disabled in the Header menu and must not switch project.
-                shell.paseo_fixture_pick_header_action("paseo-host:srv-devbox-ai", w, cx);
+                // Offline demo-host-b is disabled in the Header menu and must not switch project.
+                shell.paseo_fixture_pick_header_action("paseo-host:srv-demo-b", w, cx);
                 assert_eq!(shell.workspace.project, "remote://paseo-fixture/fixture");
 
                 // A saved direct host can be retried despite its last offline status.
-                shell.paseo_fixture_pick_header_action("paseo-host:srv-devbox-boe", w, cx);
+                shell.paseo_fixture_pick_header_action("paseo-host:srv-demo-a", w, cx);
             })
             .unwrap();
         visual.run_until_parked();
@@ -2374,21 +2478,21 @@ pub(crate) mod tests {
             .update(visual, |shell, w, cx| {
                 assert_eq!(
                     shell.workspace.project,
-                    "remote://srv-devbox-boe/home/bianrenping.juns/ai_scope"
+                    "remote://srv-demo-a/workspace/demo/demo-project"
                 );
                 assert_eq!(
                     shell.paseo_fixture_current_project_label(),
-                    "ai_scope · devbox-boe"
+                    "demo-project · demo-host-a"
                 );
                 assert_eq!(
                     shell.paseo_fixture_session_titles_for_project(
-                        "remote://srv-devbox-boe/home/bianrenping.juns/ai_scope"
+                        "remote://srv-demo-a/workspace/demo/demo-project"
                     ),
-                    vec!["BOE Remote Session".to_owned()]
+                    vec!["Demo A Remote Session".to_owned()]
                 );
                 shell.paseo_fixture_assert_remote_host_isolated(
                     "paseo-fixture",
-                    "remote://srv-devbox-boe/home/bianrenping.juns/ai_scope/README.md:1:1",
+                    "remote://srv-demo-a/workspace/demo/demo-project/README.md:1:1",
                     w,
                     cx,
                 );
@@ -2405,7 +2509,7 @@ pub(crate) mod tests {
             })
             .unwrap();
 
-        drop(boe_server);
+        drop(demo_a_server);
         drop(local_server);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2421,36 +2525,36 @@ pub(crate) mod tests {
         std::fs::write(dir.join("paseo-host-token"), TOKEN).unwrap();
 
         let store = Arc::new(Mutex::new(Store::open(&dir.join("store.sqlite3")).unwrap()));
-        let proj_a = "remote://srv-devbox-boe/data00/code/repo-a";
-        let proj_b = "remote://srv-devbox-boe/data00/code/repo-b";
+        let proj_a = "remote://srv-demo-a/workspace/demo/code/repo-a";
+        let proj_b = "remote://srv-demo-a/workspace/demo/code/repo-b";
         let remote_a = {
             let guard = store.lock().unwrap();
             guard
                 .remember_remote_project(
-                    "srv-devbox-boe",
-                    &json!({"id": "p-a", "cwd": "/data00/code/repo-a", "name": "repo-a"}),
+                    "srv-demo-a",
+                    &json!({"id": "p-a", "cwd": "/workspace/demo/code/repo-a", "name": "repo-a"}),
                 )
                 .unwrap()
         };
         let store_for_pb = store.clone();
         let remote_a_for_pb = remote_a.clone();
 
-        let boe_server = MockLoopbackHost::spawn(
-            "srv-devbox-boe",
+        let demo_a_server = MockLoopbackHost::spawn(
+            "srv-demo-a",
             TOKEN,
             vec!["sessions", "paseo.workspaces"],
             move |method, params| match method {
                 "projects.list" => Ok(json!([
                     {
                         "id": "p-a",
-                        "cwd": "/data00/code/repo-a",
+                        "cwd": "/workspace/demo/code/repo-a",
                         "name": "repo-a",
                         "exists": true,
                         "active": true
                     },
                     {
                         "id": "p-b",
-                        "cwd": "/data00/code/repo-b",
+                        "cwd": "/workspace/demo/code/repo-b",
                         "name": "repo-b",
                         "exists": true,
                         "active": true
@@ -2504,8 +2608,8 @@ pub(crate) mod tests {
                         // refreshes its session while reconnect is still in flight.
                         let remote_c = guard
                             .remember_remote_project(
-                                "srv-devbox-boe",
-                                &json!({"id": "p-c", "cwd": "/data00/code/hidden-c", "name": "hidden-c"}),
+                                "srv-demo-a",
+                                &json!({"id": "p-c", "cwd": "/workspace/demo/code/hidden-c", "name": "hidden-c"}),
                             )
                             .unwrap();
                         let c_epoch = Store::next_remote_sync_epoch();
@@ -2538,20 +2642,20 @@ pub(crate) mod tests {
                     }
                     _ => Ok(json!([])),
                 },
-                _ => Err(format!("unexpected boe method {method}")),
+                _ => Err(format!("unexpected demo_a method {method}")),
             },
         );
-        let boe_endpoint = boe_server.endpoint.clone();
+        let demo_a_endpoint = demo_a_server.endpoint.clone();
         let local_server = MockLoopbackHost::spawn(
             "srv-mac",
             TOKEN,
             vec!["sessions", "paseo.workspaces"],
             move |method, _| match method {
                 "paseo.hosts.connect" => Ok(json!({
-                    "serverId": "srv-devbox-boe",
-                    "label": "devbox-boe",
+                    "serverId": "srv-demo-a",
+                    "label": "demo-host-a",
                     "status": "online",
-                    "endpoint": boe_endpoint,
+                    "endpoint": demo_a_endpoint,
                     "isRemote": true,
                 })),
                 _ => Err(format!("unexpected local method {method}")),
@@ -2563,7 +2667,7 @@ pub(crate) mod tests {
             .connect("Paseo".into(), local_server.endpoint.clone(), TOKEN.into())
             .unwrap();
         connections
-            .connect("devbox-boe".into(), boe_server.endpoint.clone(), TOKEN.into())
+            .connect("demo-host-a".into(), demo_a_server.endpoint.clone(), TOKEN.into())
             .unwrap();
 
         let selection = ProjectSelection {
@@ -2577,7 +2681,7 @@ pub(crate) mod tests {
             &store,
             &connections,
             "srv-mac",
-            "srv-devbox-boe",
+            "srv-demo-a",
             &selection,
         )
         .expect("reconnect succeeded");
@@ -2596,7 +2700,7 @@ pub(crate) mod tests {
         let surviving = store
             .lock()
             .unwrap()
-            .find_remote_session_id("srv-devbox-boe", "ag-new-ai")
+            .find_remote_session_id("srv-demo-a", "ag-new-ai")
             .unwrap();
         assert!(
             surviving.is_some(),
@@ -2605,14 +2709,14 @@ pub(crate) mod tests {
         let surviving_c = store
             .lock()
             .unwrap()
-            .find_remote_session_id("srv-devbox-boe", "ag-hidden-c")
+            .find_remote_session_id("srv-demo-a", "ag-hidden-c")
             .unwrap();
         assert!(
             surviving_c.is_some(),
             "sessions in a project added during reconnect must survive compact_remote_cache"
         );
 
-        drop(boe_server);
+        drop(demo_a_server);
         drop(local_server);
         let _ = std::fs::remove_dir_all(&dir);
     }

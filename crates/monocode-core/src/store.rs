@@ -974,6 +974,64 @@ impl Store {
         self.conn.execute("INSERT INTO native_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![format!("groups:{cwd}"), serde_json::to_string(groups).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
         Ok(())
     }
+    /// Last synced Paseo `monocodeFolder` state per `agent_id` for a remote project key.
+    pub fn remote_folder_sync(
+        &self,
+        cwd: &str,
+    ) -> Result<std::collections::HashMap<String, Option<crate::session_groups::RemoteFolder>>, String> {
+        let key = format!("remote-folder-sync:{cwd}");
+        if self.shared.is_some() {
+            let text = self.shared_setting(&key)?;
+            return Ok(text
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default());
+        }
+
+        use rusqlite::OptionalExtension;
+        let text: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM native_settings WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(text
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default())
+    }
+    pub fn save_remote_folder_sync(
+        &self,
+        cwd: &str,
+        state: &std::collections::HashMap<String, Option<crate::session_groups::RemoteFolder>>,
+    ) -> Result<(), String> {
+        let key = format!("remote-folder-sync:{cwd}");
+        let encoded = serde_json::to_string(state).map_err(|e| e.to_string())?;
+        if self.shared.is_some() {
+            return self.shared_save_setting(&key, &encoded);
+        }
+
+        self.conn
+            .execute(
+                "INSERT INTO native_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, encoded],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn merge_remote_folder_sync(
+        &self,
+        cwd: &str,
+        updates: &[(String, Option<crate::session_groups::RemoteFolder>)],
+    ) -> Result<(), String> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.remote_folder_sync(cwd)?;
+        for (agent_id, folder) in updates {
+            state.insert(agent_id.clone(), folder.clone());
+        }
+        self.save_remote_folder_sync(cwd, &state)
+    }
     pub fn reminders(&self) -> Result<Vec<Reminder>, String> {
         if self.shared.is_some() {
             return self.shared_reminders();

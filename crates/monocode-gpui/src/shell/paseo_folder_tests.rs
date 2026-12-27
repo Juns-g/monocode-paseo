@@ -685,3 +685,224 @@ fn pin_is_disabled_for_non_anchor_rows_and_ignored_when_run(cx: &mut TestAppCont
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn paseo_remote_folder_sync_roundtrip_migrates_and_skips_collapse(cx: &mut TestAppContext) {
+    use std::io::{BufRead, Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let env = Env::new(cx, false, false);
+    let [alpha, beta, gamma, ..] = env.ids;
+
+    // Seed a legacy desktop folder on `alpha` before Paseo folder sync has ever run.
+    {
+        let mut legacy = Groups::default();
+        legacy.folders.push(Folder {
+            id: "legacy-flight".into(),
+            name: "机票".into(),
+            session_ids: vec![alpha],
+            collapsed: false,
+            color_index: Some(2),
+            custom_color: None,
+        });
+        locked(&env.store)
+            .unwrap()
+            .save_groups(&env.project, &legacy)
+            .unwrap();
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let recorded: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (rec_server, stop_server) = (recorded.clone(), stop.clone());
+    let server = std::thread::spawn(move || {
+        while !stop_server.load(Ordering::Relaxed) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
+                Err(e) => panic!("accept: {e}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut buf = vec![0; len];
+            reader.read_exact(&mut buf).unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+            let method = req["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "environment.describe" => json!({
+                    "protocolVersion": 1,
+                    "environmentId": "paseo-folders",
+                    "name": "Fake",
+                    "providers": ["codex"],
+                    "capabilities": []
+                }),
+                "paseo.setAgentFolders" => {
+                    rec_server.lock().unwrap().push(req["params"].clone());
+                    let succeeded: Vec<String> = req["params"]["updates"]
+                        .as_array()
+                        .unwrap_or(&vec![])
+                        .iter()
+                        .filter_map(|u| u["agentId"].as_str().map(str::to_owned))
+                        .collect();
+                    json!({
+                        "supported": true,
+                        "updated": succeeded.len(),
+                        "failed": 0,
+                        "succeeded": succeeded
+                    })
+                }
+                _ => json!({}),
+            };
+            let body = json!({ "result": result }).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "monocode-folder-sync-test-{}",
+        monocode_core::mono::new_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let client = Arc::new(monocode_core::remote::Connections::new(&dir));
+    client
+        .connect(String::new(), url, "a".repeat(43))
+        .unwrap();
+
+    let window = env.reload(cx);
+    // 1. Reconcile remote refresh: beta comes from iOS folder, alpha migrates legacy folder up.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.remote = client.clone();
+            let mut remote_folders = HashMap::new();
+            remote_folders.insert(alpha, ("alpha".into(), 4000, None));
+            remote_folders.insert(
+                beta,
+                (
+                    "beta".into(),
+                    3000,
+                    Some(monocode_core::session_groups::RemoteFolder {
+                        id: "ios-docs".into(),
+                        name: "文档".into(),
+                        color_index: Some(4),
+                        custom_color: None,
+                        updated_at: 5000,
+                    }),
+                ),
+            );
+            remote_folders.insert(gamma, ("gamma".into(), 2000, None));
+            shell.reconcile_remote_folders_for_project(&env.project, remote_folders, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // Wait briefly for background RPC + watermark save to settle.
+    for _ in 0..50 {
+        if !recorded.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    cx.run_until_parked();
+
+    let stored = env.stored();
+    assert_eq!(stored.folder("ios-docs").unwrap().name, "文档");
+    assert_eq!(stored.folder("ios-docs").unwrap().session_ids, vec![beta]);
+    assert_eq!(stored.folder("legacy-flight").unwrap().session_ids, vec![alpha]);
+    {
+        let calls = recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1, "legacy folder migrates once");
+        assert_eq!(calls[0]["updates"][0]["agentId"], "alpha");
+        assert_eq!(calls[0]["updates"][0]["folder"]["id"], "legacy-flight");
+        assert_eq!(calls[0]["updates"][0]["folder"]["name"], "机票");
+    }
+
+    // 2. Collapse ios-docs locally -> MUST NOT trigger any Paseo RPC; remote rename preserves collapsed.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.update_groups(cx, |g| g.toggle_folder("ios-docs"));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        1,
+        "collapse-only toggle must not send paseo.setAgentFolders"
+    );
+
+    window
+        .update(cx, |shell, _, cx| {
+            let mut remote_folders = HashMap::new();
+            remote_folders.insert(
+                beta,
+                (
+                    "beta".into(),
+                    3500,
+                    Some(monocode_core::session_groups::RemoteFolder {
+                        id: "ios-docs".into(),
+                        name: "资料".into(),
+                        color_index: Some(5),
+                        custom_color: None,
+                        updated_at: 6000,
+                    }),
+                ),
+            );
+            // alpha now removed remotely after migration -> must remove locally without resurrecting.
+            remote_folders.insert(alpha, ("alpha".into(), 4500, None));
+            shell.reconcile_remote_folders_for_project(&env.project, remote_folders, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let stored = env.stored();
+    assert_eq!(stored.folder("ios-docs").unwrap().name, "资料");
+    assert!(stored.folder("ios-docs").unwrap().collapsed);
+    assert!(stored.folder("legacy-flight").is_none());
+
+    // 3. Desktop dissolve pushes monocodeFolder: null for beta.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.update_groups(cx, |g| g.dissolve("ios-docs"));
+        })
+        .unwrap();
+    for _ in 0..50 {
+        if recorded.lock().unwrap().len() >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    cx.run_until_parked();
+    {
+        let calls = recorded.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1]["updates"][0]["agentId"], "beta");
+        assert!(calls[1]["updates"][0]["folder"].is_null());
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}

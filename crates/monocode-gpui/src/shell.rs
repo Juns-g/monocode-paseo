@@ -860,6 +860,9 @@ pub(crate) struct Shell {
     action_terminals: HashMap<(String, String), gpui::WeakEntity<Terminal>>,
     deleting: HashSet<i64>,
     group_writes: Option<gpui::Task<()>>,
+    remote_folder_writes: Option<gpui::Task<()>>,
+    remote_folder_push_pending: HashMap<i64, u64>,
+    unsupported_folder_sync_hosts: HashSet<String>,
     selected_sessions: HashSet<i64>,
     selection_anchor: Option<i64>,
     context_selection: bool,
@@ -900,6 +903,8 @@ pub(crate) struct Shell {
     pin_fan: pinned_tabs::PinFan,
     pin_deck: pinned_tabs::PinDeck,
     pin_card_hover: Option<TitleTab>,
+    pin_tab_drag: Option<pinned_tabs::PinTabDrag>,
+    skip_pin_tab_click: bool,
     /// Tab animations: opening and closing title tabs, with each tab's last label.
     title_tab_motion: crate::tab_motion::TabMotion<TitleTab, ()>,
     /// Tab animations: the selected tab before the last switch, the one now
@@ -1344,6 +1349,9 @@ impl Shell {
             action_terminals: HashMap::new(),
             deleting: HashSet::new(),
             group_writes: None,
+            remote_folder_writes: None,
+            remote_folder_push_pending: HashMap::new(),
+            unsupported_folder_sync_hosts: HashSet::new(),
             selected_sessions: HashSet::new(),
             selection_anchor: None,
             context_selection: false,
@@ -1381,6 +1389,8 @@ impl Shell {
             pin_fan: Default::default(),
             pin_deck: Default::default(),
             pin_card_hover: None,
+            pin_tab_drag: None,
+            skip_pin_tab_click: false,
             title_tab_motion: Default::default(),
             title_tab_selection: (None, None, std::time::Instant::now()),
             session_hover: None,
@@ -5977,13 +5987,17 @@ impl Shell {
                         this.add(summary, cx);
                         if let (Some(folder), Some(group_project)) = (&folder, &folder_owner) {
                             let _ = this.ensure_groups_for(group_project);
+                            let before =
+                                this.groups.get(group_project).cloned().unwrap_or_default();
                             let groups = this.groups.entry(group_project.clone()).or_default();
                             groups.add_to_folder(folder, id);
                             let groups = groups.clone();
                             let save_project = group_project.clone();
+                            let groups_for_sync = groups.clone();
                             this.store_write("save folders", cx, move |store| {
                                 store.save_groups(&save_project, &groups)
                             });
+                            this.sync_local_group_changes(&before, &groups_for_sync, cx);
                         }
                         if let Some(view) = this.sessions.get(&id) {
                             view.update(cx, |view, cx| view.seed_new_settings(settings, cx));
@@ -7930,6 +7944,27 @@ impl Shell {
             .when(
                 self.sidebar_drop == Some(session_groups::ListDrop::Session(id)),
                 |d| d.bg(content(0.14)),
+            )
+            .when_some(
+                match self.sidebar_drop {
+                    Some(session_groups::ListDrop::Pinned { target, after }) if target == id => {
+                        Some(after)
+                    }
+                    _ => None,
+                },
+                |d, after| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(6.))
+                            .right(px(6.))
+                            .when(!after, |bar| bar.top(px(-1.)))
+                            .when(after, |bar| bar.bottom(px(-1.)))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(accent_color()),
+                    )
+                },
             )
             .when(
                 self.deleting.contains(&id) || self.archiving.contains(&id),
@@ -11820,6 +11855,7 @@ impl Render for Shell {
                 }
                 this.close_menu(cx);
                 this.tab_drag = None;
+                this.pin_tab_drag = None;
                 this.folder_drag = None;
                 this.cancel_pane_drag(cx);
                 this.pane_sash = None;
@@ -11918,6 +11954,7 @@ impl Render for Shell {
                     monos.update(cx, |m, cx| m.move_rail_drag(event, cx));
                 }
                 this.move_tab_drag(event, cx);
+                this.move_pin_tab_drag(event, cx);
                 this.move_dock_drag(event, cx);
                 this.move_pane_drag(event, cx);
                 this.move_folder_drag(event, cx);
@@ -11951,6 +11988,7 @@ impl Render for Shell {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.finish_tab_drag(window, cx);
+                    this.finish_pin_tab_drag(cx);
                     this.finish_dock_drag(cx);
                     this.finish_pane_drag(window, cx);
                     this.finish_folder_drag(cx);
@@ -12443,7 +12481,7 @@ mod tests {
         );
         let bare_mac_path = format!("{}/secret.txt", local.to_str().unwrap());
         let mixed_file_url = format!("FiLe://{}/secret.txt", local.to_str().unwrap());
-        let devbox_cwd = "remote://devbox-boe/home/dev/project".to_owned();
+        let devbox_cwd = "remote://demo-host-a/home/dev/project".to_owned();
         window
             .update(cx, |shell, _, cx| {
                 let prefs = &mut shell.workspace.preferences.extra;
@@ -16673,7 +16711,7 @@ mod tests {
                                     "needsInput": false,
                                     "archived": false,
                                     "updatedAt": 1700000000000u64,
-                                    "host": "Devbox AI",
+                                    "host": "Demo Host B",
                                     "project": "repo",
                                     "summary": "Running tests",
                                     "children": []
