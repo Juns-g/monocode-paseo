@@ -3687,3 +3687,83 @@ test('remote PaseoHost merges symlinked checkouts and linked worktrees sharing d
     assert.deepEqual(otherSessions.map(s=>s.id),['a-other-clone']);
   }finally{rf.close();}
 });
+
+test('observeAgents subscribes on connect and applies real-time agent_update upserts and removals without waiting for remote TTL',async()=>{
+  const rf=remoteFixture('srv-live-updates');
+  rf.host.recentDays=7;
+  try{
+    let updateHandler=null,released=false,observeCalls=0;
+    rf.client.observeAgents=opts=>{
+      observeCalls++;
+      assert.deepEqual(opts,{filter:{includeArchived:false}});
+      return {
+        ready:Promise.resolve(),
+        subscribe:({update})=>{updateHandler=update;return ()=>{};},
+        release:async()=>{released=true;},
+      };
+    };
+    const nowIso=new Date().toISOString();
+    const parent={...rf.a,id:'parent-1',workspaceId:'w-shared',title:'Parent',createdAt:nowIso,updatedAt:nowIso};
+    const project={projectKey:'remote:demo/ai_scope',projectName:'ai_scope',workspaceName:'Q1',checkout:{cwd:'/remote/ai_scope',isGit:true,currentBranch:'main'}};
+    rf.client.fetchAgentHistory=async()=>({entries:[{agent:parent,project}],pageInfo:{nextCursor:null}});
+    rf.host.connected=false;
+    rf.host.connected=true;
+    assert.equal(observeCalls,1);
+    assert.equal(typeof updateHandler,'function');
+    await rf.host.directory(true);
+
+    let historyCalls=0;
+    rf.client.fetchAgentHistory=async()=>{historyCalls++;return {entries:[{agent:parent,project}],pageInfo:{nextCursor:null}};};
+
+    const child1={...parent,id:'child-1',title:'Child 1',status:'running',labels:{'paseo.parent-agent-id':'parent-1','paseo.parent-server-id':'srv-live-updates'}};
+    const child2={...parent,id:'child-2',title:'Child 2',status:'idle',requiresAttention:true,labels:{'paseo.parent-agent-id':'parent-1','paseo.parent-server-id':'srv-live-updates'}};
+    updateHandler({type:'agent_update',payload:{kind:'upsert',agent:child1,project}});
+    updateHandler({type:'agent_update',payload:{kind:'upsert',agent:child2,project}});
+
+    const listed=(await rf.host.request('sessions.list',{projectId:'paseo:/remote/ai_scope'})).result;
+    assert.equal(historyCalls,0,'agent_update upsert inserts new children without forcing a full rescan');
+    assert.deepEqual(listed.map(s=>s.id).sort(),['child-1','child-2','parent-1']);
+    assert.equal(listed.find(s=>s.id==='child-1').paseoParentAgentId,'parent-1');
+    assert.equal(listed.find(s=>s.id==='child-2').paseoParentAgentId,'parent-1');
+    assert.equal(listed.find(s=>s.id==='parent-1').paseoWorkspaceAnchor,true);
+
+    // Removal immediately prunes windowed remote entries.
+    updateHandler({type:'agent_update',payload:{kind:'remove',agentId:'child-2'}});
+    const afterRemove=(await rf.host.request('sessions.list',{projectId:'paseo:/remote/ai_scope'})).result;
+    assert.deepEqual(afterRemove.map(s=>s.id).sort(),['child-1','parent-1']);
+
+    rf.host.connected=false;
+    assert.equal(released,true);
+  }finally{rf.close();}
+});
+
+test('viewing an attention chat or receiving an agent_update during an in-flight remote directory refresh preserves both the snapshot and new children',async()=>{
+  const rf=remoteFixture('srv-inflight');
+  rf.host.recentDays=7;
+  try{
+    const nowIso=new Date().toISOString();
+    const project={projectKey:'remote:demo/ai_scope',projectName:'ai_scope',workspaceName:'Q1',checkout:{cwd:'/remote/ai_scope',isGit:true,currentBranch:'main'}};
+    const parent={...rf.a,id:'parent-1',workspaceId:'w-shared',title:'Parent',requiresAttention:true,updatedAt:nowIso,createdAt:nowIso};
+    rf.client.fetchAgentHistory=async()=>({entries:[{agent:parent,project}],pageInfo:{nextCursor:null}});
+    rf.client.fetchAgent=async id=>({agent:parent,project});
+    await rf.host.directory(true);
+
+    let release,entered;const gate=new Promise(r=>{release=r;}),started=new Promise(r=>{entered=r;});
+    rf.client.fetchAgentHistory=async()=>{entered();await gate;return {entries:[{agent:parent,project}],pageInfo:{nextCursor:null}};};
+    const inflight=rf.host.directory(true);
+    await started;
+
+    // Clicking a finished chat (`view`) and receiving a live child upsert while `directory(true)` is in flight
+    // must NOT discard the snapshot or lose the new child.
+    await rf.host.command({type:'view',commandId:'view-1',sessionId:'parent-1'});
+    const child={...parent,id:'child-new',title:'Child New',requiresAttention:false,labels:{'paseo.parent-agent-id':'parent-1','paseo.parent-server-id':'srv-inflight'}};
+    rf.host.applyAgentUpdate({type:'agent_update',payload:{kind:'upsert',agent:child,project}});
+
+    release();
+    await inflight;
+    assert.ok(rf.host.directoryAt>0,'in-flight directory snapshot must commit instead of being discarded');
+    assert.equal(rf.host.entries.has('child-new'),true,'new child from agent_update survives directory commit');
+    assert.equal(rf.host.entries.get('parent-1').paseoBucket,'done','viewed episode remains marked done');
+    assert.equal(rf.host.entries.get('child-new').paseoParentAgentId,'parent-1');
+  }finally{rf.close();}
+});

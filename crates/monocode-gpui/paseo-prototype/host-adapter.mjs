@@ -327,6 +327,7 @@ export class PaseoHost {
     this.timelineEpochSeq=0;
     this.closed=false;
     this.usage=new PaseoUsageTracker();
+    this.agentObservation=null;this.agentPatches=new Map();this.directoryNeedsRescan=false;
     this.directoryAt=0;this.directoryRequests=0;this.directoryGeneration=0;this.statusSeq=0;this.mutationSeq=0;this.agentMutations=new Map();this.historyWork=new Map();this._connected=false;this.revision=Date.now();this.catalogs=new Map();this.icons=new Map();
     this.pathCache=new Map();this.repoRootCache=new Map();this.imageCache=new Map();
   }
@@ -334,9 +335,28 @@ export class PaseoHost {
   set connected(connected){
     if(this.closed||this._connected===connected)return;
     this._connected=connected;
-    if(!connected){this.backgroundWork.close();return;}
+    if(!connected){this.backgroundWork.close();this.stopAgentUpdates();return;}
     const observed=this.client.getLastServerInfoMessage()?.serverId;
-    if(observed&&(!this.serverId||observed===this.serverId))this.backgroundWork.observe();
+    if(observed&&(!this.serverId||observed===this.serverId)){this.backgroundWork.observe();this.observeAgentUpdates();}
+  }
+  observeAgentUpdates(){
+    if(this.closed||typeof this.client.observeAgents!=='function')return;
+    this.stopAgentUpdates();
+    const observation=this.client.observeAgents({filter:{includeArchived:false}});
+    this.agentObservation=observation;
+    observation.ready?.catch(()=>{});
+    observation.subscribe({
+      snapshot:()=>{},
+      update:message=>{
+        if(this.agentObservation!==observation||message?.type!=='agent_update')return;
+        this.applyAgentUpdate(message);
+      },
+    });
+  }
+  stopAgentUpdates(){
+    const observation=this.agentObservation;
+    this.agentObservation=null;
+    observation?.release?.().catch(()=>{});
   }
   sideQuestions(){return this.connected&&this.client.getLastServerInfoMessage()?.features?.agentSideQuestions===true;}
   capabilities(){
@@ -405,6 +425,123 @@ export class PaseoHost {
     this.directoryGeneration++;
   }
   invalidate(){this.mutationSeq++;this.directoryGeneration++;for(const h of this.histories.values()){h.dirty=true;h.generation=(h.generation??0)+1;}this.directoryAt=0;}
+  resolveProjectForAgent(agent,project,entries=this.entries,projects=this.projects){
+    if(agent.workspaceId){
+      for(const row of entries.values()){
+        if(row.agent.workspaceId===agent.workspaceId){
+          return {projectId:row.projectId,project:project??row.project,workspace:row.workspace};
+        }
+      }
+    }
+    const projectKey=project?.projectKey;
+    if(projectKey){
+      for(const row of entries.values()){
+        if(row.project?.projectKey===projectKey){
+          return {projectId:row.projectId,project,workspace:undefined};
+        }
+      }
+    }
+    const cwd=project?.checkout?.cwd;
+    if(!cwd)return null;
+    const directId=`paseo:${cwd}`;
+    if(projects.has(directId))return {projectId:directId,project,workspace:undefined};
+    const normCwd=this.resolveNavigationPath(cwd);
+    for(const p of projects.values()){
+      if(this.resolveNavigationPath(p.cwd)===normCwd)return {projectId:p.id,project,workspace:undefined};
+    }
+    if(this.isRemoteHost){
+      const checkout=project?.checkout;
+      const rawRoot=checkout?.isGit!==false?(checkout?.mainRepoRoot||checkout?.worktreeRoot):null;
+      if(typeof rawRoot==='string'&&rawRoot.trim()){
+        const normRoot=normalizePosixPath(rawRoot.trim());
+        for(const row of entries.values()){
+          const rc=row.project?.checkout;
+          const rRoot=rc?.isGit!==false?(rc?.mainRepoRoot||rc?.worktreeRoot):null;
+          if(typeof rRoot==='string'&&normalizePosixPath(rRoot.trim())===normRoot&&projects.has(row.projectId)){
+            return {projectId:row.projectId,project,workspace:undefined};
+          }
+        }
+      }
+    }
+    const created={id:directId,cwd,name:project.projectName};
+    projects.set(directId,created);
+    return {projectId:directId,project,workspace:undefined};
+  }
+  /** O(1) incremental handler for Paseo 0.22+ `agent_update` stream (`observeAgents`),
+   *  discovering newly spawned subagents immediately without waiting for the 30 s remote TTL. */
+  applyAgentUpdate(message){
+    const payload=message?.payload;
+    if(!payload||typeof payload!=='object')return;
+    if(payload.kind==='remove'){
+      const id=payload.agentId;
+      if(!id)return;
+      const seq=++this.statusSeq;
+      this.agentPatches.set(id,{seq,kind:'remove',agentId:id});
+      const existing=this.entries.get(id);
+      if(!existing)return;
+      if(this.recentDays){
+        const wsKey=existing.agent.workspaceId??id;
+        this.entries.delete(id);
+        this.missing.delete(id);
+        this.recomputeWorkspaceLinks(wsKey);
+        for(const row of this.entries.values()){
+          if(row.agent.labels?.['parent_agent']===id)this.recomputeWorkspaceLinks(row.agent.workspaceId??row.agent.id);
+        }
+      }else{
+        this.directoryAt=0;
+      }
+      const h=this.histories.get(id);
+      if(h){h.dirty=true;h.generation=(h.generation??0)+1;}
+      return;
+    }
+    if(payload.kind!=='upsert')return;
+    const info=payload.agent;
+    const id=info?.id;
+    if(!id||!info)return;
+    const project=payload.project??null;
+    const entry=this.entries.get(id);
+    if(entry){
+      const prevWs=entry.agent.workspaceId;
+      const archivedChanged=Boolean(entry.agent.archivedAt)!==Boolean(info.archivedAt);
+      const workspaceChanged=prevWs!==info.workspaceId;
+      const labelsChanged=JSON.stringify(entry.agent.labels??null)!==JSON.stringify(info.labels??null);
+      entry.agent=info;
+      if(project)entry.project=project;
+      const seq=++this.statusSeq;
+      entry.statusSeq=seq;
+      this.agentPatches.set(id,{seq,kind:'upsert',agent:info,project:entry.project});
+      this.refreshEntryStatus(entry);
+      if(archivedChanged||workspaceChanged||labelsChanged){
+        if(prevWs)this.recomputeWorkspaceLinks(prevWs);
+        this.recomputeWorkspaceLinks(info.workspaceId??id);
+        if(archivedChanged){
+          for(const row of this.entries.values()){
+            if(row.agent.labels?.['parent_agent']===id)this.recomputeWorkspaceLinks(row.agent.workspaceId??row.agent.id);
+          }
+        }
+      }
+      const h=this.histories.get(id);
+      if(h){h.dirty=true;h.generation=(h.generation??0)+1;}
+      return;
+    }
+    if(this.recentDays&&(info.archivedAt||stamp(info.updatedAt)<Date.now()-this.recentDays*DAY_MS))return;
+    const resolved=this.resolveProjectForAgent(info,project);
+    if(resolved?.project){
+      const seq=++this.statusSeq;
+      const created={agent:info,project:resolved.project,projectId:resolved.projectId,workspace:resolved.workspace,statusSeq:seq};
+      this.entries.set(id,created);
+      this.missing.delete(id);
+      this.recomputeWorkspaceLinks(info.workspaceId??id);
+      this.refreshEntryStatus(created);
+      this.agentPatches.set(id,{seq,kind:'upsert',agent:info,project:resolved.project});
+      return;
+    }
+    if(this.missing.has(id))return;
+    this.missing.add(id);
+    this.directoryAt=0;
+    if(this.directoryWork){this.directoryNeedsRescan=true;}
+    else if(this.isRemoteHost&&this.directoryLoaded){this.directory(true).catch(()=>{});}
+  }
   /** O(1) incremental handler for daemon `agent_status` broadcasts so active agent streaming
    *  never forces a 26-page full `fetchAgentHistory` directory rescan. */
   applyAgentStatus(message){
@@ -415,7 +552,12 @@ export class PaseoHost {
     if(!entry&&this.recentDays){
       // Out-of-window or archived agents are not listed by design; a new in-window id reloads once, not per broadcast.
       if(info.archivedAt||stamp(info.updatedAt)<Date.now()-this.recentDays*DAY_MS||this.missing.has(id))return;
-      this.missing.add(id);this.invalidate();return;
+      this.missing.add(id);
+      // Do not discard an in-flight directory refresh when a second new agent arrives: schedule one follow-up if still absent.
+      if(this.directoryWork){this.directoryNeedsRescan=true;this.directoryAt=0;return;}
+      this.invalidate();
+      if(this.isRemoteHost&&this.directoryLoaded)this.directory(true).catch(()=>{});
+      return;
     }
     if(!entry||entry.agent.workspaceId!==info.workspaceId){this.invalidate();return;}
     const archivedChanged=Boolean(entry.agent.archivedAt)!==Boolean(info.archivedAt);
@@ -611,8 +753,59 @@ export class PaseoHost {
       }
       // Discard snapshots that started before a local mutation so stale rows
       // never mutate statuses/seen or overwrite confirmed in-memory patches.
-      if(this.directoryGeneration!==generation){this.directoryAt=0;return;}
+      if(this.directoryGeneration!==generation){this.directoryAt=0;this.missing.clear();return;}
       for(const e of entries.values()){const live=this.entries.get(e.agent.id);if(live?.statusSeq>statusStart){e.agent=live.agent;e.statusSeq=live.statusSeq;}}
+      const touchedWorkspaces=new Set();
+      for(const [id,patch] of this.agentPatches){
+        if(patch.seq<=statusStart)continue;
+        if(patch.kind==='remove'){
+          if(this.recentDays&&entries.has(id)){
+            const old=entries.get(id);
+            entries.delete(id);
+            touchedWorkspaces.add(old.agent.workspaceId??id);
+          }
+          continue;
+        }
+        const existing=entries.get(id);
+        if(existing){
+          const wsChanged=existing.agent.workspaceId!==patch.agent.workspaceId
+            ||Boolean(existing.agent.archivedAt)!==Boolean(patch.agent.archivedAt)
+            ||JSON.stringify(existing.agent.labels??null)!==JSON.stringify(patch.agent.labels??null);
+          if(wsChanged&&existing.agent.workspaceId)touchedWorkspaces.add(existing.agent.workspaceId);
+          existing.agent=patch.agent;
+          if(patch.project)existing.project=patch.project;
+          existing.statusSeq=patch.seq;
+          if(wsChanged)touchedWorkspaces.add(patch.agent.workspaceId??id);
+        }else if(!(this.recentDays&&(patch.agent.archivedAt||stamp(patch.agent.updatedAt)<Date.now()-this.recentDays*DAY_MS))){
+          const resolved=this.resolveProjectForAgent(patch.agent,patch.project,entries,projects);
+          if(resolved?.project){
+            entries.set(id,{agent:patch.agent,project:resolved.project,projectId:resolved.projectId,workspace:resolved.workspace,statusSeq:patch.seq});
+            touchedWorkspaces.add(patch.agent.workspaceId??id);
+          }
+        }
+      }
+      for(const [id,patch] of [...this.agentPatches.entries()])if(patch.seq<=statusStart)this.agentPatches.delete(id);
+      if(touchedWorkspaces.size){
+        for(const wsKey of touchedWorkspaces){
+          const group=[...entries.values()].filter(e=>(e.agent.workspaceId??e.agent.id)===wsKey);
+          if(!group.length)continue;
+          const ordered=[...group].sort((a,b)=>Number(!!a.agent.archivedAt)-Number(!!b.agent.archivedAt)
+            ||Number(!!(a.agent.labels?.['paseo.parent-agent-id']||a.agent.labels?.['paseo.parent-server-id']||a.agent.labels?.['parent_agent']))
+              -Number(!!(b.agent.labels?.['paseo.parent-agent-id']||b.agent.labels?.['paseo.parent-server-id']||b.agent.labels?.['parent_agent']))
+            ||stamp(a.agent.createdAt)-stamp(b.agent.createdAt)||a.agent.id.localeCompare(b.agent.id));
+          const anchorId=ordered[0].agent.id;
+          for(const e of group){
+            e.paseoWorkspaceAnchorId=anchorId;
+            const labels=e.agent.labels??{};
+            const foreignParent=labels['paseo.parent-server-id']&&labels['paseo.parent-server-id']!==this.serverId;
+            const labeledParent=labels['parent_agent']&&entries.has(labels['parent_agent'])&&!entries.get(labels['parent_agent']).agent.archivedAt
+              ?labels['parent_agent']:null;
+            const sameWorkspaceAnchor=e.agent.workspaceId&&anchorId&&anchorId!==e.agent.id?anchorId:null;
+            const resolvedParent=foreignParent?null:(labels['paseo.parent-agent-id']||labeledParent||sameWorkspaceAnchor||null);
+            e.paseoParentAgentId=resolvedParent&&resolvedParent!==e.agent.id?resolvedParent:null;
+          }
+        }
+      }
       for(const id of entries.keys())this.missing.delete(id);
       for(const e of entries.values()){
         const bucket=deriveAgentStateBucket({...e.agent,status:e.agent.status==='error'?'error':e.agent.activeTurn?'running':e.agent.status,pendingPermissionCount:e.agent.pendingPermissions?.length??0});
@@ -631,6 +824,10 @@ export class PaseoHost {
     })();
     const work=this.directoryWork;work.started=started;
     try{await work;}finally{if(this.directoryWork===work)this.directoryWork=null;}
+    if(this.directoryNeedsRescan){
+      this.directoryNeedsRescan=false;
+      if(this.missing.size>0&&this.connected&&!this.closed)this.directory(true).catch(()=>{});
+    }
   }
   // Serialized background workspace enrichment for the current snapshot only; a mutation meanwhile keeps its patched objects.
   attachWorkspaces(entries,ids){
@@ -1191,9 +1388,9 @@ export class PaseoHost {
         // Record the viewed episode first so the index shows `done` even if the daemon clear hangs or fails.
         const at=stamp(agent.updatedAt);
         if(this.seen.get(agent.id)!==at){this.seen.set(agent.id,at);this.saveSeen();}
-        // Patch the in-memory bucket immediately so clicking a finished chat never forces a full directory rescan.
+        // Patch the in-memory bucket immediately so clicking a finished chat never forces a full directory rescan
+        // or discards an in-flight directory refresh (`this.seen` is already applied when snapshots commit).
         this.refreshEntryStatus(entry);
-        this.directoryGeneration++;
         await this.clearAttention(control,agent);
       }
       return {commandId:c.commandId,sessionId:agent.id,revision:this.revision};
@@ -1718,5 +1915,5 @@ export class PaseoHost {
     if(['files.read','files.list','files.index','files.search','files.searchContent','git.diff','git.branches','git.worktrees','git.index','git.fileDiff'].includes(method)){this.prepareFiles(p);return null;}
     throw Error('此操作暂不支持，请在 Paseo 完成。');
   }
-  close(){this.closed=true;this.backgroundWork.close();this.usage.close();this.imageCache.clear();for(const h of this.histories.values()){h.subscription?.();h.subscription=null;}this.client.close();}
+  close(){this.closed=true;this.stopAgentUpdates();this.backgroundWork.close();this.usage.close();this.imageCache.clear();for(const h of this.histories.values()){h.subscription?.();h.subscription=null;}this.client.close();}
 }

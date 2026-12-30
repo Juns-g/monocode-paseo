@@ -374,6 +374,11 @@ impl Shell {
             ("toggle-terminal", "Toggle Terminal", "terminal shell 终端", Some("Terminal: Toggle Dock"), "terminal"),
             ("split-right", "Split right", "split pane 分屏 拆分 向右", Some("Pane: Split Right"), "panel-right"),
             ("split-down", "Split down", "split pane 分屏 拆分 向下", Some("Pane: Split Down"), "panel-bottom"),
+            ("focus-other-pane", "Focus other split pane", "split pane focus switch 切换 分屏 焦点", None, "split-flip"),
+            ("flip-split", "Flip split panes", "split flip swap reverse 翻转 互换 分屏", None, "split-flip"),
+            ("toggle-split-orientation", "Toggle split orientation", "split orientation stack side by side 切换 分屏 方向 上下 左右", None, "split-down"),
+            ("equalize-split", "Equalize split", "split resize equal 等宽 等高 等分 分屏", None, "split-equalize"),
+            ("separate-split", "Separate split", "split unsplit detach separate 拆开 取消 分屏", None, "split-separate"),
             ("close-other-tabs", "Close Other Tabs", "close tabs 关闭 标签页", Some("Tab: Close Others"), "close"),
             ("copy-resume-command", "Copy CLI resume command", "copy session resume cli shell 复制 命令 续跑", None, "copy"),
             ("archive-chat", "Archive conversation", "archive chat 归档 对话", Some("Session: Archive"), "archive"),
@@ -388,11 +393,20 @@ impl Shell {
         let can_resume = self
             .active_resume_session()
             .is_some_and(|id| self.resume_command(id, cx).is_ok());
+        let in_split = self
+            .workspace
+            .active_tab()
+            .is_some_and(|tab| self.workspace.layout(tab).is_split());
         let mut commands: Vec<_> = entries
             .into_iter()
             .filter(|(id, ..)| match *id {
                 "refresh-hosts" => paseo,
                 "copy-resume-command" => can_resume,
+                "focus-other-pane"
+                | "flip-split"
+                | "toggle-split-orientation"
+                | "equalize-split"
+                | "separate-split" => in_split,
                 _ => true,
             })
             .map(|(id, label, keywords, shortcut, icon)| CommandItem {
@@ -490,6 +504,11 @@ impl Shell {
             "toggle-terminal" => dispatch(Box::new(ToggleTerminal), window, cx),
             "split-right" => dispatch(Box::new(SplitRight), window, cx),
             "split-down" => dispatch(Box::new(SplitDown), window, cx),
+            "focus-other-pane" => dispatch(Box::new(FocusOtherPane), window, cx),
+            "flip-split" => dispatch(Box::new(FlipSplit), window, cx),
+            "toggle-split-orientation" => dispatch(Box::new(ToggleSplitOrientation), window, cx),
+            "equalize-split" => dispatch(Box::new(EqualizeSplit), window, cx),
+            "separate-split" => dispatch(Box::new(SeparateSplit), window, cx),
             "close-other-tabs" => dispatch(Box::new(CloseOtherTabs), window, cx),
             "copy-resume-command" => {
                 if let Some(id) = self.active_resume_session() {

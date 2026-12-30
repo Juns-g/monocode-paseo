@@ -166,6 +166,56 @@ impl PaneNode {
     pub fn is_split(&self) -> bool {
         matches!(self, PaneNode::Split { .. })
     }
+    pub fn root_dir(&self) -> Option<SplitDir> {
+        match self {
+            PaneNode::Split { dir, .. } => Some(*dir),
+            PaneNode::Leaf { .. } => None,
+        }
+    }
+    /// Reverse child order on the root split (Ardia `splits.flip`), keeping each pane's share.
+    pub fn flip(&self) -> PaneNode {
+        match self {
+            PaneNode::Leaf { .. } => self.clone(),
+            PaneNode::Split {
+                dir,
+                children,
+                sizes,
+            } => PaneNode::Split {
+                dir: *dir,
+                children: children.iter().rev().cloned().collect(),
+                sizes: sizes.iter().rev().copied().collect(),
+            },
+        }
+    }
+    /// Toggle root split orientation between side-by-side (`Right`) and stacked (`Down`).
+    pub fn toggle_dir(&self) -> PaneNode {
+        match self {
+            PaneNode::Leaf { .. } => self.clone(),
+            PaneNode::Split {
+                dir,
+                children,
+                sizes,
+            } => PaneNode::Split {
+                dir: match dir {
+                    SplitDir::Right => SplitDir::Down,
+                    SplitDir::Down => SplitDir::Right,
+                },
+                children: children.clone(),
+                sizes: sizes.clone(),
+            },
+        }
+    }
+    /// Reset root split panes to equal shares (e.g. 50/50 for a 2-pane split).
+    pub fn equalize(&self) -> PaneNode {
+        match self {
+            PaneNode::Leaf { .. } => self.clone(),
+            PaneNode::Split { dir, children, .. } => PaneNode::Split {
+                dir: *dir,
+                children: children.clone(),
+                sizes: equal_sizes(children.len()),
+            },
+        }
+    }
 
     /// cmd-d / shift-cmd-d: a new pane after the focused one.
     pub fn split_pane(&self, focused: i64, dir: SplitDir, new: i64) -> PaneNode {
@@ -850,5 +900,23 @@ mod tests {
         let pruned = tree.retain(&mut |id| id != 2).unwrap();
         assert_eq!(ids(&pruned), [1, 3]);
         assert_eq!(tree.retain(&mut |id| id == 3).unwrap(), leaf(3));
+    }
+
+    #[test]
+    fn flip_toggle_dir_and_equalize_transform_root_split() {
+        let mut tree = leaf(1).split_pane(1, SplitDir::Right, 2);
+        tree.place_sash(&[], 0, 0.3);
+        assert_eq!(tree.root_dir(), Some(SplitDir::Right));
+
+        let flipped = tree.flip();
+        assert_eq!(ids(&flipped), [2, 1]);
+        close(&rects(&flipped), &[[0., 0., 0.7, 1.], [0.7, 0., 0.3, 1.]]);
+
+        let stacked = flipped.toggle_dir();
+        assert_eq!(stacked.root_dir(), Some(SplitDir::Down));
+        close(&rects(&stacked), &[[0., 0., 1., 0.7], [0., 0.7, 1., 0.3]]);
+
+        let equal = stacked.equalize();
+        close(&rects(&equal), &[[0., 0., 1., 0.5], [0., 0.5, 1., 0.5]]);
     }
 }

@@ -18,6 +18,12 @@ pub(super) enum Row {
         first: bool,
     },
     Session(i64),
+    SplitPair {
+        tab: i64,
+        first: i64,
+        second: i64,
+        dir: crate::pane_layout::SplitDir,
+    },
     GroupedSession {
         id: i64,
         first: bool,
@@ -322,7 +328,7 @@ impl Shell {
         };
         projects.sort();
         format!(
-            "{}\0{}\0{}\0{}\0{:?}\0{}\0{}\0{}\0{:?}\0{:?}",
+            "{}\0{}\0{}\0{}\0{:?}\0{}\0{}\0{}\0{:?}\0{:?}\0{:?}\0{}",
             projects.join("\x1f"),
             self.sidebar_aggregate_hosts_enabled(),
             worktree,
@@ -332,8 +338,108 @@ impl Shell {
             self.workspace.boxy_layout(),
             self.workspace.classic_layout,
             self.workspace.preferences.extra.get("paseo_group"),
-            self.workspace.preferences.extra.get("paseo_sort")
+            self.workspace.preferences.extra.get("paseo_sort"),
+            self.workspace.split_sidebar_style,
+            self.sidebar_split_stacked(),
         )
+    }
+
+    pub(super) fn sidebar_split_stacked(&self) -> bool {
+        use crate::workspace::SplitSidebarStyle;
+        match self.workspace.split_sidebar_style {
+            SplitSidebarStyle::SideBySide => false,
+            SplitSidebarStyle::Stacked => true,
+            SplitSidebarStyle::Auto => self.workspace.sidebar_width < 232.,
+        }
+    }
+
+    /// Fold active 2-pane conversation splits into a single Ardia-style unified
+    /// `Row::SplitPair` entry at the higher-priority half's slot, removing the
+    /// duplicate partner row and keeping `Row::Status` counts accurate.
+    fn fold_sidebar_split_pairs(&self, mut rows: Vec<Row>) -> Vec<Row> {
+        let pairs: Vec<_> = self
+            .workspace
+            .conversation_split_pairs()
+            .into_iter()
+            .filter(|&(_, first, second, _)| {
+                self.session_summaries.contains_key(&first)
+                    && self.session_summaries.contains_key(&second)
+            })
+            .collect();
+        if pairs.is_empty() {
+            return rows;
+        }
+        let mut to_remove = HashSet::new();
+        let mut replacements: HashMap<i64, Row> = HashMap::new();
+        for (tab, first, second, dir) in pairs {
+            let pos_first = rows.iter().position(|r| matches!(r, Row::Session(id) if *id == first));
+            let pos_second = rows.iter().position(|r| matches!(r, Row::Session(id) if *id == second));
+            let anchor = match (pos_first, pos_second) {
+                (Some(a), Some(b)) => {
+                    if a <= b {
+                        to_remove.insert(second);
+                        first
+                    } else {
+                        to_remove.insert(first);
+                        second
+                    }
+                }
+                (Some(_), None) => first,
+                (None, Some(_)) => second,
+                (None, None) => continue,
+            };
+            replacements.insert(
+                anchor,
+                Row::SplitPair {
+                    tab,
+                    first,
+                    second,
+                    dir,
+                },
+            );
+        }
+        if replacements.is_empty() {
+            return rows;
+        }
+        rows.retain(|row| !matches!(row, Row::Session(id) if to_remove.contains(id)));
+        for row in &mut rows {
+            if let Row::Session(id) = row
+                && let Some(split_row) = replacements.remove(id)
+            {
+                *row = split_row;
+            }
+        }
+        // Recount status headers whose expanded members lost a folded partner row,
+        // and drop any non-collapsed status section that became empty.
+        let mut cleaned = Vec::with_capacity(rows.len());
+        let mut i = 0;
+        while i < rows.len() {
+            if let Row::Status(bucket, orig_count) = rows[i] {
+                let collapsed = self.paseo_group_collapsed(Some(bucket));
+                if collapsed {
+                    cleaned.push(Row::Status(bucket, orig_count));
+                    i += 1;
+                    continue;
+                }
+                let start = i + 1;
+                let mut end = start;
+                while end < rows.len()
+                    && matches!(rows[end], Row::Session(_) | Row::SplitPair { .. })
+                {
+                    end += 1;
+                }
+                let member_count = end - start;
+                if member_count > 0 {
+                    cleaned.push(Row::Status(bucket, member_count));
+                    cleaned.extend(rows[start..end].iter().cloned());
+                }
+                i = end;
+            } else {
+                cleaned.push(rows[i].clone());
+                i += 1;
+            }
+        }
+        cleaned
     }
 
     pub(super) fn prepare_sidebar_list(&mut self, entries: &[Entry], cx: &App) {
@@ -584,7 +690,7 @@ impl Shell {
             }
             let gap = (rows.len() > 1).then_some(Row::Gap);
             append_subagents(&mut rows, gap);
-            return rows;
+            return self.fold_sidebar_split_pairs(rows);
         }
         let mut top = Vec::new();
         if !active.is_empty() {
@@ -713,7 +819,7 @@ impl Shell {
         }
         let gap = (rows.len() > 2).then_some(Row::Gap);
         append_subagents(&mut rows, gap);
-        rows
+        self.fold_sidebar_split_pairs(rows)
     }
 
     fn build_classic_sidebar_rows_for(
@@ -784,16 +890,21 @@ impl Shell {
         // Open rails have variable height. Remeasure only materialized rows,
         // rather than scanning every session in the project every frame.
         for ix in self.sidebar_list.visible_rows.borrow_mut().drain(..) {
-            if let Some(
-                Row::Session(id)
-                | Row::GroupedSession { id, .. }
-                | Row::Subagent { id, .. }
-                | Row::ClassicGroupMember { id, .. },
-            ) = self.sidebar_list.rows.get(ix)
-                && (self.rails.started.contains_key(id)
-                    || self.orchestration_summaries.contains_key(id))
-            {
-                self.sidebar_list.state.remeasure_items(ix..ix + 1);
+            match self.sidebar_list.rows.get(ix) {
+                Some(Row::SplitPair { .. }) => {
+                    self.sidebar_list.state.remeasure_items(ix..ix + 1);
+                }
+                Some(
+                    Row::Session(id)
+                    | Row::GroupedSession { id, .. }
+                    | Row::Subagent { id, .. }
+                    | Row::ClassicGroupMember { id, .. },
+                ) if self.rails.started.contains_key(id)
+                    || self.orchestration_summaries.contains_key(id) =>
+                {
+                    self.sidebar_list.state.remeasure_items(ix..ix + 1);
+                }
+                _ => {}
             }
         }
     }
@@ -893,6 +1004,12 @@ impl Shell {
                 .when(first && !paseo, |d| d.child(self.sidebar_filter_button(cx)))
                 .into_any(),
             Row::Session(id) => self.session_card(id, cx),
+            Row::SplitPair {
+                tab,
+                first,
+                second,
+                dir,
+            } => self.sidebar_split_pair_card(tab, first, second, dir, cx),
             Row::GroupedSession { id, first, last } => {
                 return div()
                     .px_2()
@@ -1067,6 +1184,289 @@ impl Shell {
             }),
         )
     }
+
+    fn split_half_status_dot(&self, id: i64, cx: &App) -> Option<AnyElement> {
+        use crate::paseo_host::StatusBucket;
+        let bucket = self.sidebar_status_bucket(id, cx);
+        if bucket == StatusBucket::Done {
+            return None;
+        }
+        let color = rails::status_bucket_color(bucket);
+        Some(
+            div()
+                .size(px(5.5))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(color)
+                .into_any_element(),
+        )
+    }
+
+    /// Ardia-style unified 2-pane split item in the sidebar: renders compact side-by-side
+    /// pills by default and switches to a stacked vertical grouped card on narrow sidebars
+    /// or when the user chooses Stacked mode.
+    fn sidebar_split_pair_card(
+        &self,
+        tab: i64,
+        first: i64,
+        second: i64,
+        dir: crate::pane_layout::SplitDir,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let stacked = self.sidebar_split_stacked();
+        let active_pane = (!self.mono_active(cx) && !self.app_view_open())
+            .then_some(self.workspace.active)
+            .flatten();
+        let tab_active = self.workspace.active_tab() == Some(tab)
+            && !self.mono_active(cx)
+            && !self.app_view_open();
+        let card_group = SharedString::from(format!("sidebar-split-card-{tab}"));
+        let flip_glyph = match dir {
+            crate::pane_layout::SplitDir::Right => "split-flip",
+            crate::pane_layout::SplitDir::Down => "split-flip-v",
+        };
+        let orient_glyph = match dir {
+            crate::pane_layout::SplitDir::Right => "split-right",
+            crate::pane_layout::SplitDir::Down => "split-down",
+        };
+        let border_col = if tab_active {
+            accent_color().opacity(0.34)
+        } else {
+            content(0.11)
+        };
+        let card_bg = content(if tab_active { 0.06 } else { 0.03 });
+
+        let build_half = |half_id: i64, is_stacked: bool| {
+            let anchor = self
+                .session_row_bounds
+                .get(&half_id)
+                .cloned()
+                .unwrap_or_default();
+            self.sidebar_list.track_anchor(anchor.clone());
+            let meta = self.session_metadata(half_id, cx);
+            let title = meta.display_title();
+            let provider = meta.summary.provider.clone();
+            let focused = active_pane == Some(half_id);
+            let selected = self.selected_sessions.contains(&half_id);
+            let dot = self.split_half_status_dot(half_id, cx);
+            let row_bg = if focused || selected {
+                content(0.11)
+            } else {
+                gpui::transparent_black()
+            };
+            div()
+                .id(("sidebar-split-half", half_id as usize))
+                .debug_selector(move || format!("sidebar-split-half-{half_id}"))
+                .relative()
+                .cursor_pointer()
+                .when(!is_stacked, |d| d.flex_1().h_full().px(px(6.)).gap(px(4.)))
+                .when(is_stacked, |d| d.w_full().h(px(26.)).px(px(7.)).gap(px(6.)))
+                .min_w_0()
+                .flex()
+                .items_center()
+                .bg(row_bg)
+                .hover(|s| s.bg(content(0.08)))
+                .child(provider_icon(&provider, if is_stacked { 13. } else { 12. }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(if is_stacked { 12. } else { 11.5 }))
+                        .font_weight(if focused {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(content(if focused { 0.96 } else { 0.78 }))
+                        .child(title),
+                )
+                .children(dot)
+                .child(anchor.probe())
+                .on_hover(cx.listener(move |this, hovered, window, cx| {
+                    this.hover_session(half_id, anchor.clone(), *hovered, false, window, cx);
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open(half_id, window, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.context_selection = true;
+                        this.selected_sessions.clear();
+                        this.selected_sessions.insert(half_id);
+                        this.open_menu(
+                            MenuTarget::Session(half_id),
+                            Anchor::Point(event.position),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+        };
+
+        let card = if stacked {
+            let orient_label = match dir {
+                crate::pane_layout::SplitDir::Right => crate::i18n::t("Side by side"),
+                crate::pane_layout::SplitDir::Down => crate::i18n::t("Top & bottom"),
+            };
+            div()
+                .id(("sidebar-split-pair", tab as usize))
+                .debug_selector(move || format!("sidebar-split-pair-{tab}"))
+                .group(card_group.clone())
+                .w_full()
+                .my(px(2.))
+                .rounded_md()
+                .border_1()
+                .border_color(border_col)
+                .bg(card_bg)
+                .overflow_hidden()
+                .flex()
+                .child(
+                    div()
+                        .w(px(2.5))
+                        .flex_shrink_0()
+                        .bg(if tab_active {
+                            accent_color().opacity(0.75)
+                        } else {
+                            content(0.18)
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(px(20.))
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .border_b_1()
+                                .border_color(content(0.06))
+                                .child(icon(orient_glyph, 10.).text_color(content(0.45)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.))
+                                        .text_color(content(0.45))
+                                        .child(orient_label),
+                                )
+                                .child(
+                                    div()
+                                        .id(("sidebar-split-flip", tab as usize))
+                                        .debug_selector(move || format!("sidebar-split-flip-{tab}"))
+                                        .role(Role::Button)
+                                        .aria_label(crate::i18n::t("Flip split panes"))
+                                        .size(px(16.))
+                                        .rounded(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(content(0.12)))
+                                        .child(icon(flip_glyph, 10.).text_color(content(0.55)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.flip_split_tab(tab, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(("sidebar-split-separate", tab as usize))
+                                        .debug_selector(move || {
+                                            format!("sidebar-split-separate-{tab}")
+                                        })
+                                        .role(Role::Button)
+                                        .aria_label(crate::i18n::t("Separate split"))
+                                        .size(px(16.))
+                                        .rounded(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(content(0.12)))
+                                        .child(icon("split-separate", 10.).text_color(content(0.55)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.separate_split_tab(tab, window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(build_half(first, true))
+                        .child(div().h(px(1.)).w_full().bg(content(0.06)))
+                        .child(build_half(second, true)),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id(("sidebar-split-pair", tab as usize))
+                .debug_selector(move || format!("sidebar-split-pair-{tab}"))
+                .group(card_group.clone())
+                .relative()
+                .w_full()
+                .h(px(34.))
+                .my(px(1.))
+                .rounded_md()
+                .border_1()
+                .border_color(border_col)
+                .bg(card_bg)
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(build_half(first, false))
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(px(18.))
+                        .flex_shrink_0()
+                        .bg(if tab_active {
+                            accent_color().opacity(0.36)
+                        } else {
+                            content(0.14)
+                        }),
+                )
+                .child(build_half(second, false))
+                .child(
+                    div()
+                        .id(("sidebar-split-separate", tab as usize))
+                        .debug_selector(move || format!("sidebar-split-separate-{tab}"))
+                        .role(Role::Button)
+                        .aria_label(crate::i18n::t("Separate split"))
+                        .size(px(18.))
+                        .mr(px(3.))
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .opacity(0.)
+                        .group_hover(card_group, |s| s.opacity(1.))
+                        .hover(|s| s.bg(content(0.14)))
+                        .child(icon("split-separate", 11.).text_color(content(0.6)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.separate_split_tab(tab, window, cx);
+                        })),
+                )
+                .into_any_element()
+        };
+
+        card
+    }
 }
 
 /// The navigation rows' trailing column: centred 7px in from the row's
@@ -1117,6 +1517,29 @@ impl Shell {
                 .icon("list-bullet")
                 .toggle(self.workspace.compact_session_cards)
                 .into(),
+            MenuAction::new("split-view-style", crate::i18n::t("Split view style"))
+                .icon("split-right")
+                .submenu(vec![
+                    MenuAction::new(
+                        "split-style:auto",
+                        crate::i18n::t("Auto (stack when narrow)"),
+                    )
+                    .checked(
+                        self.workspace.split_sidebar_style
+                            == crate::workspace::SplitSidebarStyle::Auto,
+                    ),
+                    MenuAction::new("split-style:side-by-side", crate::i18n::t("Side by side"))
+                        .checked(
+                            self.workspace.split_sidebar_style
+                                == crate::workspace::SplitSidebarStyle::SideBySide,
+                        ),
+                    MenuAction::new("split-style:stacked", crate::i18n::t("Stacked card"))
+                        .checked(
+                            self.workspace.split_sidebar_style
+                                == crate::workspace::SplitSidebarStyle::Stacked,
+                        ),
+                ])
+                .into(),
         ];
         if crate::paseo_host::active() {
             items.retain(|item| !matches!(item, MenuItem::Action(action) if ["sidebar-automations","sidebar-inbox","sidebar-monos"].contains(&action.id.as_ref())));
@@ -1125,6 +1548,20 @@ impl Shell {
     }
 
     pub(super) fn change_sidebar_option(&mut self, action: &str, cx: &mut Context<Self>) {
+        if let Some(style) = match action {
+            "split-style:auto" => Some(crate::workspace::SplitSidebarStyle::Auto),
+            "split-style:side-by-side" => Some(crate::workspace::SplitSidebarStyle::SideBySide),
+            "split-style:stacked" => Some(crate::workspace::SplitSidebarStyle::Stacked),
+            _ => None,
+        } {
+            self.workspace.split_sidebar_style = style;
+            self.close_preview(cx);
+            self.invalidate_chrome(cx);
+            self.sidebar_list.remeasure();
+            self.persist(cx);
+            cx.notify();
+            return;
+        }
         let value = match action {
             "sidebar-search" => &mut self.workspace.sidebar_search_visible,
             "sidebar-notes" => &mut self.workspace.sidebar_notes_visible,
@@ -3824,6 +4261,172 @@ mod tests {
                     row,
                     Row::SubagentsHeader { .. } | Row::Subagent { .. }
                 )));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn ardia_split_pair_renders_compact_and_stacked_modes_and_separates_cleanly(
+        cx: &mut TestAppContext,
+    ) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store
+            .remember_remote_project("srv-split", &serde_json::json!({"id":"p","cwd":"/work"}))
+            .unwrap();
+        let rows = [
+            serde_json::json!({"id":"a","title":"Alpha","harness":"codex","updatedAt":3000,"pinned":true}),
+            serde_json::json!({"id":"b","title":"Beta","harness":"claude","updatedAt":2000}),
+            serde_json::json!({"id":"c","title":"Gamma","harness":"codex","updatedAt":1000}),
+        ];
+        let registered = store.sync_remote_summaries(&project, &rows).unwrap();
+        let (a, b, c) = (
+            registered[0].summary.id,
+            registered[1].summary.id,
+            registered[2].summary.id,
+        );
+        let window = paseo_shell(cx, store, &project.key, a);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+
+        window
+            .update(visual, |shell, w, cx| {
+                shell.workspace.sidebar_width = 260.;
+                shell.workspace.preferences.session_title_header = "compact".into();
+                shell.merge_sessions_into_split(a, b, crate::pane_layout::SplitDir::Right, w, cx);
+                shell.refresh_sidebar_structure(cx);
+                assert!(!shell.sidebar_split_stacked());
+                assert!(shell.sidebar_list.rows.iter().any(|r| matches!(
+                    r,
+                    Row::SplitPair { first, second, dir: crate::pane_layout::SplitDir::Right, .. }
+                        if *first == a && *second == b
+                )));
+                // Neither half appears as a redundant loose Row::Session.
+                assert!(!shell.sidebar_list.rows.contains(&Row::Session(a)));
+                assert!(!shell.sidebar_list.rows.contains(&Row::Session(b)));
+                assert!(shell.sidebar_list.rows.contains(&Row::Session(c)));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        // Compact header displays the 2-half split switcher pill and quick controls.
+        assert!(visual.debug_bounds("compact-split-switcher").is_some());
+        assert!(visual.debug_bounds("compact-split-flip").is_some());
+        assert!(visual.debug_bounds("compact-split-orient").is_some());
+        assert!(visual.debug_bounds("compact-split-separate").is_some());
+
+        // Clicking left half in sidebar focuses `a` while preserving the split.
+        let half_a = visual
+            .debug_bounds(leak(format!("sidebar-split-half-{a}")))
+            .expect("left half in compact split card");
+        visual.simulate_click(half_a.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert_eq!(shell.workspace.active, Some(a));
+                assert!(shell.workspace.split_pair_for_session(a).is_some());
+            })
+            .unwrap();
+
+        // Narrowing sidebar below 232px automatically switches Auto mode to stacked card.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.workspace.sidebar_width = 210.;
+                assert!(shell.sidebar_split_stacked());
+                shell.invalidate_chrome(cx);
+                shell.refresh_sidebar_structure(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let tab = window
+            .read_with(visual, |shell, _| shell.workspace.tab_of(a).unwrap())
+            .unwrap();
+        assert!(
+            visual
+                .debug_bounds(leak(format!("sidebar-split-flip-{tab}")))
+                .is_some(),
+            "stacked mode exposes flip button in split card header"
+        );
+
+        // Explicit SideBySide overrides narrow auto-stacking; Stacked forces stacked on wide width.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.change_sidebar_option("split-style:side-by-side", cx);
+                assert!(!shell.sidebar_split_stacked());
+                shell.workspace.sidebar_width = 280.;
+                shell.change_sidebar_option("split-style:stacked", cx);
+                assert!(shell.sidebar_split_stacked());
+            })
+            .unwrap();
+
+        // Separating restores both sessions as standalone rows in the sidebar.
+        window
+            .update(visual, |shell, w, cx| {
+                let tab = shell.workspace.tab_of(a).unwrap();
+                shell.separate_split_tab(tab, w, cx);
+                shell.refresh_sidebar_structure(cx);
+                assert!(!shell.sidebar_list.rows.iter().any(|r| matches!(r, Row::SplitPair { .. })));
+                assert!(shell.sidebar_list.rows.contains(&Row::Session(a)));
+                assert!(shell.sidebar_list.rows.contains(&Row::Session(b)));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn same_host_descendants_surface_as_virtual_children_until_sessions_list_arrives(
+        cx: &mut TestAppContext,
+    ) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store
+            .remember_remote_project("srv-ai", &serde_json::json!({"id":"p","cwd":"/work"}))
+            .unwrap();
+        let registered = store
+            .sync_remote_summaries(
+                &project,
+                &[serde_json::json!({"id":"root","title":"Q1规划","harness":"antigravity"})],
+            )
+            .unwrap();
+        let root = registered[0].summary.id;
+        let window = paseo_shell(cx, store, &project.key, root);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let tree = serde_json::json!({
+            "root": {"serverId": "srv-ai", "agentId": "root"},
+            "children": [
+                {
+                    "serverId": "srv-ai", "hostLabel": "Devbox AI", "agentId": "kid-1",
+                    "title": "子对话 1", "cwd": "/work", "repoName": "work",
+                    "status": "running", "archived": false, "updatedAt": 10,
+                    "labeledChild": true
+                },
+                {
+                    "serverId": "srv-ai", "hostLabel": "Devbox AI", "agentId": "kid-2",
+                    "title": "子对话 2", "cwd": "/work", "repoName": "work",
+                    "status": "attention", "archived": false, "updatedAt": 11,
+                    "labeledChild": true
+                }
+            ],
+            "counts": {"total": 2, "active": 2, "running": 1, "attention": 1}
+        });
+        window
+            .update(visual, |shell, w, cx| {
+                shell.open(root, w, cx);
+                shell
+                    .remote_details
+                    .insert(root, serde_json::json!({"paseoAgentId": "root"}));
+                let view = shell.sessions[&root].clone();
+                view.update(cx, |view, cx| view.set_descendants_for_test(tree, cx));
+                shell.refresh_sidebar_structure(cx);
+                let virtuals = shell
+                    .rails
+                    .virtuals
+                    .get(&root)
+                    .expect("same-host children appear immediately via virtual fallback");
+                assert_eq!(virtuals.len(), 2);
+                assert_eq!(
+                    shell.rail_summary(root, &shell.rails.started[&root], cx).total,
+                    2
+                );
             })
             .unwrap();
     }

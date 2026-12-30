@@ -195,6 +195,10 @@ fn icon_body(path: &str) -> Option<&'static str> {
         "sidebar" => "<rect x='3' y='4' width='18' height='16' rx='3'/><path d='M9 4v16'/>",
         "split-right" => "<rect x='3' y='4' width='18' height='16' rx='3'/><path d='M12 4v16'/>",
         "split-down" => "<rect x='3' y='4' width='18' height='16' rx='3'/><path d='M3 12h18'/>",
+        "split-flip" => "<path d='M7 16 3 12l4-4M17 8l4 4-4 4M3 12h18'/>",
+        "split-flip-v" => "<path d='M8 7l4-4 4 4M16 17l-4 4-4-4M12 3v18'/>",
+        "split-equalize" => "<rect x='3' y='4' width='18' height='16' rx='3'/><path d='M12 4v16M8 12h2M14 12h2'/>",
+        "split-separate" => "<rect x='2.5' y='5' width='7' height='14' rx='2'/><rect x='14.5' y='5' width='7' height='14' rx='2'/><path d='M12 8v8'/>",
         "search" => "<circle cx='10.5' cy='10.5' r='6.5'/><path d='m16 16 4.5 4.5'/>",
         "folder" => {
             "<path d='M3 8V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z'/>"

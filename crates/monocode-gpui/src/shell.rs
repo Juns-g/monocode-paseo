@@ -140,6 +140,11 @@ actions!(
         ToggleRightPanel,
         SplitRight,
         SplitDown,
+        FlipSplit,
+        ToggleSplitOrientation,
+        EqualizeSplit,
+        SeparateSplit,
+        FocusOtherPane,
         FocusPaneLeft,
         FocusPaneRight,
         FocusPaneUp,
@@ -308,6 +313,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(&format!("{modifier}-alt-right"), FocusPaneRight, context),
         KeyBinding::new(&format!("{modifier}-alt-up"), FocusPaneUp, context),
         KeyBinding::new(&format!("{modifier}-alt-down"), FocusPaneDown, context),
+        KeyBinding::new(&format!("{modifier}-alt-]"), FocusOtherPane, context),
+        KeyBinding::new(&format!("{modifier}-alt-f"), FlipSplit, context),
+        KeyBinding::new(&format!("{modifier}-alt-s"), ToggleSplitOrientation, context),
+        KeyBinding::new(&format!("{modifier}-alt-="), EqualizeSplit, context),
+        KeyBinding::new(&format!("{modifier}-alt-w"), SeparateSplit, context),
         KeyBinding::new("ctrl-tab", NextTab, context),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, context),
         KeyBinding::new("tab", FocusNext, context),
@@ -1734,7 +1744,33 @@ impl Shell {
             }));
         self.observations.push(cx.subscribe(
             &view,
-            |this, _, _: &crate::conversation::DescendantsChanged, cx| {
+            |this, view, _: &crate::conversation::DescendantsChanged, cx| {
+                // If `paseo.descendants` discovered same-host children not yet in the
+                // sidebar's `sessions.list` index, pull the project index right away
+                // instead of waiting for the next 3s/9s/15s `remote_clock` tick.
+                let same_host = view.read(cx).same_host_children();
+                if !same_host.is_empty() {
+                    let missing = {
+                        let lookup = this.build_agent_lookup();
+                        same_host.iter().any(|child| {
+                            lookup
+                                .resolve(
+                                    Some(&child.target.server_id),
+                                    &child.target.agent_id,
+                                    Some(&child.target.server_id),
+                                )
+                                .is_none()
+                        })
+                    };
+                    if missing {
+                        let parent_cwd = view.read(cx).summary.cwd.clone();
+                        if parent_cwd == this.workspace.project {
+                            this.refresh_remote_projects(cx);
+                        } else if parent_cwd.starts_with("remote://") {
+                            this.refresh_background_remote_projects(cx);
+                        }
+                    }
+                }
                 this.notify_sidebar(cx);
                 this.notify_agents_right_panel(cx);
             },
@@ -2943,6 +2979,13 @@ impl Shell {
             .or_else(|| self.terminal_pane_title(id, cx))
             .unwrap_or_default();
         let focused = self.workspace.active == Some(id) && !self.review_focused;
+        let split_tab_pair = in_split
+            .then(|| self.workspace.tab_of(id))
+            .flatten()
+            .and_then(|tab| self.workspace.split_pair(tab).map(|(_, _, dir)| (tab, dir)));
+        let cap_two_pane_header = split_tab_pair.is_some()
+            && crate::paseo_host::project_ui(&self.workspace.preferences)
+            && !self.workspace.terminal_panes.contains_key(&id);
         div()
             .id(("split-chat-header", id as usize))
             .debug_selector(move || format!("split-header-{id}"))
@@ -3007,19 +3050,26 @@ impl Shell {
                     .text_color(content(1.))
                     .child(title),
             )
-            .children(
-                [
-                    (SplitDir::Right, "split-right", "Split right"),
-                    (SplitDir::Down, "split-down", "Split down"),
-                ]
-                .map(|(dir, glyph, label)| {
-                    let key = format!("split-pane-{glyph}-{id}");
+            .when_some(split_tab_pair, |d, (tab, dir)| {
+                let flip_glyph = match dir {
+                    SplitDir::Right => "split-flip",
+                    SplitDir::Down => "split-flip-v",
+                };
+                let orient_glyph = match dir {
+                    SplitDir::Right => "split-down",
+                    SplitDir::Down => "split-right",
+                };
+                let orient_label = match dir {
+                    SplitDir::Right => crate::i18n::t("Stack vertically"),
+                    SplitDir::Down => crate::i18n::t("Place side by side"),
+                };
+                d.child(
                     div()
-                        .id(SharedString::from(key.clone()))
-                        .debug_selector(move || key.clone())
+                        .id(("split-header-flip", id as usize))
+                        .debug_selector(move || format!("split-header-flip-{id}"))
                         .role(Role::Button)
-                        .aria_label(label)
-                        .group(glyph)
+                        .aria_label(crate::i18n::t("Flip split panes"))
+                        .group("split-flip")
                         .size(px(20.))
                         .flex_shrink_0()
                         .flex()
@@ -3029,25 +3079,138 @@ impl Shell {
                         .cursor_pointer()
                         .hover(|s| s.bg(content(0.1)))
                         .child(
-                            icon(glyph, 13.)
+                            icon(flip_glyph, 12.)
                                 .text_color(content(0.5))
-                                .group_hover(glyph, |s| s.text_color(content(1.))),
+                                .group_hover("split-flip", |s| s.text_color(content(1.))),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.flip_split_tab(tab, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id(("split-header-orient", id as usize))
+                        .debug_selector(move || format!("split-header-orient-{id}"))
+                        .role(Role::Button)
+                        .aria_label(orient_label)
+                        .group("split-orient")
+                        .size(px(20.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(content(0.1)))
+                        .child(
+                            icon(orient_glyph, 12.)
+                                .text_color(content(0.5))
+                                .group_hover("split-orient", |s| s.text_color(content(1.))),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_split_tab_orientation(tab, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id(("split-header-equalize", id as usize))
+                        .debug_selector(move || format!("split-header-equalize-{id}"))
+                        .role(Role::Button)
+                        .aria_label(crate::i18n::t("Equalize split"))
+                        .group("split-equalize")
+                        .size(px(20.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(content(0.1)))
+                        .child(
+                            icon("split-equalize", 12.)
+                                .text_color(content(0.5))
+                                .group_hover("split-equalize", |s| s.text_color(content(1.))),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.equalize_split_tab(tab, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id(("split-header-separate", id as usize))
+                        .debug_selector(move || format!("split-header-separate-{id}"))
+                        .role(Role::Button)
+                        .aria_label(crate::i18n::t("Separate split"))
+                        .group("split-separate")
+                        .size(px(20.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(content(0.1)))
+                        .child(
+                            icon("split-separate", 12.)
+                                .text_color(content(0.5))
+                                .group_hover("split-separate", |s| s.text_color(content(1.))),
                         )
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.review_focused = false;
-                            this.focus_pane(id, window, cx);
-                            // A terminal splits off a fresh shell; a chat or a
-                            // Mono, a new session with its provider.
-                            if this.workspace.terminal_panes.contains_key(&id) {
-                                this.split_title_terminal_toward(dir, window, cx);
-                            } else {
-                                this.split_session(dir, cx);
-                            }
-                        }))
-                }),
-            )
+                            this.separate_split_tab(tab, window, cx);
+                        })),
+                )
+            })
+            .when(!cap_two_pane_header, |d| {
+                d.children(
+                    [
+                        (SplitDir::Right, "split-right", "Split right"),
+                        (SplitDir::Down, "split-down", "Split down"),
+                    ]
+                    .map(|(dir, glyph, label)| {
+                        let key = format!("split-pane-{glyph}-{id}");
+                        div()
+                            .id(SharedString::from(key.clone()))
+                            .debug_selector(move || key.clone())
+                            .role(Role::Button)
+                            .aria_label(label)
+                            .group(glyph)
+                            .size(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(content(0.1)))
+                            .child(
+                                icon(glyph, 13.)
+                                    .text_color(content(0.5))
+                                    .group_hover(glyph, |s| s.text_color(content(1.))),
+                            )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.review_focused = false;
+                                this.focus_pane(id, window, cx);
+                                // A terminal splits off a fresh shell; a chat or a
+                                // Mono, a new session with its provider.
+                                if this.workspace.terminal_panes.contains_key(&id) {
+                                    this.split_title_terminal_toward(dir, window, cx);
+                                } else {
+                                    this.split_session(dir, cx);
+                                }
+                            }))
+                    }),
+                )
+            })
             .child(
                 div()
                     .id(("close-chat-pane", id as usize))
@@ -4351,10 +4514,21 @@ impl Shell {
                         return;
                     }
                     let before = this.active_leaves();
-                    this.workspace.split(id, dir);
+                    if crate::paseo_host::project_ui(&this.workspace.preferences)
+                        && let Some(active_id) = this.workspace.active
+                        && this
+                            .workspace
+                            .tab_of(active_id)
+                            .is_some_and(|tab| this.workspace.layout(tab).leaf_ids().len() >= 2)
+                    {
+                        this.workspace.merge_into_split(active_id, id, dir, id);
+                    } else {
+                        this.workspace.split(id, dir);
+                    }
                     this.begin_pane_motion(before, cx);
                     this.fit_sidebar(cx);
                     this.activate_session(id, window, cx);
+                    this.invalidate_chrome(cx);
                 }
                 Err(error) => {
                     this.error = Some(error);
@@ -4363,6 +4537,94 @@ impl Shell {
             });
         })
         .detach();
+    }
+    pub(super) fn merge_sessions_into_split(
+        &mut self,
+        first: i64,
+        second: i64,
+        dir: SplitDir,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if first == second
+            || !self.session_summaries.contains_key(&first)
+            || !self.session_summaries.contains_key(&second)
+            || self.deleting.contains(&first)
+            || self.deleting.contains(&second)
+        {
+            return;
+        }
+        if self.ensure_session(first, cx).is_none() || self.ensure_session(second, cx).is_none() {
+            return;
+        }
+        let before = self.active_leaves();
+        if !self.workspace.merge_into_split(first, second, dir, second) {
+            return;
+        }
+        self.navigation_revision += 1;
+        self.begin_pane_motion(before, cx);
+        self.fit_sidebar(cx);
+        self.activate_session(second, window, cx);
+        self.settle_mono_panes(window, cx);
+        self.invalidate_chrome(cx);
+    }
+    pub(super) fn separate_split_tab(
+        &mut self,
+        tab: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.active_leaves();
+        if !self.workspace.separate_split(tab) {
+            return;
+        }
+        self.navigation_revision += 1;
+        self.begin_pane_motion(before, cx);
+        self.fit_sidebar(cx);
+        self.settle_mono_panes(window, cx);
+        if let Some(active) = self.workspace.active {
+            self.activate_session(active, window, cx);
+        } else {
+            self.persist(cx);
+        }
+        self.invalidate_chrome(cx);
+        cx.notify();
+    }
+    pub(super) fn flip_split_tab(&mut self, tab: i64, cx: &mut Context<Self>) {
+        let before = self.active_leaves();
+        if !self.workspace.flip_split(tab) {
+            return;
+        }
+        self.begin_pane_motion(before, cx);
+        self.persist(cx);
+        self.invalidate_chrome(cx);
+        cx.notify();
+    }
+    pub(super) fn toggle_split_tab_orientation(&mut self, tab: i64, cx: &mut Context<Self>) {
+        let before = self.active_leaves();
+        if !self.workspace.toggle_split_dir(tab) {
+            return;
+        }
+        self.begin_pane_motion(before, cx);
+        self.persist(cx);
+        self.invalidate_chrome(cx);
+        cx.notify();
+    }
+    pub(super) fn equalize_split_tab(&mut self, tab: i64, cx: &mut Context<Self>) {
+        let before = self.active_leaves();
+        if !self.workspace.equalize_split(tab) {
+            return;
+        }
+        self.begin_pane_motion(before, cx);
+        self.persist(cx);
+        self.invalidate_chrome(cx);
+        cx.notify();
+    }
+    pub(super) fn focus_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(next) = self.workspace.focus_other_pane() {
+            self.review_focused = false;
+            self.open(next, window, cx);
+        }
     }
     fn focus_neighbor(&mut self, dir: Edge, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.workspace.neighbor(dir) {
@@ -4640,7 +4902,25 @@ impl Shell {
                 self.begin_pane_motion(before, cx);
             }
             (DragSource::Pane(_) | DragSource::Session(_), Some((target, edge)), _) => {
-                self.workspace.place(id, target, edge);
+                // In Paseo Ardia mode, dropping an external sidebar session onto a
+                // tab that already holds 2 panes preserves the 2-pane cap by merging
+                // with the target pane (cleanly detaching the displaced pane).
+                if matches!(drag.source, DragSource::Session(_))
+                    && crate::paseo_host::project_ui(&self.workspace.preferences)
+                    && let Some(target_tab) = self.workspace.tab_of(target)
+                    && self.workspace.layout(target_tab).leaf_ids().len() >= 2
+                    && !self.workspace.layout(target_tab).contains(id)
+                {
+                    let (first, second, dir) = match edge {
+                        Edge::Left => (id, target, SplitDir::Right),
+                        Edge::Right => (target, id, SplitDir::Right),
+                        Edge::Top => (id, target, SplitDir::Down),
+                        Edge::Bottom => (target, id, SplitDir::Down),
+                    };
+                    self.workspace.merge_into_split(first, second, dir, id);
+                } else {
+                    self.workspace.place(id, target, edge);
+                }
                 self.begin_pane_motion(before, cx);
             }
             _ => return,
@@ -9032,6 +9312,9 @@ impl Shell {
                         Row::Session(id) => {
                             self.preview_session_card(*id, false, &cache.started, active_id, cx)
                         }
+                        Row::SplitPair { first, .. } => {
+                            self.preview_session_card(*first, false, &cache.started, active_id, cx)
+                        }
                         Row::GroupedSession { id, first, last } => {
                             return div()
                                 .flex_shrink_0()
@@ -11935,6 +12218,29 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &SplitDown, _, cx| this.split_session(SplitDir::Down, cx)),
             )
+            .on_action(cx.listener(|this, _: &FlipSplit, _, cx| {
+                if let Some(tab) = this.workspace.active_tab() {
+                    this.flip_split_tab(tab, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSplitOrientation, _, cx| {
+                if let Some(tab) = this.workspace.active_tab() {
+                    this.toggle_split_tab_orientation(tab, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EqualizeSplit, _, cx| {
+                if let Some(tab) = this.workspace.active_tab() {
+                    this.equalize_split_tab(tab, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SeparateSplit, window, cx| {
+                if let Some(tab) = this.workspace.active_tab() {
+                    this.separate_split_tab(tab, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusOtherPane, window, cx| {
+                this.focus_other_pane(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &FocusPaneLeft, window, cx| {
                 this.focus_neighbor(Edge::Left, window, cx)
             }))

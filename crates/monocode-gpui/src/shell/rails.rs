@@ -426,6 +426,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_session_in_split(local_id, SplitDir::Right, window, cx);
+    }
+
+    pub(super) fn open_session_in_split(
+        &mut self,
+        local_id: i64,
+        dir: SplitDir,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.session_summaries.contains_key(&local_id) || self.deleting.contains(&local_id) {
             return;
         }
@@ -435,6 +445,9 @@ impl Shell {
         };
         let layout = self.workspace.layout(tab);
         if layout.contains(local_id) {
+            if layout.root_dir().is_some_and(|existing| existing != dir) {
+                self.workspace.toggle_split_dir(tab);
+            }
             self.open(local_id, window, cx);
             return;
         }
@@ -453,6 +466,15 @@ impl Shell {
                 self.workspace.close(local_id);
             }
             self.workspace.swap_session(secondary, local_id);
+            if let Some(new_tab) = self.workspace.tab_of(local_id)
+                && self
+                    .workspace
+                    .layout(new_tab)
+                    .root_dir()
+                    .is_some_and(|existing| existing != dir)
+            {
+                self.workspace.toggle_split_dir(new_tab);
+            }
             if let Some(key) = self.workspace.tab_of(local_id) {
                 self.replace_title_tab_key(tab, key);
             }
@@ -463,13 +485,14 @@ impl Shell {
         } else {
             // Workspace::split uses the focused leaf and takes care of moving
             // sessions already open in another tab.
-            self.workspace.split(local_id, SplitDir::Right);
+            self.workspace.split(local_id, dir);
         }
         self.workspace.open(local_id);
         self.begin_pane_motion(before, cx);
         self.fit_sidebar(cx);
         self.activate_session(local_id, window, cx);
         self.settle_mono_panes(window, cx);
+        self.invalidate_chrome(cx);
     }
 
     fn paseo_rail_open(&self, id: i64) -> bool {
@@ -1313,16 +1336,25 @@ impl Shell {
                             Some((self.session_env_id(*child_id), agent_id))
                         })
                         .collect();
-                    let kids: Vec<_> = self
-                        .sessions
-                        .get(id)?
-                        .read(cx)
-                        .cross_host_children()
+                    let session = self.sessions.get(id)?.read(cx);
+                    let mut candidates = session.cross_host_children();
+                    // When the parent is backed by live Paseo `remote_details` (every
+                    // real remote session has `paseoAgentId`), surface same-host children
+                    // discovered by `paseo.descendants` immediately as virtual rows until
+                    // `sessions.list` delivers them into `real_children` (which dedupes them).
+                    if self.remote_details.get(id).and_then(|d| d.get("paseoAgentId")).and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+                        candidates.extend(session.same_host_children());
+                    }
+                    let mut seen_virtual = HashSet::new();
+                    let kids: Vec<_> = candidates
                         .into_iter()
                         .filter(|child| {
                             !real_children.contains(&(
                                 Some(child.target.server_id.clone()),
                                 child.target.agent_id.as_str(),
+                            )) && seen_virtual.insert((
+                                child.target.server_id.clone(),
+                                child.target.agent_id.clone(),
                             ))
                         })
                         .collect();

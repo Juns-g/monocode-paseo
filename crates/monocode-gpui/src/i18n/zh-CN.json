@@ -2419,5 +2419,21 @@
   "Jump to parent: {title}": "跳至父对话：{title}",
   "This command is not supported in this Paseo session.": "当前 Paseo 会话不支持该本地命令。",
   "Resolve pending approval before steering.": "请先处理当前审批后再引导对话。",
-  "Provider subagent is read-only. Continue in the parent conversation.": "子 Agent 对话为只读视图，请在父对话中继续交流。"
+  "Provider subagent is read-only. Continue in the parent conversation.": "子 Agent 对话为只读视图，请在父对话中继续交流。",
+  "Open in bottom split": "下方分屏打开",
+  "Split side by side": "合并为左右分屏",
+  "Split top & bottom": "合并为上下分屏",
+  "Flip split panes": "翻转分屏顺序",
+  "Stack vertically": "切换为上下分屏",
+  "Place side by side": "切换为左右分屏",
+  "Equalize split": "恢复等分比例",
+  "Separate split": "拆开分屏",
+  "Remove from split": "从分屏中移出",
+  "Focus other split pane": "切换分屏焦点",
+  "Toggle split orientation": "切换左右/上下分屏",
+  "Split view style": "分屏样式",
+  "Auto (stack when narrow)": "自动（窄栏竖排）",
+  "Side by side": "左右分屏",
+  "Top & bottom": "上下分屏",
+  "Stacked card": "竖排分组"
 }

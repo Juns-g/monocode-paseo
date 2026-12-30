@@ -549,6 +549,44 @@ impl Conversation {
             })
             .collect()
     }
+    /// Unarchived direct same-host labeled children discovered by `paseo.descendants`
+    /// (used to trigger an immediate project index sync and provide an instant virtual
+    /// fallback on the parent's sidebar rail before `sessions.list` lands).
+    pub(crate) fn same_host_children(&self) -> Vec<CrossHostChild> {
+        let Some(tree) = &self.remote_state.descendants.tree else {
+            return Vec::new();
+        };
+        if tree.root.server_id.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        tree.children
+            .iter()
+            .filter(|node| {
+                !node.archived
+                    && !node.provider_subagent
+                    && node.labeled_child
+                    && node.server_id == tree.root.server_id
+                    && seen.insert(node.agent_id.clone())
+            })
+            .map(|node| CrossHostChild {
+                target: OpenPaseoAgent {
+                    server_id: node.server_id.clone(),
+                    host_label: node.host_label.clone(),
+                    agent_id: node.agent_id.clone(),
+                    cwd: node.cwd.clone(),
+                    title: node.title.clone(),
+                    open_in_split: false,
+                },
+                provider: node.provider.clone(),
+                status: node.status.clone(),
+                needs_input: node.needs_input,
+                updated_at: node.updated_at,
+                host: String::new(),
+                project: String::new(),
+            })
+            .collect()
+    }
     #[cfg(test)]
     pub(crate) fn set_descendants_for_test(&mut self, tree: Value, cx: &mut Context<Self>) {
         self.set_paseo_descendant_tree(parse_tree(tree).unwrap(), cx);

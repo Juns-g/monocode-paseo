@@ -22,11 +22,156 @@ impl Shell {
             return self.tabs(window, cx);
         };
 
+        let active_split = self
+            .workspace
+            .active_tab()
+            .and_then(|tab| self.workspace.split_pair(tab).map(|(a, b, dir)| (tab, a, b, dir)))
+            .filter(|&(_, a, b, _)| {
+                self.session_summaries.contains_key(&a) && self.session_summaries.contains_key(&b)
+            });
         let session = self.session_metadata(id, cx);
         let title = session.display_title();
         let host_project = self.switcher_host_project(&session.summary.cwd, &self.paseo_hosts());
         let open_label = crate::i18n::t("{count} open")
             .replace("{count}", &self.switcher_open_sessions().len().to_string());
+        let header_title = if let Some((tab, first, second, dir)) = active_split {
+            let half_pill = |pane_id: i64| {
+                let meta = self.session_metadata(pane_id, cx);
+                let focused = self.workspace.active == Some(pane_id);
+                div()
+                    .id(("compact-split-half", pane_id as usize))
+                    .debug_selector(move || format!("compact-split-half-{pane_id}"))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(22.))
+                    .px(px(6.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .cursor_pointer()
+                    .when(focused, |d| d.bg(content(0.11)))
+                    .hover(|s| s.bg(content(0.13)))
+                    .child(provider_icon(&meta.summary.provider, 13.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(if focused {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(content(if focused { 0.96 } else { 0.65 }))
+                            .child(meta.display_title()),
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open(pane_id, window, cx);
+                    }))
+            };
+            let flip_glyph = match dir {
+                SplitDir::Right => "split-flip",
+                SplitDir::Down => "split-flip-v",
+            };
+            let orient_glyph = match dir {
+                SplitDir::Right => "split-down",
+                SplitDir::Down => "split-right",
+            };
+            let orient_label = match dir {
+                SplitDir::Right => crate::i18n::t("Stack vertically"),
+                SplitDir::Down => crate::i18n::t("Place side by side"),
+            };
+            titlebar_drag_area()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("compact-split-switcher")
+                        .debug_selector(|| "compact-split-switcher".into())
+                        .max_w(px(420.))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(26.))
+                        .p(px(2.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(content(0.1))
+                        .bg(content(0.04))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(half_pill(first))
+                        .child(div().w(px(1.)).h(px(14.)).flex_shrink_0().bg(content(0.14)))
+                        .child(half_pill(second)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            icon_button("compact-split-flip", "Flip split panes", flip_glyph)
+                                .debug_selector(|| "compact-split-flip".into())
+                                .aria_label(crate::i18n::t("Flip split panes"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.flip_split_tab(tab, cx);
+                                })),
+                        )
+                        .child(
+                            icon_button("compact-split-orient", "Toggle orientation", orient_glyph)
+                                .debug_selector(|| "compact-split-orient".into())
+                                .aria_label(orient_label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_split_tab_orientation(tab, cx);
+                                })),
+                        )
+                        .child(
+                            icon_button("compact-split-separate", "Separate split", "split-separate")
+                                .debug_selector(|| "compact-split-separate".into())
+                                .aria_label(crate::i18n::t("Separate split"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.separate_split_tab(tab, window, cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            titlebar_drag_area()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(provider_icon(&session.summary.provider, 16.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(148.))
+                        .rounded_full()
+                        .bg(content(0.07))
+                        .px(px(6.))
+                        .text_size(px(10.))
+                        .text_color(content(0.65))
+                        .truncate()
+                        .child(host_project),
+                )
+                .into_any_element()
+        };
         div()
             .id("compact-session-header")
             .debug_selector(|| "compact-session-header".into())
@@ -37,35 +182,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap_2()
-            .child(
-                titlebar_drag_area()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(provider_icon(&session.summary.provider, 16.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w(px(148.))
-                            .rounded_full()
-                            .bg(content(0.07))
-                            .px(px(6.))
-                            .text_size(px(10.))
-                            .text_color(content(0.65))
-                            .truncate()
-                            .child(host_project),
-                    ),
-            )
+            .child(header_title)
             .child(
                 div()
                     .id("open-tab-switcher")

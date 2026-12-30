@@ -752,11 +752,18 @@ impl Shell {
             let rows = self.build_sidebar_rows_for(&self.workspace.project, &ids, &entries, &self.rails.children, cx);
             let mut navigation = Vec::with_capacity(ids.len());
             for row in rows {
-                if let Row::Session(id)
-                | Row::GroupedSession { id, .. }
-                | Row::Subagent { id, .. }
-                | Row::ClassicGroupMember { id, .. } = row {
-                    self.append_paseo_navigation(id, &mut navigation, cx);
+                match row {
+                    Row::Session(id)
+                    | Row::GroupedSession { id, .. }
+                    | Row::Subagent { id, .. }
+                    | Row::ClassicGroupMember { id, .. } => {
+                        self.append_paseo_navigation(id, &mut navigation, cx);
+                    }
+                    Row::SplitPair { first, second, .. } => {
+                        self.append_paseo_navigation(first, &mut navigation, cx);
+                        self.append_paseo_navigation(second, &mut navigation, cx);
+                    }
+                    _ => {}
                 }
             }
             return navigation;
@@ -901,6 +908,64 @@ impl Shell {
             .disabled(pin_blocked)
             .into(),
         );
+        // Ardia-style 2-pane split actions directly from the sidebar context menu.
+        if !multiple && let Some((_, _, _, dir)) = self.workspace.split_pair_for_session(id) {
+            let orient_label = match dir {
+                SplitDir::Right => crate::i18n::t("Stack vertically"),
+                SplitDir::Down => crate::i18n::t("Place side by side"),
+            };
+            items.extend([
+                MenuItem::Separator,
+                MenuAction::new("split-flip", crate::i18n::t("Flip split panes"))
+                    .icon(if dir == SplitDir::Right {
+                        "split-flip"
+                    } else {
+                        "split-flip-v"
+                    })
+                    .into(),
+                MenuAction::new("split-toggle-dir", orient_label)
+                    .icon(if dir == SplitDir::Right {
+                        "split-down"
+                    } else {
+                        "split-right"
+                    })
+                    .into(),
+                MenuAction::new("split-equalize", crate::i18n::t("Equalize split"))
+                    .icon("split-equalize")
+                    .into(),
+                MenuAction::new("split-separate", crate::i18n::t("Separate split"))
+                    .icon("split-separate")
+                    .into(),
+                MenuAction::new("split-remove-pane", crate::i18n::t("Remove from split"))
+                    .icon("x")
+                    .into(),
+            ]);
+        } else if ids.len() == 2 && ids[0] != ids[1] {
+            items.extend([
+                MenuItem::Separator,
+                MenuAction::new("split-merge-right", crate::i18n::t("Split side by side"))
+                    .icon("split-right")
+                    .into(),
+                MenuAction::new("split-merge-down", crate::i18n::t("Split top & bottom"))
+                    .icon("split-down")
+                    .into(),
+            ]);
+        } else if !multiple
+            && self
+                .workspace
+                .active
+                .is_some_and(|active| self.workspace.session_for_pane(active) != id)
+        {
+            items.extend([
+                MenuItem::Separator,
+                MenuAction::new("split-open-right", crate::i18n::t("Open in right split"))
+                    .icon("split-right")
+                    .into(),
+                MenuAction::new("split-open-down", crate::i18n::t("Open in bottom split"))
+                    .icon("split-down")
+                    .into(),
+            ]);
+        }
         if !multiple {
             items.extend([
                 MenuAction::new("rename", crate::i18n::t("Rename"))
@@ -1051,6 +1116,37 @@ impl Shell {
                 self.set_sidebar_pinned(ids, pinned, cx);
             }
             "rename" => self.start_rename(RenameTarget::Session(id), window, cx),
+            "split-open-right" => self.open_session_in_split(id, SplitDir::Right, window, cx),
+            "split-open-down" => self.open_session_in_split(id, SplitDir::Down, window, cx),
+            "split-merge-right" if ids.len() == 2 => {
+                self.merge_sessions_into_split(ids[0], ids[1], SplitDir::Right, window, cx);
+                self.selected_sessions.clear();
+            }
+            "split-merge-down" if ids.len() == 2 => {
+                self.merge_sessions_into_split(ids[0], ids[1], SplitDir::Down, window, cx);
+                self.selected_sessions.clear();
+            }
+            "split-flip" => {
+                if let Some((tab, ..)) = self.workspace.split_pair_for_session(id) {
+                    self.flip_split_tab(tab, cx);
+                }
+            }
+            "split-toggle-dir" => {
+                if let Some((tab, ..)) = self.workspace.split_pair_for_session(id) {
+                    self.toggle_split_tab_orientation(tab, cx);
+                }
+            }
+            "split-equalize" => {
+                if let Some((tab, ..)) = self.workspace.split_pair_for_session(id) {
+                    self.equalize_split_tab(tab, cx);
+                }
+            }
+            "split-separate" => {
+                if let Some((tab, ..)) = self.workspace.split_pair_for_session(id) {
+                    self.separate_split_tab(tab, window, cx);
+                }
+            }
+            "split-remove-pane" => self.close_pane(id, window, cx),
             "link-work-item" => self.open_link_dialog(id, window, cx),
             "reminder:cancel" => {
                 let occurrences: Vec<_> = self

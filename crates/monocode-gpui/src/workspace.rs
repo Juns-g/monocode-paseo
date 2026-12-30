@@ -51,6 +51,19 @@ impl TitleTab {
     }
 }
 
+/// How active 2-pane split pairs are rendered in the left sidebar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum SplitSidebarStyle {
+    /// Side-by-side compact card on wide sidebars, auto-switching to stacked on narrow ones.
+    #[default]
+    Auto,
+    /// Always render Ardia-style compact side-by-side split card.
+    SideBySide,
+    /// Always render stacked vertical grouped split card.
+    Stacked,
+}
+
 /// A named section of projects in the original project navigation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -98,6 +111,7 @@ pub(crate) struct Workspace {
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
     pub compact_session_cards: bool,
+    pub split_sidebar_style: SplitSidebarStyle,
     /// The Search field heading the sidebar; ⌘K opens search either way.
     pub sidebar_search_visible: bool,
     pub sidebar_notes_visible: bool,
@@ -330,6 +344,7 @@ impl Default for Workspace {
             sidebar_visible: true,
             sidebar_width: 260.,
             compact_session_cards: true,
+            split_sidebar_style: SplitSidebarStyle::Auto,
             sidebar_search_visible: true,
             sidebar_notes_visible: true,
             sidebar_automations_visible: true,
@@ -1163,6 +1178,170 @@ impl Workspace {
         let active = self.active?;
         self.layout(self.tab_of(active)?).neighbor(active, dir)
     }
+    /// Returns `(first, second, dir)` when `tab` holds a 2-pane split.
+    pub fn split_pair(&self, tab: i64) -> Option<(i64, i64, SplitDir)> {
+        let PaneNode::Split { dir, children, .. } = self.layouts.get(&tab)? else {
+            return None;
+        };
+        if children.len() != 2 {
+            return None;
+        }
+        let (PaneNode::Leaf { id: first }, PaneNode::Leaf { id: second }) =
+            (&children[0], &children[1])
+        else {
+            return None;
+        };
+        Some((*first, *second, *dir))
+    }
+    /// Returns `(tab, first, second, dir)` when `id` belongs to a 2-pane split tab.
+    pub fn split_pair_for_session(&self, id: i64) -> Option<(i64, i64, i64, SplitDir)> {
+        let tab = self.tab_of(id)?;
+        let (first, second, dir) = self.split_pair(tab)?;
+        Some((tab, first, second, dir))
+    }
+    /// Every 2-pane split tab whose both halves are real conversation sessions.
+    pub fn conversation_split_pairs(&self) -> Vec<(i64, i64, i64, SplitDir)> {
+        self.tabs
+            .iter()
+            .filter_map(|&tab| {
+                let (first, second, dir) = self.split_pair(tab)?;
+                if self.is_detached_pane(first)
+                    || self.is_detached_pane(second)
+                    || self.mono_panes.contains_key(&first)
+                    || self.mono_panes.contains_key(&second)
+                {
+                    return None;
+                }
+                Some((tab, first, second, dir))
+            })
+            .collect()
+    }
+    /// Merge two distinct sessions into a persistent 2-pane split `[first, second]`
+    /// along `dir`. Enforces the 2-pane cap by cleanly detaching any displaced pane
+    /// into its own tab instead of dropping it or growing a 3rd pane.
+    pub fn merge_into_split(&mut self, first: i64, second: i64, dir: SplitDir, focus: i64) -> bool {
+        if first == second {
+            return false;
+        }
+        let focus = if focus == first { first } else { second };
+        if let Some((tab, a, b, _)) = self.split_pair_for_session(first)
+            && ((a == first && b == second) || (a == second && b == first))
+        {
+            let layout = PaneNode::Split {
+                dir,
+                children: vec![leaf(first), leaf(second)],
+                sizes: vec![0.5, 0.5],
+            };
+            let key = self.set_layout(tab, layout);
+            self.focused.insert(key, focus);
+            self.active = Some(focus);
+            return true;
+        }
+        if self.tab_of(first).is_none() {
+            self.open(first);
+        }
+        // If `first` is already in a split with other panes, detach those panes cleanly
+        // so the resulting split stays strictly 2-pane.
+        if let Some(tab) = self.tab_of(first) {
+            let others: Vec<i64> = self
+                .layout(tab)
+                .leaf_ids()
+                .into_iter()
+                .filter(|&leaf_id| leaf_id != first && leaf_id != second)
+                .collect();
+            for other in others {
+                let end = self.tabs.len();
+                self.detach(other, end);
+            }
+        }
+        if self.tab_of(second) != self.tab_of(first) {
+            self.take_out(second);
+        }
+        let Some(tab) = self.tab_of(first) else {
+            return false;
+        };
+        let layout = PaneNode::Split {
+            dir,
+            children: vec![leaf(first), leaf(second)],
+            sizes: vec![0.5, 0.5],
+        };
+        let key = self.set_layout(tab, layout);
+        self.focused.insert(key, focus);
+        self.active = Some(focus);
+        true
+    }
+    /// Ardia `splits.separate`: dissolve a split tab into independent open tabs
+    /// without closing or losing any session.
+    pub fn separate_split(&mut self, tab: i64) -> bool {
+        if !self.tabs.contains(&tab) || !self.layout(tab).is_split() {
+            return false;
+        }
+        let prev_active = self.active;
+        let tab_focus = self.tab_focus(tab);
+        let leaves = self.layout(tab).leaf_ids();
+        let keep = leaves
+            .iter()
+            .copied()
+            .find(|&id| Some(id) == prev_active)
+            .unwrap_or(tab_focus);
+        let insert_base = self
+            .tabs
+            .iter()
+            .position(|&t| t == tab)
+            .map_or(self.tabs.len(), |ix| ix + 1);
+        for (offset, id) in leaves.into_iter().filter(|&id| id != keep).enumerate() {
+            self.detach(id, insert_base + offset);
+        }
+        self.active = prev_active.filter(|id| self.tab_of(*id).is_some()).or(Some(keep));
+        true
+    }
+    /// Ardia `splits.flip`: reverse pane order while preserving focus.
+    pub fn flip_split(&mut self, tab: i64) -> bool {
+        let layout = self.layout(tab);
+        if !layout.is_split() {
+            return false;
+        }
+        let focus = self.tab_focus(tab);
+        let key = self.set_layout(tab, layout.flip());
+        self.focused.insert(key, focus);
+        true
+    }
+    /// Ardia `splits.setOrientation`: toggle between side-by-side and stacked.
+    pub fn toggle_split_dir(&mut self, tab: i64) -> bool {
+        let layout = self.layout(tab);
+        if !layout.is_split() {
+            return false;
+        }
+        let focus = self.tab_focus(tab);
+        let key = self.set_layout(tab, layout.toggle_dir());
+        self.focused.insert(key, focus);
+        true
+    }
+    /// Reset split pane proportions to equal halves.
+    pub fn equalize_split(&mut self, tab: i64) -> bool {
+        let layout = self.layout(tab);
+        if !layout.is_split() {
+            return false;
+        }
+        let focus = self.tab_focus(tab);
+        let key = self.set_layout(tab, layout.equalize());
+        self.focused.insert(key, focus);
+        true
+    }
+    /// Ardia `focusNextPane`: move focus to the sibling pane in the active split.
+    pub fn focus_other_pane(&mut self) -> Option<i64> {
+        let active = self.active?;
+        let tab = self.tab_of(active)?;
+        let leaves = self.layout(tab).leaf_ids();
+        if leaves.len() < 2 {
+            return None;
+        }
+        let ix = leaves.iter().position(|&id| id == active)?;
+        let next = leaves[(ix + 1) % leaves.len()];
+        self.focused.insert(tab, next);
+        self.active = Some(next);
+        Some(next)
+    }
     pub fn place_sash(&mut self, tab: i64, path: &[usize], index: usize, boundary: f32) {
         if let Some(layout) = self.layouts.get_mut(&tab) {
             layout.place_sash(path, index, boundary);
@@ -1817,5 +1996,64 @@ mod tests {
         assert_eq!(restored.docks["/work"].terminals, ["/work/sub"]);
         assert!(!restored.docks["/work"].open);
         assert_eq!(restored.desktop_workspace_snapshot.as_ref(), Some(&source));
+    }
+
+    #[test]
+    fn ardia_two_pane_split_merge_transform_separate_and_persist() {
+        let mut s = Workspace::default();
+        s.open(1);
+        s.open(2);
+        s.open(3);
+        assert!(s.merge_into_split(1, 2, SplitDir::Right, 2));
+        let tab = s.tab_of(1).unwrap();
+        assert_eq!(s.split_pair(tab), Some((1, 2, SplitDir::Right)));
+        assert_eq!(s.active, Some(2));
+
+        // Switching away keeps the split pair intact.
+        s.open(3);
+        assert_eq!(s.active, Some(3));
+        assert_eq!(s.split_pair(tab), Some((1, 2, SplitDir::Right)));
+
+        // Switching back to either member restores the split with focus on that half.
+        s.open(1);
+        assert_eq!(s.active, Some(1));
+        assert_eq!(s.focus_other_pane(), Some(2));
+        assert_eq!(s.active, Some(2));
+
+        // Flip, orient, equalize all keep focus and 2-pane shape.
+        assert!(s.flip_split(tab));
+        let tab = s.tab_of(2).unwrap();
+        assert_eq!(s.split_pair(tab), Some((2, 1, SplitDir::Right)));
+        assert!(s.toggle_split_dir(tab));
+        assert_eq!(s.split_pair(tab), Some((2, 1, SplitDir::Down)));
+        s.place_sash(tab, &[], 0, 0.3);
+        assert!(s.equalize_split(tab));
+        assert_eq!(s.layout(tab).leaves()[0].rect.h, 0.5);
+
+        // Merging a 3rd session onto `2` enforces 2-pane cap by cleanly detaching `1`.
+        assert!(s.merge_into_split(2, 3, SplitDir::Right, 3));
+        let tab = s.tab_of(2).unwrap();
+        assert_eq!(s.split_pair(tab), Some((2, 3, SplitDir::Right)));
+        assert!(s.tab_of(1).is_some(), "displaced pane stays open as its own tab");
+        assert!(!s.layout(s.tab_of(1).unwrap()).is_split());
+
+        // Persistence round-trip preserves split layout, focus, and sidebar style.
+        s.split_sidebar_style = SplitSidebarStyle::Stacked;
+        let json = serde_json::to_string(&s).unwrap();
+        let mut restored = Workspace::restore(
+            Some(&json),
+            &[(1, "/work".into()), (2, "/work".into()), (3, "/work".into())],
+            "/work",
+        );
+        assert_eq!(restored.split_sidebar_style, SplitSidebarStyle::Stacked);
+        let rtab = restored.tab_of(2).unwrap();
+        assert_eq!(restored.split_pair(rtab), Some((2, 3, SplitDir::Right)));
+
+        // Separating keeps both sessions open as standalone tabs.
+        assert!(restored.separate_split(rtab));
+        assert!(restored.tab_of(2).is_some());
+        assert!(restored.tab_of(3).is_some());
+        assert_ne!(restored.tab_of(2), restored.tab_of(3));
+        assert!(restored.conversation_split_pairs().is_empty());
     }
 }
