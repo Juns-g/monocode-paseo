@@ -434,14 +434,16 @@ export class PaseoHost {
       }
     }
     const projectKey=project?.projectKey;
+    const cwd=project?.checkout?.cwd;
     if(projectKey){
       for(const row of entries.values()){
-        if(row.project?.projectKey===projectKey){
+        if(row.project?.projectKey!==projectKey)continue;
+        const base=projects.get(row.projectId)?.cwd;
+        if(!cwd||(base&&this.resolveNavigationPath(cwd).startsWith(this.resolveNavigationPath(base).replace(/\/$/,'')+'/'))){
           return {projectId:row.projectId,project,workspace:undefined};
         }
       }
     }
-    const cwd=project?.checkout?.cwd;
     if(!cwd)return null;
     const directId=`paseo:${cwd}`;
     if(projects.has(directId))return {projectId:directId,project,workspace:undefined};

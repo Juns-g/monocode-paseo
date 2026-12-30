@@ -3685,6 +3685,10 @@ test('remote PaseoHost merges symlinked checkouts and linked worktrees sharing d
     // Independent clone in /tmp stays separate.
     const otherSessions=(await rf.host.request('sessions.list',{projectId:`paseo:${otherCwd}`})).result;
     assert.deepEqual(otherSessions.map(s=>s.id),['a-other-clone']);
+    const live=mk('a-live',otherCwd,'w-6','2026-12-23T06:00:00Z',{worktreeRoot:otherCwd});
+    rf.host.applyAgentUpdate({type:'agent_update',payload:{kind:'upsert',...live}});
+    const updated=(await rf.host.request('sessions.list',{projectId:`paseo:${otherCwd}`})).result;
+    assert.deepEqual(updated.map(s=>s.id).sort(),['a-live','a-other-clone']);
   }finally{rf.close();}
 });
 
